@@ -38,6 +38,8 @@
     /// keyboard frames re-ran full stack text layout.
     NSString *_fittingCacheKey;
     CGFloat _fittingCacheTotal;
+    NSLayoutConstraint *_buttonsBottom;
+    NSLayoutConstraint *_buttonsKeyboardBottom;
 }
 - (UITextField *)makeFieldWithPlaceholder:(NSString *)placeholder
                                      text:(NSString *)text
@@ -235,9 +237,25 @@
         [buttons.trailingAnchor constraintLessThanOrEqualToAnchor:safe.trailingAnchor constant:-16],
         [buttons.heightAnchor constraintGreaterThanOrEqualToConstant:LCScaledValue(48)],
     ]];
-    // Buttons ride above the keyboard; hidden, the guide rests at
-    // the safe-area bottom, so this is also the resting position.
-    if (@available(iOS 15.0, *)) {
+    // Buttons ride above the keyboard. iOS 26 floating sheet:
+    // rest at the view bottom (keyboard guide rests 34pt
+    // higher at the safe-area bottom = blank under buttons);
+    // keyboard constraint takes over while it is up.
+    if (@available(iOS 26.0, *)) {
+        _buttonsBottom = [buttons.bottomAnchor
+            constraintEqualToAnchor:self.view.bottomAnchor
+                           constant:-16];
+        _buttonsBottom.active = YES;
+        _buttonsKeyboardBottom = [buttons.bottomAnchor
+            constraintEqualToAnchor:
+                self.view.keyboardLayoutGuide.topAnchor
+                           constant:-16];
+        [[NSNotificationCenter defaultCenter]
+            addObserver:self
+               selector:@selector(keyboardFrameChanged:)
+                   name:UIKeyboardWillChangeFrameNotification
+                 object:nil];
+    } else if (@available(iOS 15.0, *)) {
         [buttons.bottomAnchor
             constraintEqualToAnchor:self.view.keyboardLayoutGuide.topAnchor
                            constant:-16].active = YES;
@@ -246,6 +264,26 @@
                                              constant:-16].active = YES;
     }
     [self fieldChanged];
+}
+- (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+}
+- (void)keyboardFrameChanged:(NSNotification *)note {
+    if (!_buttonsKeyboardBottom) {
+        return;
+    }
+    CGRect frame =
+        [note.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
+    CGRect keyboardInView = [self.view convertRect:frame
+                                          fromView:nil];
+    CGFloat overlap = MAX(0, CGRectGetMaxY(self.view.bounds) -
+                          keyboardInView.origin.y);
+    BOOL keyboardUp = overlap > self.view.safeAreaInsets.bottom;
+    _buttonsKeyboardBottom.active = keyboardUp;
+    _buttonsBottom.active = !keyboardUp;
+    [UIView animateWithDuration:0.25 animations:^{
+        [self.view layoutIfNeeded];
+    }];
 }
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
@@ -276,7 +314,7 @@
         self.showsFields ? 1 : 0,
         self.payURL ? 1 : 0];
     fittingKey = [fittingKey stringByAppendingFormat:@"|safe%.1f",
-        self.view.safeAreaInsets.bottom];
+        LCUpdaterCardBottomInset(self.view)];
     CGFloat total;
     if ([fittingKey isEqualToString:_fittingCacheKey]) {
         total = _fittingCacheTotal;
@@ -287,7 +325,9 @@
         // safe-area bottom (no grabber allowance).
         total = stackHeight + 16 + 16 +
             LCScaledValue(48) + 16 +
-            self.view.safeAreaInsets.bottom;
+            LCUpdaterCardBottomInset(self.view);
+        LCUpdaterLogCardFit(@"Unlock", total, stackHeight,
+                            self.view);
         _fittingCacheKey = fittingKey;
         _fittingCacheTotal = total;
     }

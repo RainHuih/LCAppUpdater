@@ -566,7 +566,7 @@ NSAttributedString *LCUpdaterConfirmNotesText(NSString *rawNotes);
         [buttons.widthAnchor constraintLessThanOrEqualToConstant:340],
         [buttons.leadingAnchor constraintGreaterThanOrEqualToAnchor:safe.leadingAnchor constant:16],
         [buttons.trailingAnchor constraintLessThanOrEqualToAnchor:safe.trailingAnchor constant:-16],
-        [buttons.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-16],
+        [buttons.bottomAnchor constraintEqualToAnchor:LCUpdaterCardBottomAnchor(self.view) constant:-16],
         [buttons.heightAnchor constraintGreaterThanOrEqualToConstant:LCScaledValue(48)],
         [stack.bottomAnchor constraintLessThanOrEqualToAnchor:buttons.topAnchor constant:-16]
     ]];
@@ -598,7 +598,7 @@ NSAttributedString *LCUpdaterConfirmNotesText(NSString *rawNotes);
         width,
         self.traitCollection
             .preferredContentSizeCategory ?: @"",
-        self.view.safeAreaInsets.bottom,
+        LCUpdaterCardBottomInset(self.view),
         (unsigned long)notesText.string.hash,
         (unsigned long)notesText.length,
         (unsigned long)self.appName.hash,
@@ -667,7 +667,10 @@ NSAttributedString *LCUpdaterConfirmNotesText(NSString *rawNotes);
         // 16 top + stack + 16 gap + buttons + 16 bottom +
         // safe-area bottom (buttons anchor to it).
         total = 16 + stackHeight + 16 + buttonsHeight +
-            16 + self.view.safeAreaInsets.bottom;
+            16 + LCUpdaterCardBottomInset(self.view);
+        LCUpdaterLogCardFit(@"Confirm", total,
+                            stackHeight + buttonsHeight,
+                            self.view);
         _fittingCacheKey = fittingKey;
         _fittingCacheTotal = total;
         _fittingCacheNotesHeight = notesHeight;

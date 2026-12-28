@@ -152,6 +152,27 @@ NSString *LCUpdaterEntryModeLabel(LCUpdaterEntryMode mode) {
 }
 @end
 
+CGFloat LCUpdaterCardBottomInset(UIView *view) {
+    if (@available(iOS 26.0, *)) {
+        return 0;
+    }
+    return view.safeAreaInsets.bottom;
+}
+NSLayoutYAxisAnchor *LCUpdaterCardBottomAnchor(UIView *view) {
+    if (@available(iOS 26.0, *)) {
+        return view.bottomAnchor;
+    }
+    return view.safeAreaLayoutGuide.bottomAnchor;
+}
+void LCUpdaterLogCardFit(NSString *name, CGFloat detent,
+                         CGFloat content, UIView *view) {
+    LCUpdaterLog(@"CardFit %@ detent=%.0f content=%.0f "
+                 @"safeBottom=%.0f bottomInset=%.0f viewH=%.0f",
+                 name, detent, content,
+                 view.safeAreaInsets.bottom,
+                 LCUpdaterCardBottomInset(view),
+                 CGRectGetHeight(view.bounds));
+}
 CGFloat LCUpdaterStackContentHeight(UIStackView *stack, CGFloat width) {
     CGFloat total = 0;
     UIView *previous = nil;
@@ -248,6 +269,7 @@ static NSString *LCUpdaterFittingCacheKey(
     BOOL _resolved;
     BOOL _didFocusTextField;
     NSLayoutConstraint *_buttonsBottom;
+    NSLayoutConstraint *_buttonsKeyboardBottom;
     NSString *_fittingCacheKey;
     CGFloat _fittingCacheTotal;
 }
@@ -476,9 +498,25 @@ static NSString *LCUpdaterFittingCacheKey(
     // Anchor to the keyboard guide (== safe bottom when
     // hidden): manual keyboard-frame math left the button
     // row behind the keyboard on text prompts.
-    _buttonsBottom = [buttons.bottomAnchor
-        constraintEqualToAnchor:self.view.keyboardLayoutGuide.topAnchor
-                       constant:-16];
+    // iOS 26 floating sheet: rest at the view bottom (the
+    // keyboard guide rests at the safe-area bottom, 34pt
+    // higher, leaving blank under the buttons); the keyboard
+    // constraint below takes over while the keyboard is up.
+    // Older sheets keep the keyboard guide as the rest anchor.
+    if (@available(iOS 26.0, *)) {
+        _buttonsBottom = [buttons.bottomAnchor
+            constraintEqualToAnchor:self.view.bottomAnchor
+                           constant:-16];
+        _buttonsKeyboardBottom = [buttons.bottomAnchor
+            constraintEqualToAnchor:
+                self.view.keyboardLayoutGuide.topAnchor
+                           constant:-16];
+    } else {
+        _buttonsBottom = [buttons.bottomAnchor
+            constraintEqualToAnchor:
+                self.view.keyboardLayoutGuide.topAnchor
+                           constant:-16];
+    }
     [NSLayoutConstraint activateConstraints:@[
         [scroll.topAnchor constraintEqualToAnchor:safe.topAnchor constant:16],
         [scroll.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:16],
@@ -551,7 +589,13 @@ static NSString *LCUpdaterFittingCacheKey(
     CGFloat overlapAboveSafeArea = MIN(maxOverlap,
         MAX(0, overlap - self.view.safeAreaInsets.bottom));
     // Container layer: 16 above the keyboard / safe area.
-    (void)overlapAboveSafeArea; // keyboardLayoutGuide anchors buttons
+    (void)overlapAboveSafeArea;
+    if (_buttonsKeyboardBottom) {
+        BOOL keyboardUp =
+            overlap > self.view.safeAreaInsets.bottom;
+        _buttonsKeyboardBottom.active = keyboardUp;
+        _buttonsBottom.active = !keyboardUp;
+    }
     [UIView animateWithDuration:0.25 animations:^{
         [self.view layoutIfNeeded];
     }];
@@ -568,7 +612,7 @@ static NSString *LCUpdaterFittingCacheKey(
           _buttonsStack ?: [NSNull null]],
         width, self.traitCollection)
         stringByAppendingFormat:@"|safe%.1f",
-            self.view.safeAreaInsets.bottom];
+            LCUpdaterCardBottomInset(self.view)];
     if ([fittingKey isEqualToString:_fittingCacheKey]) {
         if (fabs(self.preferredContentSize.height -
                  _fittingCacheTotal) > 1) {
@@ -612,10 +656,13 @@ static NSString *LCUpdaterFittingCacheKey(
     // 20/14/12 padding stack left visible blank, Hui
     // 2026-12-28).
     CGFloat total = 16 + contentHeight + 16 + buttonsHeight +
-        16 + self.view.safeAreaInsets.bottom;
+        16 + LCUpdaterCardBottomInset(self.view);
     _fittingCacheKey = fittingKey;
     _fittingCacheTotal = total;
     if (fabs(self.preferredContentSize.height - total) > 1) {
+        LCUpdaterLogCardFit(@"CardAlert", total,
+                            contentHeight + buttonsHeight,
+                            self.view);
         [UIView performWithoutAnimation:^{
             self.preferredContentSize = CGSizeMake(width, total);
             if (@available(iOS 16.0, *)) {
@@ -919,6 +966,30 @@ void LCUpdaterDismissKeyboardForPresentation(
     }
 }
 
+/// Cards whose detent resolver reads a fit height computed
+/// in viewDidLoad/layout (CardAlert, source editor) must be
+/// measured at presenter width BEFORE presenting, on every
+/// presentation path: an unmeasured card resolves height 0,
+/// falls back to half the maximum detent, opens far taller
+/// than its content, then shrinks in from the top once
+/// layout runs (Hui 2026-12-28). PresentResult measured;
+/// PresentFromHost did not — most alerts take that path.
+static void LCUpdaterPremeasureCard(UIViewController *controller,
+                                    UIViewController *presenter) {
+    if (![controller isKindOfClass:
+            [LCUpdaterCardAlertController class]] &&
+        ![controller isKindOfClass:
+            [LCUpdaterTweakSourceViewController class]]) {
+        return;
+    }
+    CGFloat width = CGRectGetWidth(presenter.view.bounds);
+    if (width > 0) {
+        controller.view.frame =
+            CGRectMake(0, 0, width, LCScaledValue(600));
+        [controller.view layoutIfNeeded];
+    }
+}
+
 /// Present a sheet/alert from the correct presenter for the
 /// host (the overlay container, else the resolved visible
 /// page). Direct [leaf presentViewController:] made every
@@ -1044,6 +1115,7 @@ static void LCUpdaterPresentFromHostAttempt(
     }
     __weak UIViewController *weakHost = host;
     __weak UIViewController *weakPresenter = presenter;
+    LCUpdaterPremeasureCard(controller, presenter);
     LCUpdaterDismissKeyboardForPresentation(presenter);
     [presenter presentViewController:controller animated:YES
                           completion:^{
@@ -1314,18 +1386,7 @@ void LCUpdaterPresentResultAttempt(UIViewController *host,
         }
         return;
     }
-    // Card alerts size their detent from preferredContentSize,
-    // which is only computed in a layout pass: measure at
-    // presenter width BEFORE presenting, or the resolver sees
-    // height 0, falls back to half the maximum detent, and the
-    // card opens far taller than its content.
-    if ([result isKindOfClass:[LCUpdaterCardAlertController class]]) {
-        CGFloat width = CGRectGetWidth(presenter.view.bounds);
-        if (width > 0) {
-            result.view.frame = CGRectMake(0, 0, width, LCScaledValue(600));
-            [result.view layoutIfNeeded];
-        }
-    }
+    LCUpdaterPremeasureCard(result, presenter);
     __weak UIViewController *weakPresenter = presenter;
     __weak UIViewController *weakHost = host;
     LCUpdaterDismissKeyboardForPresentation(presenter);
@@ -1465,7 +1526,8 @@ void LCUpdaterPresentWaitingAlertAttempt(UIViewController *host,
                             weakAlert.preferredContentSize.height;
                         if (ringCard) {
                             CGFloat safeBottom = weakAlert.isViewLoaded
-                                ? weakAlert.view.safeAreaInsets.bottom
+                                ? LCUpdaterCardBottomInset(
+                                      weakAlert.view)
                                 : 0;
                             return MIN(height > 0 ? height : LCScaledValue(200),
                                        MIN(LCScaledValue(260) + safeBottom,
@@ -6611,7 +6673,7 @@ void LCDismissAndInstall(UIViewController *from, NSURL *url,
         [stack.topAnchor constraintEqualToAnchor:safe.topAnchor constant:16],
         [stack.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:16],
         [stack.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-16],
-        [stack.bottomAnchor constraintLessThanOrEqualToAnchor:safe.bottomAnchor constant:-16],
+        [stack.bottomAnchor constraintLessThanOrEqualToAnchor:LCUpdaterCardBottomAnchor(self.view) constant:-16],
         [cancel.heightAnchor constraintGreaterThanOrEqualToConstant:LCScaledValue(48)],
         [cancel.widthAnchor constraintLessThanOrEqualToConstant:340],
         [cancel.leadingAnchor constraintGreaterThanOrEqualToAnchor:safe.leadingAnchor constant:16],
@@ -6631,17 +6693,22 @@ void LCDismissAndInstall(UIViewController *from, NSURL *url,
     NSString *fittingKey = [LCUpdaterFittingCacheKey(
         @[_stack], width, self.traitCollection)
         stringByAppendingFormat:@"|safe%.1f",
-            self.view.safeAreaInsets.bottom];
+            LCUpdaterCardBottomInset(self.view)];
     CGFloat total;
+    CGFloat contentHeight = 0;
     if ([fittingKey isEqualToString:_fittingCacheKey]) {
         total = _fittingCacheTotal;
     } else {
-        total = 16 + LCUpdaterStackContentHeight(_stack, width - 32) +
-            16 + self.view.safeAreaInsets.bottom;
+        contentHeight =
+            LCUpdaterStackContentHeight(_stack, width - 32);
+        total = 16 + contentHeight + 16 +
+            LCUpdaterCardBottomInset(self.view);
         _fittingCacheKey = fittingKey;
         _fittingCacheTotal = total;
     }
     if (fabs(self.preferredContentSize.height - total) > 1) {
+        LCUpdaterLogCardFit(@"Waiting", total, contentHeight,
+                            self.view);
         [UIView performWithoutAnimation:^{
             self.preferredContentSize = CGSizeMake(width, total);
             if (@available(iOS 16.0, *)) {
@@ -7262,7 +7329,7 @@ void LCUpdaterConfirmEnableDespiteConflicts(
         [stack.topAnchor constraintEqualToAnchor:safe.topAnchor constant:16],
         [stack.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:16],
         [stack.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-16],
-        [stack.bottomAnchor constraintLessThanOrEqualToAnchor:safe.bottomAnchor constant:-16],
+        [stack.bottomAnchor constraintLessThanOrEqualToAnchor:LCUpdaterCardBottomAnchor(self.view) constant:-16],
         [header.widthAnchor constraintEqualToAnchor:stack.widthAnchor],
         [buttons.widthAnchor constraintLessThanOrEqualToConstant:340],
         [buttons.widthAnchor constraintLessThanOrEqualToAnchor:stack.widthAnchor],
@@ -7381,20 +7448,24 @@ void LCUpdaterConfirmEnableDespiteConflicts(
             _titleLabel.font.pointSize,
             _versionLabel.font.pointSize,
             _detailLabel.font.pointSize,
-            self.view.safeAreaInsets.bottom];
+            LCUpdaterCardBottomInset(self.view)];
         CGFloat total;
+        CGFloat contentHeight = 0;
         if ([fittingKey isEqualToString:_fittingCacheKey]) {
             total = _fittingCacheTotal;
         } else {
-            total = MIN(16 + LCUpdaterStackContentHeight(
-                                _stack, width - 32) + 16 +
-                            self.view.safeAreaInsets.bottom,
+            contentHeight =
+                LCUpdaterStackContentHeight(_stack, width - 32);
+            total = MIN(16 + contentHeight + 16 +
+                            LCUpdaterCardBottomInset(self.view),
                         LCScaledValue(260) +
-                            self.view.safeAreaInsets.bottom);
+                            LCUpdaterCardBottomInset(self.view));
             _fittingCacheKey = fittingKey;
             _fittingCacheTotal = total;
         }
         if (fabs(self.preferredContentSize.height - total) > 1) {
+            LCUpdaterLogCardFit(@"Download", total,
+                                contentHeight, self.view);
             [UIView performWithoutAnimation:^{
                 self.preferredContentSize = CGSizeMake(width, total);
                 if (@available(iOS 16.0, *)) {
@@ -7761,7 +7832,7 @@ static void LCUpdaterPresentDownloadProgressAttemptImpl(
                             return LCScaledValue(240);
                         }
                         CGFloat safeBottom = weakCard.isViewLoaded
-                            ? weakCard.view.safeAreaInsets.bottom
+                            ? LCUpdaterCardBottomInset(weakCard.view)
                             : 0;
                         return MIN(height,
                                    MIN(LCScaledValue(320) + safeBottom,

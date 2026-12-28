@@ -6664,9 +6664,8 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
             [controller checkUpdateForItem:bound];
         }
     };
-    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:page];
-    nav.modalPresentationStyle = UIModalPresentationPageSheet;
-    LCUpdaterPresentResult(self, nav);
+    page.modalPresentationStyle = UIModalPresentationPageSheet;
+    LCUpdaterPresentResult(self, page);
 }
 - (void)signAllTapped {
     UIViewController *wait = LCUpdaterMakeWaitingCard(LCLocalized(@"Signing"), LCLocalized(@"Signing tweaks in this folder…"));
@@ -8179,10 +8178,8 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
             [weakSelf checkForUpdates];
         }];
     };
-    UINavigationController *nav =
-        [[UINavigationController alloc] initWithRootViewController:page];
-    nav.modalPresentationStyle = UIModalPresentationPageSheet;
-    LCUpdaterPresentFromHost(self, nav);
+    page.modalPresentationStyle = UIModalPresentationPageSheet;
+    LCUpdaterPresentFromHost(self, page);
 }
 - (void)openGitHubDetail {
     if (![self isGitHubSource]) {
@@ -8589,9 +8586,8 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
             [weakSelf checkForUpdates];
         }];
     };
-    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:page];
-    nav.modalPresentationStyle = UIModalPresentationPageSheet;
-    LCUpdaterPresentFromHost(self, nav);
+    page.modalPresentationStyle = UIModalPresentationPageSheet;
+    LCUpdaterPresentFromHost(self, page);
 }
 
 - (void)renameCurrentItem {
@@ -8721,6 +8717,16 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     UITextField *_urlField;
     UITextField *_assetField;
     UILabel *_previewLabel;
+    UISegmentedControl *_kindControl;
+    UILabel *_fieldsHeaderLabel;
+    UIView *_githubCard;
+    UIView *_urlCard;
+    UIButton *_cancelButton;
+    UIButton *_saveButton;
+    UIStackView *_contentStack;
+    NSLayoutConstraint *_buttonsBottom;
+    NSLayoutConstraint *_buttonsKeyboardBottom;
+    BOOL _didAppear;
     BOOL _previewing;
     BOOL _matchingSHA; // 1.5.11: direct/.deb save is matching the SHA
     BOOL _savingSource; // saveSource (file read + SHA) in flight off-main
@@ -8748,7 +8754,7 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
                   presetKind:(NSString *)kind
                    presetURL:(NSString *)url
                   presetRepo:(NSString *)repo {
-    self = [super initWithStyle:UITableViewStyleInsetGrouped];
+    self = [super initWithNibName:nil bundle:nil];
     if (self) {
         _item = item;
         _existing = [[LCUpdaterTweakManager sharedManager] sourceForRelativePath:item.relativePath];
@@ -8765,33 +8771,190 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     }
     return self;
 }
+- (UITextField *)cardFieldWithPlaceholder:(NSString *)placeholder {
+    UITextField *field = [[UITextField alloc] init];
+    field.placeholder = placeholder;
+    field.clearButtonMode = UITextFieldViewModeWhileEditing;
+    field.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    field.autocorrectionType = UITextAutocorrectionTypeNo;
+    field.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
+    field.adjustsFontForContentSizeCategory = YES;
+    field.translatesAutoresizingMaskIntoConstraints = NO;
+    [field.heightAnchor constraintGreaterThanOrEqualToConstant:44].active = YES;
+    return field;
+}
+- (UIView *)inputCardWithFields:(NSArray<UITextField *> *)fields {
+    UIView *card = [[UIView alloc] init];
+    card.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
+    card.layer.cornerRadius = 16;
+    card.layer.cornerCurve = kCACornerCurveContinuous;
+    card.translatesAutoresizingMaskIntoConstraints = NO;
+    UIStackView *stack = [[UIStackView alloc] init];
+    stack.axis = UILayoutConstraintAxisVertical;
+    stack.translatesAutoresizingMaskIntoConstraints = NO;
+    [card addSubview:stack];
+    for (NSUInteger i = 0; i < fields.count; i++) {
+        [stack addArrangedSubview:fields[i]];
+        if (i + 1 < fields.count) {
+            UIView *sep = [[UIView alloc] init];
+            sep.backgroundColor = [UIColor separatorColor];
+            sep.translatesAutoresizingMaskIntoConstraints = NO;
+            [sep.heightAnchor constraintEqualToConstant:0.5].active = YES;
+            [stack addArrangedSubview:sep];
+        }
+    }
+    [NSLayoutConstraint activateConstraints:@[
+        [stack.topAnchor constraintEqualToAnchor:card.topAnchor constant:4],
+        [stack.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-4],
+        [stack.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:16],
+        [stack.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-16],
+    ]];
+    return card;
+}
+- (UILabel *)sectionLabel:(NSString *)text {
+    UILabel *label = [[UILabel alloc] init];
+    label.text = text;
+    label.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+    label.textColor = [UIColor secondaryLabelColor];
+    label.adjustsFontForContentSizeCategory = YES;
+    label.translatesAutoresizingMaskIntoConstraints = NO;
+    return label;
+}
+- (UIButton *)cardButton:(NSString *)title primary:(BOOL)primary action:(SEL)action {
+    UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+    button.translatesAutoresizingMaskIntoConstraints = NO;
+    UIButtonConfiguration *config = primary
+        ? [UIButtonConfiguration filledButtonConfiguration]
+        : [UIButtonConfiguration grayButtonConfiguration];
+    config.cornerStyle = UIButtonConfigurationCornerStyleFixed;
+    config.background.cornerRadius = 14;
+    config.title = title;
+    button.configuration = config;
+    button.titleLabel.font = [UIFont systemFontOfSize:16
+                                               weight:UIFontWeightSemibold];
+    button.titleLabel.adjustsFontForContentSizeCategory = YES;
+    [button.heightAnchor constraintGreaterThanOrEqualToConstant:LCScaledValue(48)].active = YES;
+    [button addTarget:self action:action
+     forControlEvents:UIControlEventTouchUpInside];
+    return button;
+}
+/// Card-style editor (Hui 2026-12-28): same visual language
+/// as CardAlert — title, segmented kind, input card,
+/// Cancel/Save row — instead of the native grouped table
+/// form in a nav controller. Presented directly as a
+/// pageSheet so it rises from the bottom like every other
+/// card; the nav-wrapped form plus a detent that only
+/// resolved after first layout made it shrink in from the
+/// top. Initial fit height is set before presentation and
+/// detents are not invalidated until after first appear.
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = _item.displayName;
     self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
-    self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:LCLocalized(@"Cancel")
-                                                                             style:UIBarButtonItemStylePlain
-                                                                            target:self
-                                                                            action:@selector(cancel)];
-    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:LCLocalized(@"Save")
-                                                                              style:UIBarButtonItemStyleDone
-                                                                             target:self
-                                                                             action:@selector(saveTapped)];
-    // New card language (Hui 2026-12-25): primary action blue,
-    // Cancel neutral; sheet hugs content at medium detent.
-    self.navigationItem.rightBarButtonItem.tintColor =
-        [UIColor systemBlueColor];
-    self.navigationItem.leftBarButtonItem.tintColor =
-        [UIColor labelColor];
-    self.navigationController.modalPresentationStyle =
-        UIModalPresentationPageSheet;
-    _fitHeight = LCScaledValue(320);
+    UILabel *title = [[UILabel alloc] init];
+    title.text = _item.displayName;
+    title.font = [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline];
+    title.textColor = [UIColor labelColor];
+    title.numberOfLines = 0;
+    title.adjustsFontForContentSizeCategory = YES;
+    title.accessibilityTraits = UIAccessibilityTraitHeader;
+    title.translatesAutoresizingMaskIntoConstraints = NO;
+    _kindControl = [[UISegmentedControl alloc] initWithItems:@[
+        LCLocalized(@"GitHub"), LCLocalized(@"Direct URL"), @".deb"]];
+    _kindControl.selectedSegmentIndex = _kindIndex;
+    _kindControl.translatesAutoresizingMaskIntoConstraints = NO;
+    [_kindControl addTarget:self action:@selector(kindChanged:)
+           forControlEvents:UIControlEventValueChanged];
+    // A preset (Search GitHub / import) is the user's
+    // explicit new binding and wins over the existing
+    // source; same-repo preset keeps the existing asset.
+    BOOL presetRebind = _presetRepo.length &&
+        [_presetRepo caseInsensitiveCompare:
+             _existing.repo ?: @""] != NSOrderedSame;
+    _repoField = [self cardFieldWithPlaceholder:@"owner/repo"];
+    _repoField.text = _presetRepo.length ? _presetRepo : _existing.repo;
+    _assetField = [self cardFieldWithPlaceholder:
+        LCLocalized(@"Asset name (optional)")];
+    _assetField.text = self.presetAssetName.length
+        ? self.presetAssetName
+        : (presetRebind ? @"" : _existing.assetName);
+    _urlField = [self cardFieldWithPlaceholder:@"https://…"];
+    _urlField.keyboardType = UIKeyboardTypeURL;
+    _urlField.text = _presetURL.length ? _presetURL
+                                       : _existing.urlString;
+    _githubCard = [self inputCardWithFields:@[_repoField, _assetField]];
+    _urlCard = [self inputCardWithFields:@[_urlField]];
+    _fieldsHeaderLabel = [self sectionLabel:@""];
+    _previewLabel = [[UILabel alloc] init];
+    _previewLabel.font = LCScaledFont(14, UIFontWeightRegular);
+    _previewLabel.textColor = [UIColor secondaryLabelColor];
+    _previewLabel.numberOfLines = 0;
+    _previewLabel.adjustsFontForContentSizeCategory = YES;
+    _previewLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    _contentStack = [[UIStackView alloc] initWithArrangedSubviews:@[
+        title,
+        [self sectionLabel:LCLocalized(@"Update Source Type")],
+        _kindControl,
+        _fieldsHeaderLabel,
+        _githubCard,
+        _urlCard,
+        _previewLabel,
+    ]];
+    _contentStack.axis = UILayoutConstraintAxisVertical;
+    _contentStack.spacing = 12;
+    _contentStack.translatesAutoresizingMaskIntoConstraints = NO;
+    [_contentStack setCustomSpacing:16 afterView:title];
+    [_contentStack setCustomSpacing:8 afterView:_kindControl];
+    [self.view addSubview:_contentStack];
+    _cancelButton = [self cardButton:LCLocalized(@"Cancel")
+                             primary:NO action:@selector(cancel)];
+    _saveButton = [self cardButton:LCLocalized(@"Save")
+                           primary:YES action:@selector(saveTapped)];
+    UIStackView *buttons = [[UIStackView alloc]
+        initWithArrangedSubviews:@[_cancelButton, _saveButton]];
+    buttons.axis = UILayoutConstraintAxisHorizontal;
+    buttons.distribution = UIStackViewDistributionFillEqually;
+    buttons.spacing = 8;
+    buttons.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:buttons];
+    UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
+    if (@available(iOS 26.0, *)) {
+        _buttonsBottom = [buttons.bottomAnchor
+            constraintEqualToAnchor:self.view.bottomAnchor constant:-16];
+        _buttonsKeyboardBottom = [buttons.bottomAnchor
+            constraintEqualToAnchor:
+                self.view.keyboardLayoutGuide.topAnchor constant:-16];
+    } else {
+        _buttonsBottom = [buttons.bottomAnchor
+            constraintEqualToAnchor:
+                self.view.keyboardLayoutGuide.topAnchor constant:-16];
+    }
+    NSLayoutConstraint *buttonsWidth = [buttons.widthAnchor
+        constraintEqualToAnchor:safe.widthAnchor constant:-32];
+    buttonsWidth.priority = UILayoutPriorityDefaultHigh;
+    [NSLayoutConstraint activateConstraints:@[
+        [_contentStack.topAnchor constraintEqualToAnchor:safe.topAnchor constant:16],
+        [_contentStack.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:16],
+        [_contentStack.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-16],
+        [_contentStack.bottomAnchor constraintLessThanOrEqualToAnchor:buttons.topAnchor constant:-16],
+        [buttons.centerXAnchor constraintEqualToAnchor:safe.centerXAnchor],
+        [buttons.widthAnchor constraintLessThanOrEqualToConstant:340],
+        [buttons.leadingAnchor constraintGreaterThanOrEqualToAnchor:safe.leadingAnchor constant:16],
+        [buttons.trailingAnchor constraintLessThanOrEqualToAnchor:safe.trailingAnchor constant:-16],
+        buttonsWidth,
+        _buttonsBottom,
+    ]];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+        selector:@selector(keyboardFrameChanged:)
+            name:UIKeyboardWillChangeFrameNotification object:nil];
+    [self refreshEditorUI];
+    // Fit height before presentation: the detent resolver
+    // reads _fitHeight, so the sheet rises at final size.
+    _fitHeight = [self measuredFitHeightForWidth:390];
+    self.preferredContentSize = CGSizeMake(390, _fitHeight);
+    self.modalPresentationStyle = UIModalPresentationPageSheet;
     UISheetPresentationController *sheet =
-        self.navigationController.sheetPresentationController;
-    // Content-fit card detent like every other dialog:
-    // large/medium left a huge empty area under this
-    // short form (Hui 2026-12-28). Height is maintained
-    // in viewDidLayoutSubviews from the table content.
+        self.sheetPresentationController;
     sheet.prefersGrabberVisible = YES;
     sheet.preferredCornerRadius = 28;
     if (@available(iOS 16.0, *)) {
@@ -8800,8 +8963,7 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
             [UISheetPresentationControllerDetent
                 customDetentWithIdentifier:@"LCUpdaterSourceFit"
                 resolver:^CGFloat(id<UISheetPresentationControllerDetentResolutionContext> context) {
-                    __strong typeof(weakSelf) strongSelf =
-                        weakSelf;
+                    __strong typeof(weakSelf) strongSelf = weakSelf;
                     CGFloat height = strongSelf
                         ? strongSelf->_fitHeight : 0;
                     return height > 0
@@ -8813,47 +8975,82 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
             UISheetPresentationControllerDetent.mediumDetent,
             UISheetPresentationControllerDetent.largeDetent];
     }
-    LCUpdaterApplySolidSheetBackground(self.navigationController);
+    LCUpdaterApplySolidSheetBackground(self);
+}
+- (CGFloat)measuredFitHeightForWidth:(CGFloat)width {
+    CGFloat content = LCUpdaterStackContentHeight(
+        _contentStack, MAX(280, width - 32));
+    return 16 + content + 16 + LCScaledValue(48) + 16 +
+        LCUpdaterCardBottomInset(self.view);
+}
+- (void)keyboardFrameChanged:(NSNotification *)note {
+    if (!_buttonsKeyboardBottom) {
+        return;
+    }
+    CGRect frame = [note.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
+    CGRect keyboardInView = [self.view convertRect:frame fromView:nil];
+    BOOL overlaps = CGRectGetMaxX(keyboardInView) > CGRectGetMinX(self.view.bounds) &&
+        CGRectGetMinX(keyboardInView) < CGRectGetMaxX(self.view.bounds);
+    CGFloat overlap = overlaps
+        ? MAX(0, CGRectGetMaxY(self.view.bounds) - keyboardInView.origin.y)
+        : 0;
+    BOOL keyboardUp = overlap > self.view.safeAreaInsets.bottom;
+    _buttonsKeyboardBottom.active = keyboardUp;
+    _buttonsBottom.active = !keyboardUp;
+    [UIView animateWithDuration:0.25 animations:^{
+        [self.view layoutIfNeeded];
+    }];
+}
+/// Single refresh point replacing table reloadData:
+/// kind visibility, field locking, preview status.
+- (void)refreshEditorUI {
+    BOOL locked = _previewing || _savingSource || _matchingSHA;
+    _kindControl.selectedSegmentIndex = _kindIndex;
+    _kindControl.enabled = !locked;
+    _repoField.enabled = !locked;
+    _assetField.enabled = !locked;
+    _urlField.enabled = !locked;
+    _githubCard.hidden = _kindIndex != 0;
+    _urlCard.hidden = _kindIndex == 0;
+    _fieldsHeaderLabel.text = _kindIndex == 0
+        ? LCLocalized(@"GitHub Repository")
+        : LCLocalized(@"Download URL");
+    _previewLabel.hidden = !(_matchingSHA || _previewing);
+    if (_matchingSHA) {
+        _previewLabel.text = LCLocalized(@"Matching SHA…");
+    } else if (_kindIndex == 0) {
+        _previewLabel.text = LCLocalized(@"Reading Release history…");
+    }
+    [self.view setNeedsLayout];
 }
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
-    // Fit the sheet to nav bar + table content + bottom
-    // padding; re-resolve when the kind switch or the
-    // preview section changes the row count.
-    CGFloat navHeight = CGRectGetHeight(
-        self.navigationController.navigationBar.frame);
-    // Last section's actual bottom, not contentSize:
-    // contentSize tracks the table bounds in a tall
-    // sheet, so the detent self-locked tall.
-    NSInteger sections = [self.tableView numberOfSections];
-    if (sections <= 0) {
+    CGFloat width = CGRectGetWidth(self.view.bounds);
+    if (width <= 0) {
         return;
     }
-    CGFloat content = CGRectGetMaxY(
-        [self.tableView rectForSection:sections - 1]);
-    if (content <= 0) {
-        return;
-    }
-    CGFloat total = navHeight + content + 16 +
-        self.view.safeAreaInsets.bottom;
+    CGFloat total = [self measuredFitHeightForWidth:width];
     if (fabs(_fitHeight - total) > 1) {
+        LCUpdaterLogCardFit(@"SourceEditor", total,
+            total - 16 - LCScaledValue(48) - 16, self.view);
         _fitHeight = total;
-        self.preferredContentSize =
-            CGSizeMake(CGRectGetWidth(self.view.bounds), total);
-        UINavigationController *nav = self.navigationController;
-        nav.preferredContentSize = self.preferredContentSize;
-        if (@available(iOS 16.0, *)) {
-            [nav.sheetPresentationController invalidateDetents];
+        self.preferredContentSize = CGSizeMake(width, total);
+        // No invalidateDetents before first appear: resizing
+        // mid-presentation is what made the sheet shrink in
+        // from the top instead of rising from the bottom.
+        if (_didAppear && @available(iOS 16.0, *)) {
+            [self.sheetPresentationController invalidateDetents];
         }
     }
 }
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
+    _didAppear = YES;
     // 1.5.16: catch the interactive (swipe-down) dismissal. A pageSheet
     // dismissed by the user never calls any of our code, which used to
     // lose the 1.5.15 restart prompt for an import done right before.
     // The delegate is weak, so the page can point it at itself.
-    self.navigationController.presentationController.delegate = self;
+    self.presentationController.delegate = self;
 }
 - (void)presentationControllerDidDismiss:(UIPresentationController *)presentationController {
     (void)presentationController;
@@ -8879,7 +9076,7 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     if (!presenter) {
         // Safety net: never leave the editor on screen when UIKit cannot
         // tell us who presented it.
-        UIViewController *fallback = self.navigationController ?: self;
+        UIViewController *fallback = self;
         [fallback dismissViewControllerAnimated:YES completion:completion];
         return;
     }
@@ -8900,145 +9097,13 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
         [self notifyDismissedOnce];
     }];
 }
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
-    // No explanatory Preview section (no-footer rule); the
-    // status row only appears while matching/reading.
-    return (_matchingSHA || _previewing) ? 3 : 2;
-}
-- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    if (section == 0) {
-        return 1;
-    }
-    if (section == 1) {
-        return _kindIndex == 0 ? 2 : 1;
-    }
-    return 1;
-}
-- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
-    if (section == 0) {
-        return LCLocalized(@"Update Source Type");
-    }
-    if (section == 1) {
-        return _kindIndex == 0 ? LCLocalized(@"GitHub Repository") : LCLocalized(@"Download URL");
-    }
-    return LCLocalized(@"Preview");
-}
-- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-    (void)tableView; (void)section;
-    return nil;
-}
-- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
-    if (indexPath.section == 0) {
-        UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"kind"];
-        cell.selectionStyle = UITableViewCellSelectionStyleNone;
-        // No double white card around the segmented control.
-        cell.backgroundColor = [UIColor clearColor];
-        cell.contentView.backgroundColor = [UIColor clearColor];
-        UISegmentedControl *control = [[UISegmentedControl alloc] initWithItems:@[LCLocalized(@"GitHub"), LCLocalized(@"Direct URL"), @".deb"]];
-        control.selectedSegmentIndex = _kindIndex;
-        // Locked while asset resolution / save runs: edits
-        // mid-flight were silently overwritten by the
-        // callback saving the pre-edit source.
-        control.enabled =
-            !_previewing && !_savingSource && !_matchingSHA;
-        [control addTarget:self action:@selector(kindChanged:) forControlEvents:UIControlEventValueChanged];
-        control.translatesAutoresizingMaskIntoConstraints = NO;
-        [cell.contentView addSubview:control];
-        [NSLayoutConstraint activateConstraints:@[
-            [control.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:16],
-            [control.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-16],
-            [control.topAnchor constraintEqualToAnchor:cell.contentView.topAnchor constant:8],
-            [control.bottomAnchor constraintEqualToAnchor:cell.contentView.bottomAnchor constant:-8]
-        ]];
-        return cell;
-    }
-    if (indexPath.section == 1) {
-        UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"field"];
-        cell.selectionStyle = UITableViewCellSelectionStyleNone;
-        UITextField *field = [[UITextField alloc] init];
-        field.enabled =
-            !_previewing && !_savingSource && !_matchingSHA;
-        field.clearButtonMode = UITextFieldViewModeWhileEditing;
-        field.autocapitalizationType = UITextAutocapitalizationTypeNone;
-        field.autocorrectionType = UITextAutocorrectionTypeNo;
-        field.translatesAutoresizingMaskIntoConstraints = NO;
-        [cell.contentView addSubview:field];
-        [NSLayoutConstraint activateConstraints:@[
-            [field.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:16],
-            [field.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-16],
-            [field.topAnchor constraintEqualToAnchor:cell.contentView.topAnchor constant:8],
-            [field.bottomAnchor constraintEqualToAnchor:cell.contentView.bottomAnchor constant:-8]
-        ]];
-        if (_kindIndex == 0) {
-            // A preset (Search GitHub / import) is the
-            // user's explicit new binding and wins over the
-            // existing source; the old order silently
-            // re-saved the old repo, and kept its asset name
-            // for the new repo. Same-repo preset keeps the
-            // existing asset.
-            BOOL presetRebind = _presetRepo.length &&
-                [_presetRepo caseInsensitiveCompare:
-                     _existing.repo ?: @""] != NSOrderedSame;
-            if (indexPath.row == 0) {
-                field.placeholder = @"owner/repo";
-                field.keyboardType = UIKeyboardTypeDefault;
-                field.text = _repoField ? _repoField.text
-                    : (_presetRepo.length ? _presetRepo
-                                          : _existing.repo);
-                _repoField = field;
-            } else {
-                field.placeholder = LCLocalized(@"Asset name (optional)");
-                field.text = _assetField ? _assetField.text
-                    : (self.presetAssetName.length
-                           ? self.presetAssetName
-                           : (presetRebind ? @""
-                                           : _existing.assetName));
-                _assetField = field;
-            }
-        } else {
-            field.placeholder = @"https://…";
-            field.keyboardType = UIKeyboardTypeURL;
-            field.text = _urlField ? _urlField.text
-                : (_presetURL.length ? _presetURL
-                                     : _existing.urlString);
-            _urlField = field;
-        }
-        return cell;
-    }
-    UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"preview"];
-    cell.selectionStyle = UITableViewCellSelectionStyleNone;
-    UILabel *label = [[UILabel alloc] init];
-    label.font = LCScaledFont(14, UIFontWeightRegular);
-    label.textColor = [UIColor secondaryLabelColor];
-    label.numberOfLines = 0;
-    label.adjustsFontForContentSizeCategory = YES;
-    label.translatesAutoresizingMaskIntoConstraints = NO;
-    if (_matchingSHA) {
-        label.text = LCLocalized(@"Matching SHA…");
-    } else if (_kindIndex == 0) {
-        label.text = _previewing ? LCLocalized(@"Reading Release history…") : LCLocalized(@"Saving will match the asset across Release history.");
-    } else if (_kindIndex == 1) {
-        label.text = LCLocalized(@"After saving, the file will be downloaded and its hash compared to check for updates.");
-    } else {
-        label.text = LCLocalized(@"After saving, the .deb will be downloaded and the hash of its .dylib compared to check for updates.");
-    }
-    [cell.contentView addSubview:label];
-    [NSLayoutConstraint activateConstraints:@[
-        [label.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:16],
-        [label.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-16],
-        [label.topAnchor constraintEqualToAnchor:cell.contentView.topAnchor constant:8],
-        [label.bottomAnchor constraintEqualToAnchor:cell.contentView.bottomAnchor constant:-8]
-    ]];
-    _previewLabel = label;
-    return cell;
-}
 - (void)kindChanged:(UISegmentedControl *)control {
     if (_previewing || _savingSource || _matchingSHA) {
         control.selectedSegmentIndex = _kindIndex;
         return;
     }
     _kindIndex = control.selectedSegmentIndex;
-    [self.tableView reloadData];
+    [self refreshEditorUI];
 }
 /// The fields still describe the source asset resolution
 /// started from (defense if a lock path is bypassed).
@@ -9067,6 +9132,11 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
                                                             preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"OK") style:UIAlertActionStyleDefault handler:nil]];
     LCUpdaterPresentResult(self, alert);
+}
+- (void)setSaveButtonTitle:(NSString *)title {
+    UIButtonConfiguration *config = _saveButton.configuration;
+    config.title = title;
+    _saveButton.configuration = config;
 }
 - (void)saveTapped {
     if (_savingSource || _matchingSHA || _previewing) {
@@ -9175,12 +9245,10 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
         return;
     }
     _savingSource = YES;
-    self.navigationItem.leftBarButtonItem.enabled = NO;
-    self.navigationItem.rightBarButtonItem.title =
-        LCLocalized(@"Saving…");
-    self.navigationItem.rightBarButtonItem.enabled = NO;
+    _cancelButton.enabled = NO;
+    [self setSaveButtonTitle:LCLocalized(@"Saving…")];
+    _saveButton.enabled = NO;
     self.modalInPresentation = YES;
-    self.navigationController.modalInPresentation = YES;
     NSString *relativePath = _item.relativePath;
     NSArray<LCUpdaterTweakItem *> *siblings =
         self.additionalItems ?: @[];
@@ -9236,12 +9304,10 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
         LCUpdaterTweakSourceViewController *controller = weakSelf;
         if (controller) {
             controller->_savingSource = NO;
-            controller.navigationItem.leftBarButtonItem.enabled = YES;
-            controller.navigationItem.rightBarButtonItem.title =
-                LCLocalized(@"Save");
-            controller.navigationItem.rightBarButtonItem.enabled = YES;
+            controller->_cancelButton.enabled = YES;
+            [controller setSaveButtonTitle:LCLocalized(@"Save")];
+            controller->_saveButton.enabled = YES;
             controller.modalInPresentation = NO;
-            controller.navigationController.modalInPresentation = NO;
         }
         if (completion) {
             completion();
@@ -9278,8 +9344,8 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
 }
 - (void)resolveGitHubAssetAndSave:(LCUpdaterTweakSource *)source {
     _previewing = YES;
-    self.navigationItem.rightBarButtonItem.enabled = NO;
-    [self.tableView reloadData];
+    _saveButton.enabled = NO;
+    [self refreshEditorUI];
     NSString *preferredName = _item.displayName;
     __weak typeof(self) weakSelf = self;
     [[LCUpdaterSelfUpdate sharedUpdater] fetchTweakAssetNamesForRepo:source.repo
@@ -9298,8 +9364,8 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
             return;
         }
         strongSelf->_previewing = NO;
-        strongSelf.navigationItem.rightBarButtonItem.enabled = YES;
-        [strongSelf.tableView reloadData];
+        strongSelf->_saveButton.enabled = YES;
+        [strongSelf refreshEditorUI];
         if (![strongSelf fieldsStillMatchResolvingSource:source]) {
             [strongSelf showErrorMessage:LCLocalized(
                 @"The source changed while loading. "
@@ -9364,13 +9430,11 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     // SHA match must finish (or fail) before dismissal, or
     // the list re-check reports a phantom update. Cancel
     // disabled, swipe-down blocked, Save reads Saving….
-    self.navigationItem.leftBarButtonItem.enabled = NO;
-    self.navigationItem.rightBarButtonItem.title =
-        LCLocalized(@"Saving…");
-    self.navigationItem.rightBarButtonItem.enabled = NO;
+    _cancelButton.enabled = NO;
+    [self setSaveButtonTitle:LCLocalized(@"Saving…")];
+    _saveButton.enabled = NO;
     self.modalInPresentation = YES;
-    self.navigationController.modalInPresentation = YES;
-    [self.tableView reloadData];
+    [self refreshEditorUI];
     // Multi-dylib .deb: every bound sibling needs its own SHA
     // match (the .deb check hashes the dylib matching each
     // file name), run one at a time so downloads never race.
@@ -9391,13 +9455,11 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
             return;
         }
         _matchingSHA = NO;
-        self.navigationItem.leftBarButtonItem.enabled = YES;
-        self.navigationItem.rightBarButtonItem.title =
-            LCLocalized(@"Save");
-        self.navigationItem.rightBarButtonItem.enabled = YES;
+        _cancelButton.enabled = YES;
+        [self setSaveButtonTitle:LCLocalized(@"Save")];
+        _saveButton.enabled = YES;
         self.modalInPresentation = NO;
-        self.navigationController.modalInPresentation = NO;
-        [self.tableView reloadData];
+        [self refreshEditorUI];
         if (failure.length) {
             // The source is saved; only the SHA match failed. Tell the
             // user, then dismiss — the re-check may still report an

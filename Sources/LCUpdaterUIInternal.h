@@ -137,7 +137,7 @@ extern const CGFloat kCurrentBadgeHeight;
 /// without running them (breaks handler->alert cycles).
 - (void)lc_discardWithoutResolving;
 @end
-@interface LCUpdaterTweakSourceViewController : UITableViewController <UIAdaptivePresentationControllerDelegate>
+@interface LCUpdaterTweakSourceViewController : UIViewController <UIAdaptivePresentationControllerDelegate>
 - (instancetype)initWithItem:(LCUpdaterTweakItem * _Nonnull)item
                   presetKind:(nullable NSString *)kind
                    presetURL:(nullable NSString *)url
@@ -267,6 +267,18 @@ CGFloat LCScaledValue(CGFloat value);
 /// with a large blank under the buttons (Hui 2026-12-28
 /// download card). Rows are measured individually instead.
 CGFloat LCUpdaterStackContentHeight(UIStackView *stack, CGFloat width);
+/// Bottom inset a card sheet must reserve below its buttons.
+/// iOS 26 page sheets float above the home indicator, yet the
+/// sheet view still reports safeAreaInsets.bottom ~= 34:
+/// reserving it left a 16+34 blank under every card's buttons
+/// (Hui 2026-12-28 screenshots, measured detent = content +
+/// 32 + 34). Floating sheets reserve 0 and anchor to the view
+/// bottom; older sheets reach the screen bottom and keep the
+/// safe-area inset.
+CGFloat LCUpdaterCardBottomInset(UIView *view);
+NSLayoutYAxisAnchor *LCUpdaterCardBottomAnchor(UIView *view);
+void LCUpdaterLogCardFit(NSString *name, CGFloat detent,
+                         CGFloat content, UIView *view);
 void LCSizeTableHeader(UITableView * _Nullable tableView, UIView * _Nullable header);
 UIBarButtonItem *LCSymbolBarItem(NSString *symbol, NSString * _Nullable fallbackTitle, id _Nullable target, SEL action);
 BOOL LCUpdaterBeginWaitingOperation(NSString *key, id _Nullable alert);
