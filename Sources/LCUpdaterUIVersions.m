@@ -2752,7 +2752,22 @@ typedef struct {
     return _sourceApps.count > 1;
 }
 - (NSInteger)versionsSectionIndex {
-    return [self hasSourcePicker] ? 1 : 0;
+    // Derive from sectionKindAtIndex: instead of mirroring
+    // its arithmetic: the Copy section moved first
+    // (2026-12-28) and the hand-mirrored
+    // hasSourcePicker-only offset silently pointed every
+    // version-row reload (Expand/Translate/coalesced) one
+    // section too high, at the 48pt Copy header row
+    // (ExpandDiag: reloadRows section=0, version rows in
+    // section=1).
+    NSInteger sections = [self numberOfSectionsInTableView:nil];
+    for (NSInteger section = 0; section < sections; section++) {
+        if ([self sectionKindAtIndex:section] ==
+            LCUpdaterVersionsSectionVersions) {
+            return section;
+        }
+    }
+    return -1;
 }
 - (void)selectSourceAtIndex:(NSInteger)index {
     if (_pendingSnapshot) {
@@ -4754,10 +4769,10 @@ typedef struct {
                 .size.height;
         }
     }
-    LCUpdaterLog(@"ExpandDiag toggle row=%ld %d->%d "
+    LCUpdaterLog(@"ExpandDiag toggle section=%ld row=%ld %d->%d "
                  @"heightBefore=%.1f",
-                 (long)versionIndex, wasExpanded, !wasExpanded,
-                 heightBefore);
+                 (long)section, (long)versionIndex,
+                 wasExpanded, !wasExpanded, heightBefore);
     [self reloadVersionRow:versionIndex animated:YES];
     if (section >= 0 && self.isViewLoaded) {
         NSInteger displayRow = versionIndex;
