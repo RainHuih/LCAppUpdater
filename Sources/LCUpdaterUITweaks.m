@@ -8800,8 +8800,10 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
             [UISheetPresentationControllerDetent
                 customDetentWithIdentifier:@"LCUpdaterSourceFit"
                 resolver:^CGFloat(id<UISheetPresentationControllerDetentResolutionContext> context) {
-                    CGFloat height = weakSelf
-                        ? weakSelf->_fitHeight : 0;
+                    __strong typeof(weakSelf) strongSelf =
+                        weakSelf;
+                    CGFloat height = strongSelf
+                        ? strongSelf->_fitHeight : 0;
                     return height > 0
                         ? MIN(height, context.maximumDetentValue)
                         : LCScaledValue(320);
