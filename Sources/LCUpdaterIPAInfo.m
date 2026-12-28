@@ -260,6 +260,7 @@ LCUpdaterIPAInfo *LCUpdaterReadIPAInfo(NSString *path) {
     }
     uint64_t *entryLocals = NULL;
     uint64_t *entryComps = NULL;
+    uint64_t *entryUncomps = NULL;
     uint16_t *entryFlags = NULL;
     @try {
         unsigned long long fileSize = [fh seekToEndOfFile];
@@ -307,7 +308,10 @@ LCUpdaterIPAInfo *LCUpdaterReadIPAInfo(NSString *path) {
             sizeof(uint64_t) * MAX(declaredEntries, 1));
         entryFlags = malloc(
             sizeof(uint16_t) * MAX(declaredEntries, 1));
-        if (!entryLocals || !entryComps || !entryFlags) {
+        entryUncomps = malloc(
+            sizeof(uint64_t) * MAX(declaredEntries, 1));
+        if (!entryLocals || !entryComps || !entryFlags ||
+            !entryUncomps) {
             return nil;
         }
         NSMutableArray<NSDictionary *> *candidates =
@@ -342,6 +346,7 @@ LCUpdaterIPAInfo *LCUpdaterReadIPAInfo(NSString *path) {
             entryLocals[entriesSeen - 1] = local;
             entryComps[entriesSeen - 1] = comp;
             entryFlags[entriesSeen - 1] = flags;
+            entryUncomps[entriesSeen - 1] = uncomp;
             {
                 const uint8_t *nb0 = p + 46;
                 NSUInteger effLen = nameLen;
@@ -546,14 +551,23 @@ LCUpdaterIPAInfo *LCUpdaterReadIPAInfo(NSString *path) {
             if (i == bestIndex) continue;
             uint64_t otherStart = entryLocals[i];
             uint64_t otherComp = entryComps[i];
-            uint64_t descriptorBytes =
+            // Widest descriptor (zip64 sizes + signature);
+            // the actual length is resolved below once the
+            // local header is read. Assuming 24 for every
+            // flagged entry overestimated the span of the
+            // common 16-byte descriptor by 8 and falsely
+            // overlapped an identity plist packed directly
+            // after it (streaming writers such as CI-built
+            // unsigned IPAs emit descriptor-flagged entries
+            // back to back).
+            uint64_t widestDescriptor =
                 (entryFlags[i] & 0x8) ? 24 : 0;
             // Widest span the local name/extra lengths
             // (u16 each) could give this entry; only an
             // entry that could reach the identity range
             // is worth a local-header read.
             uint64_t widestEnd = otherStart + 30 + 65535 +
-                65535 + otherComp + descriptorBytes;
+                65535 + otherComp + widestDescriptor;
             if (otherStart >= identityEnd ||
                 widestEnd <= bestLocal) continue;
             [fh seekToFileOffset:otherStart];
@@ -561,9 +575,27 @@ LCUpdaterIPAInfo *LCUpdaterReadIPAInfo(NSString *path) {
             if (olh.length < 30 ||
                 LE32(olh.bytes) != 0x04034b50) return nil;
             const uint8_t *ob = olh.bytes;
-            uint64_t otherEnd = otherStart + 30 +
-                LE16(ob+26) + LE16(ob+28) + otherComp +
-                descriptorBytes;
+            uint64_t otherDataEnd = otherStart + 30 +
+                LE16(ob+26) + LE16(ob+28) + otherComp;
+            uint64_t descriptorBytes = 0;
+            if (entryFlags[i] & 0x8) {
+                // Descriptor: optional PK\x07\x08 signature,
+                // CRC, then compressed/uncompressed sizes —
+                // 8-byte sizes only for a zip64 entry
+                // (version-needed 45 or a size at the
+                // sentinel), 4-byte otherwise.
+                BOOL zip64 = LE16(ob+4) >= 45 ||
+                    otherComp >= 0xFFFFFFFFULL ||
+                    entryUncomps[i] >= 0xFFFFFFFFULL;
+                descriptorBytes = zip64 ? 20 : 12;
+                [fh seekToFileOffset:otherDataEnd];
+                NSData *sig = [fh readDataOfLength:4];
+                if (sig.length == 4 &&
+                    LE32(sig.bytes) == 0x08074b50) {
+                    descriptorBytes += 4;
+                }
+            }
+            uint64_t otherEnd = otherDataEnd + descriptorBytes;
             if (otherStart < identityEnd &&
                 bestLocal < otherEnd) return nil;
         }
@@ -616,6 +648,7 @@ LCUpdaterIPAInfo *LCUpdaterReadIPAInfo(NSString *path) {
         free(entryLocals);
         free(entryComps);
         free(entryFlags);
+        free(entryUncomps);
         [fh closeFile];
     }
 }

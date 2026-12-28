@@ -48,6 +48,43 @@ static NSData *MakeZipEntries(NSArray *entries){
  [zip appendBytes:&eo length:sizeof(eo)];
  return zip;
 }
+
+// Stored zip whose first entry is descriptor-flagged (bit 3,
+// local crc/sizes zero, descriptor after the data) packed
+// directly before the identity plist — the layout streaming
+// writers emit. Descriptor is 16 bytes with signature, 12
+// without; neither may read as overlapping the plist.
+static NSData *MakeZipDescriptorBeforePlist(NSData *pd, BOOL withSig){
+ NSMutableData *zip=[NSMutableData data];
+ NSData *blobName=[@"Payload/Example.app/blob" dataUsingEncoding:NSUTF8StringEncoding];
+ NSData *blob=[@"blob-data" dataUsingEncoding:NSUTF8StringEncoding];
+ uint32_t blobCRC=(uint32_t)crc32(crc32(0L,Z_NULL,0),blob.bytes,(uInt)blob.length);
+ struct __attribute__((packed)){uint32_t sig;uint16_t ver,flags,method,time,date;uint32_t crc,comp,uncomp;uint16_t nl,el;}
+  lh1={0x04034b50,20,0x8,0,0,0,0,0,0,(uint16_t)blobName.length,0};
+ [zip appendBytes:&lh1 length:sizeof(lh1)];[zip appendData:blobName];[zip appendData:blob];
+ if(withSig){uint32_t dsig=0x08074b50;[zip appendBytes:&dsig length:4];}
+ uint32_t dvals[3]={blobCRC,(uint32_t)blob.length,(uint32_t)blob.length};
+ [zip appendBytes:dvals length:sizeof(dvals)];
+ NSData *nameData=[@"Payload/Example.app/Info.plist" dataUsingEncoding:NSUTF8StringEncoding];
+ uint32_t crc=(uint32_t)crc32(crc32(0L,Z_NULL,0),pd.bytes,(uInt)pd.length);
+ NSUInteger plistLocal=zip.length;
+ struct __attribute__((packed)){uint32_t sig;uint16_t ver,flags,method,time,date;uint32_t crc,comp,uncomp;uint16_t nl,el;}
+  lh2={0x04034b50,20,0,0,0,0,crc,(uint32_t)pd.length,(uint32_t)pd.length,(uint16_t)nameData.length,0};
+ [zip appendBytes:&lh2 length:sizeof(lh2)];[zip appendData:nameData];[zip appendData:pd];
+ NSUInteger cdOffset=zip.length;
+ struct __attribute__((packed)){uint32_t sig;uint16_t vmade,vneed,flags,method,time,date;uint32_t crc,comp,uncomp;uint16_t nl,el,cl,disk;uint16_t iattr;uint32_t eattr,local;}
+  cd1={0x02014b50,(3<<8)|20,20,0x8,0,0,0,blobCRC,(uint32_t)blob.length,(uint32_t)blob.length,(uint16_t)blobName.length,0,0,0,0,0100644<<16,0};
+ [zip appendBytes:&cd1 length:sizeof(cd1)];[zip appendData:blobName];
+ struct __attribute__((packed)){uint32_t sig;uint16_t vmade,vneed,flags,method,time,date;uint32_t crc,comp,uncomp;uint16_t nl,el,cl,disk;uint16_t iattr;uint32_t eattr,local;}
+  cd2={0x02014b50,(3<<8)|20,20,0,0,0,0,crc,(uint32_t)pd.length,(uint32_t)pd.length,(uint16_t)nameData.length,0,0,0,0,0100644<<16,(uint32_t)plistLocal};
+ [zip appendBytes:&cd2 length:sizeof(cd2)];[zip appendData:nameData];
+ NSUInteger cdSize=zip.length-cdOffset;
+ struct __attribute__((packed)){uint32_t sig;uint16_t disk,cddisk,entries,total;uint32_t size,offset;uint16_t comment;}
+  eo={0x06054b50,0,0,2,2,(uint32_t)cdSize,(uint32_t)cdOffset,0};
+ [zip appendBytes:&eo length:sizeof(eo)];
+ return zip;
+}
+
 int main(void){@autoreleasepool{
  CHECK(fabs(LCUpdaterSmoothedSpeed(0,100)-100)<0.001);
  CHECK(fabs(LCUpdaterSmoothedSpeed(100,200)-130)<0.001);
@@ -563,6 +600,16 @@ int main(void){@autoreleasepool{
   [zip appendBytes:&eo length:sizeof(eo)];
   [zip writeToFile:path atomically:YES];
   CHECK(LCUpdaterReadIPAInfo(path)==nil);
+ }
+
+ // Descriptor-flagged entry packed before the plist reads fine.
+ for (NSNumber *withSig in @[@YES, @NO]) {
+  [MakeZipDescriptorBeforePlist(pd, withSig.boolValue)
+      writeToFile:path atomically:YES];
+  LCUpdaterIPAInfo *descInfo = LCUpdaterReadIPAInfo(path);
+  CHECK(descInfo != nil);
+  CHECK([descInfo.bundleIdentifier
+      isEqualToString:@"com.example.app"]);
  }
  // Symlink leaf is refused (O_NOFOLLOW), matching the
  // structural check and content hash.
