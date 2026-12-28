@@ -28,5 +28,12 @@ void LCUpdaterLogClear(void);
 void LCUpdaterLogContentsAsync(
     void (^completion)(NSString *contents));
 void LCUpdaterLogClearAsync(void (^ _Nullable completion)(void));
+/// Invalidate the cached exact-secret set used for write-time
+/// redaction. Call after any stored-secret write (GitHub
+/// token, translation key, UDID): without it a rotated
+/// arbitrary-shape key (custom gateway, no known prefix)
+/// was missing from write-time redaction for up to the
+/// 30-second cache window. Cheap: one atomic increment.
+void LCUpdaterLogInvalidateExactSecrets(void);
 
 NS_ASSUME_NONNULL_END

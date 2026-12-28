@@ -2,6 +2,7 @@
 // Copyright (c) 2026 LCAppUpdater contributors. MIT License.
 
 #import "LCUpdaterUIInternal.h"
+#import "LCUpdaterSyncPayload.h"
 
 /// Defined in LCUpdaterUIDownloads.m; declared here
 /// because LCUpdaterUIInternal.h is out of scope for
@@ -3686,6 +3687,23 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         if ([key isEqualToString:LCUpdaterFollowBaselinesDefaultsKey]) {
             value = LCUpdaterSanitizedFollowBaselines(value);
         }
+        if ([key isEqualToString:LCUpdaterTweakSourcesDefaultsKey]) {
+            // Whole-package store like bindings: a source URL
+            // carrying credentials (or a bare credential in a
+            // future field) must not ride into the exported
+            // file, which users share and store in cloud
+            // drives. Ordinary source URLs pass unchanged.
+            NSUInteger dropped = 0;
+            value = LCUpdaterSanitizedTweakSources(value,
+                                                   &dropped);
+            if (dropped) {
+                LCUpdaterLog(@"Config backup export: dropped "
+                             @"%lu tweak source(s) that failed "
+                             @"sanitization (credential-bearing "
+                             @"URL, schema, or unsafe path)",
+                             (unsigned long)dropped);
+            }
+        }
         prefs[key] = value;
     }
     // Entry mode always materialized (migration included) so
@@ -3936,6 +3954,22 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         }
         if ([key isEqualToString:LCUpdaterAppBindingsDefaultsKey]) {
             value = LCUpdaterSanitizedAppBindings(value);
+        }
+        if ([key isEqualToString:LCUpdaterTweakSourcesDefaultsKey]) {
+            // Same sanitizer as export: a crafted backup must
+            // not plant unvalidated registry keys/values (or
+            // credential-bearing URLs) the export side would
+            // have refused to write.
+            NSUInteger dropped = 0;
+            value = LCUpdaterSanitizedTweakSources(value,
+                                                   &dropped);
+            if (dropped) {
+                LCUpdaterLog(@"Config restore: dropped %lu "
+                             @"tweak source(s) that failed "
+                             @"sanitization (credential-bearing "
+                             @"URL, schema, or unsafe path)",
+                             (unsigned long)dropped);
+            }
         }
         // A backup carrying the same source twice (or two spellings
         // of it) restores as one source.

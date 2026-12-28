@@ -147,6 +147,15 @@ int main(void) {
         NSString *exact = LCUpdaterDiagnosticsScrubbedTextWithSecrets(
             @"saved value hunter2hunter2 in log", @[@"hunter2hunter2"]);
         CHECK(!LCContains(exact, @"hunter2"), "exact secret removed");
+        // Prefix-related secrets, short first: the long
+        // secret's tail must not survive.
+        NSString *prefixPair =
+            LCUpdaterDiagnosticsScrubbedTextWithSecrets(
+                @"key abcd1234wxyz9876 rejected",
+                @[@"abcd1234", @"abcd1234wxyz9876"]);
+        CHECK(!LCContains(prefixPair, @"wxyz9876") &&
+                  !LCContains(prefixPair, @"abcd1234"),
+              "prefix-related secrets scrub whole");
 
         // Idempotent: scrubbing twice changes nothing.
         NSString *once = LCUpdaterDiagnosticsScrubbedText(

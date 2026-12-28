@@ -226,6 +226,13 @@ int main(void) {
                   @[@"FAKEKEY-1234", @"FAKEUDID-5678"], nil)
                   isEqualToString:@"key *** udid *** end"],
               @"exact secrets list redacted at write time");
+        // Prefix-related secrets (short first) scrub whole.
+        CHECK([LCUpdaterLogRedactedLineWithSecrets(
+                  @"key abcd1234wxyz9876 end",
+                  @[@"abcd1234", @"abcd1234wxyz9876"],
+                  nil)
+                  isEqualToString:@"key *** end"],
+              @"prefix-related secrets redacted whole");
         // Trimming: fits / exact fit keep everything.
         NSData *log = [@"aaaa\nbbbb\ncccc\ndddd\n"
             dataUsingEncoding:NSUTF8StringEncoding];

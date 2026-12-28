@@ -53,15 +53,29 @@ NSURL *LCUpdaterLogFileURL(void) {
 /// for 30 seconds: the translation-key collection reads
 /// five Keychain items, which must not run per log line,
 /// and a UDID read that logs its own failure must not
-/// re-enter collection for its own line. A key rotated
-/// inside the window is covered by the generic shapes
-/// until the next refresh; the export scrub always uses
-/// a fresh collection.
+/// re-enter collection for its own line. Stored-secret
+/// writes invalidate the cache via
+/// LCUpdaterLogInvalidateExactSecrets (generation counter),
+/// so a rotated arbitrary-shape key — no generic shape to
+/// cover it — enters write-time redaction immediately
+/// instead of after the 30-second window; the export scrub
+/// always uses a fresh collection.
+static _Atomic unsigned long long LCLogSecretsGeneration;
+
+void LCUpdaterLogInvalidateExactSecrets(void) {
+    atomic_fetch_add_explicit(&LCLogSecretsGeneration, 1,
+                              memory_order_relaxed);
+}
+
 static NSArray<NSString *> *LCUpdaterLogExactSecrets(void) {
     static NSArray<NSString *> *cached;
     static NSDate *cachedAt;
+    static unsigned long long cachedGeneration;
+    unsigned long long generation = atomic_load_explicit(
+        &LCLogSecretsGeneration, memory_order_relaxed);
     NSDate *now = [NSDate date];
     if (cached && cachedAt &&
+        generation == cachedGeneration &&
         [now timeIntervalSinceDate:cachedAt] < 30) {
         return cached;
     }
@@ -74,6 +88,10 @@ static NSArray<NSString *> *LCUpdaterLogExactSecrets(void) {
         LCUpdaterDeviceUDIDAllStoredCopies() ?: @[]];
     cached = [secrets allObjects];
     cachedAt = now;
+    // Generation read before collection: a write landing
+    // mid-collection bumps it past cachedGeneration, so the
+    // next line recollects instead of trusting this snapshot.
+    cachedGeneration = generation;
     return cached;
 }
 

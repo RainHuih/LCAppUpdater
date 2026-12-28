@@ -1049,17 +1049,33 @@ NSString *LCUpdaterDiagnosticsScrubbedTextWithSecrets(
     // Exact known secrets first, in every escaped spelling: pattern
     // rules below are the safety net for shapes, this removes the
     // actual saved values even if they have an unusual shape.
+    // Merge every secret's spellings and replace longest
+    // first globally: per-secret order left the tail of a
+    // longer secret behind when a shorter secret was its
+    // prefix ("abcd1234" replaced inside
+    // "abcd1234wxyz9876" -> "***wxyz9876").
+    NSMutableArray<NSString *> *spellings =
+        [NSMutableArray array];
     for (id secret in secrets ?: @[]) {
         if ([secret isKindOfClass:[NSString class]] &&
             [secret length] >= 4) {
-            for (NSString *spelling in
-                 LCDiagnosticsSecretSpellings(secret)) {
-                if (spelling.length >= 4) {
-                    result = [result
-                        stringByReplacingOccurrencesOfString:spelling
-                                                  withString:@"***"];
-                }
-            }
+            [spellings addObjectsFromArray:
+                LCDiagnosticsSecretSpellings(secret)];
+        }
+    }
+    [spellings sortUsingComparator:^NSComparisonResult(
+                   NSString *a, NSString *b) {
+        if (a.length != b.length) {
+            return a.length > b.length ? NSOrderedAscending
+                                       : NSOrderedDescending;
+        }
+        return [a compare:b];
+    }];
+    for (NSString *spelling in spellings) {
+        if (spelling.length >= 4) {
+            result = [result
+                stringByReplacingOccurrencesOfString:spelling
+                                          withString:@"***"];
         }
     }
     // PEM private key blocks, whole block including the base64

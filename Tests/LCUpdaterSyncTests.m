@@ -651,6 +651,108 @@ static void TestSanitize(void) {
               @{@"owner" : @"o", @"repo" : @"r/../x"})) == nil,
           "repo name traversal rejected");
 
+    // Tweak identity is a Tweaks-relative path: traversal /
+    // absolute / empty-component ids drop, and ".disabled"
+    // is file state, not identity — both spellings sanitize
+    // to the one canonical id.
+    for (NSString *badID in @[
+             @"../../x.dylib", @"/abs/x.dylib", @"a//b.dylib",
+             @"a/./b.dylib", @".hidden/x.dylib", @"..\\x.dylib",
+         ]) {
+        CHECK(LCUpdaterSyncSanitizedEntry(Entry(
+                  @"tweakSource", badID, kSyncTestNow,
+                  @"device-a",
+                  @{@"kind" : @"direct",
+                    @"url" : @"https://example.com/x.dylib"})) ==
+                  nil,
+              ([[NSString stringWithFormat:
+                    @"unsafe tweak id %@ rejected", badID]
+                  UTF8String]));
+    }
+    CHECK([LCUpdaterSyncSanitizedEntry(Entry(
+               @"tweakSource", @"Foo.dylib.disabled",
+               kSyncTestNow, @"device-a",
+               @{@"kind" : @"direct",
+                 @"url" : @"https://example.com/x.dylib"}))[@"id"]
+              isEqualToString:@"foo.dylib"],
+          "disabled tweak id canonicalizes to enabled spelling");
+    CHECK([LCUpdaterSyncSanitizedEntry(Entry(
+               @"tweakSource", @"global/Foo.framework",
+               kSyncTestNow, @"device-a",
+               @{@"kind" : @"github", @"repo" : @"o/r"}))[@"id"]
+              isEqualToString:@"global/foo.framework"],
+          "folder tweak id kept");
+
+    // Bare-credential prefix table matches the log table:
+    // gsk_/hf_/xai-/glpat-/npm_/ASIA under an innocent field
+    // name strip like sk-/ghp_ do.
+    for (NSString *bare in @[
+             @"gsk_0123456789abcdef0123",
+             @"hf_0123456789abcdef0123",
+             @"xai-0123456789abcdef0123",
+             @"glpat-0123456789abcdef0123",
+             @"npm_0123456789abcdef0123",
+             @"ASIA0123456789ABCDEF",
+         ]) {
+        NSDictionary *entry = LCUpdaterSyncSanitizedEntry(Entry(
+            @"tweakSource", @"t1", kSyncTestNow, @"device-a",
+            @{@"kind" : @"direct",
+              @"url" : @"https://example.com/x.dylib",
+              @"note" : bare}));
+        CHECK(entry != nil && entry[@"value"][@"note"] == nil,
+              ([[NSString stringWithFormat:
+                    @"bare credential %@ stripped", bare]
+                  UTF8String]));
+    }
+
+    // Config-backup tweak registry sanitizer (export and
+    // restore share it): ordinary source URLs pass, a
+    // credential-bearing URL drops its entry whole, unknown
+    // credential fields strip, unsafe registry paths drop,
+    // ".disabled" conflict keys keep their spelling.
+    {
+        NSUInteger dropped = 0;
+        NSDictionary *registry = @{
+            @"Foo.dylib" : @{@"kind" : @"direct",
+                             @"url" : @"https://example.com/f.dylib"},
+            @"Bar.dylib.disabled" : @{
+                @"kind" : @"github", @"repo" : @"o/r",
+                @"note" : @"gsk_0123456789abcdef0123",
+                @"future" : @"kept",
+            },
+            @"Baz.dylib" : @{
+                @"kind" : @"direct",
+                @"url" : @"https://example.com/b.dylib?token=abc123",
+            },
+            @"../evil.dylib" : @{@"kind" : @"direct",
+                                 @"url" : @"https://example.com/e.dylib"},
+            @"Qux.dylib" : @{@"kind" : @"future-kind",
+                             @"url" : @"https://example.com/q.dylib"},
+        };
+        NSDictionary *cleanRegistry =
+            LCUpdaterSanitizedTweakSources(registry, &dropped);
+        CHECK([cleanRegistry[@"Foo.dylib"][@"url"]
+                  isEqualToString:
+                      @"https://example.com/f.dylib"],
+              "backup sanitizer keeps ordinary source URL");
+        CHECK(cleanRegistry[@"Bar.dylib.disabled"] != nil &&
+                  cleanRegistry[@"Bar.dylib.disabled"][@"note"] ==
+                      nil &&
+                  [cleanRegistry[@"Bar.dylib.disabled"][@"future"]
+                      isEqualToString:@"kept"],
+              "backup sanitizer strips bare credential, keeps "
+              "disabled spelling and innocent fields");
+        CHECK(cleanRegistry[@"Baz.dylib"] == nil &&
+                  cleanRegistry[@"../evil.dylib"] == nil &&
+                  cleanRegistry[@"Qux.dylib"] == nil &&
+                  dropped == 3,
+              "backup sanitizer drops credential URL, unsafe "
+              "path, unknown kind and counts them");
+        CHECK(LCUpdaterSanitizedTweakSources(@"junk", NULL)
+                  .count == 0,
+              "backup sanitizer non-dictionary is empty");
+    }
+
     // URL-embedded credentials fail the entry closed, in any
     // string field: userinfo (any scheme), sensitive query or
     // fragment parameters, percent-encoded parameter names and

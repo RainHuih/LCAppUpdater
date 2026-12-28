@@ -145,6 +145,25 @@ NSString *LCUpdaterGitHubTokenRead(void) {
             [defaults removeObjectForKey:LCUpdaterGitHubTokenDefaultsKey];
                     resolved = keychain;
             logLine = @"GitHub token: removed legacy UserDefaults copy (Keychain copy kept)";
+        } else if (legacy &&
+                   readStatus != errSecSuccess &&
+                   readStatus != errSecItemNotFound) {
+            // Keychain read failed transiently (locked device,
+            // entitlement): keychain==nil here does not mean
+            // "no Keychain copy", so the legacy copy cannot be
+            // judged the newer write. Migrating it back could
+            // overwrite a newer Keychain token with a stale
+            // downgrade-era defaults copy. Serve legacy for
+            // this read only, keep it in place, and retry the
+            // comparison on the next read.
+            retryable = YES;
+            if (!gLoggedTransientFailure) {
+                logLine = [NSString stringWithFormat:
+                    @"GitHub token: Keychain read failed (OSStatus %d); serving UserDefaults copy without migrating it",
+                    (int)readStatus];
+                gLoggedTransientFailure = YES;
+            }
+            resolved = legacy;
         } else if (legacy) {
             // No Keychain copy, or a different one. A differing
             // defaults copy is the newer write — a fallback save
@@ -195,6 +214,9 @@ NSString *LCUpdaterGitHubTokenRead(void) {
 
 LCUpdaterTokenWriteResult LCUpdaterGitHubTokenWrite(NSString *token,
                                                    BOOL allowPlaintext) {
+    // Rotated/cleared token must enter (or leave) write-time
+    // log redaction now, not after the cache window.
+    LCUpdaterLogInvalidateExactSecrets();
     NSString *trimmed = LCUpdaterTokenTrimmedValue(token);
     NSString *logLine = nil;
     LCUpdaterTokenWriteResult result = LCUpdaterTokenWriteKeychain;
@@ -549,6 +571,7 @@ static void LCUDIDWrite(NSString *account,
                         BOOL *loaded,
                         BOOL *retryable,
                         BOOL *loggedFailure) {
+    LCUpdaterLogInvalidateExactSecrets();
     NSString *trimmed = [value
         stringByTrimmingCharactersInSet:
             [NSCharacterSet whitespaceAndNewlineCharacterSet]];

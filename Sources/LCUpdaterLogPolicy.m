@@ -7,13 +7,32 @@ NSString *LCUpdaterLogRedactedLineWithSecrets(
         NSString *line, NSArray<NSString *> *secrets,
         NSString *homePath) {
     NSString *redacted = line ?: @"";
+    // Longest first: caller order (an NSSet's allObjects)
+    // let a short prefix secret eat the head of a longer
+    // one and leave its tail. The >5 floor stays (unlike
+    // diagnostics/translation >=4): write-time redaction
+    // runs on every log line, and a 4-5 char exact value
+    // would mangle ordinary prose; no real stored secret
+    // (token/UDID/provider key) is that short.
+    NSMutableArray<NSString *> *usable = [NSMutableArray array];
     for (id secret in secrets ?: @[]) {
         if ([secret isKindOfClass:[NSString class]] &&
             [(NSString *)secret length] > 5) {
-            redacted = [redacted
-                stringByReplacingOccurrencesOfString:secret
-                                          withString:@"***"];
+            [usable addObject:secret];
         }
+    }
+    [usable sortUsingComparator:^NSComparisonResult(
+                NSString *a, NSString *b) {
+        if (a.length != b.length) {
+            return a.length > b.length ? NSOrderedAscending
+                                       : NSOrderedDescending;
+        }
+        return [a compare:b];
+    }];
+    for (NSString *secret in usable) {
+        redacted = [redacted
+            stringByReplacingOccurrencesOfString:secret
+                                      withString:@"***"];
     }
     // Compile the redaction patterns once, not per log line.
     // A pattern that fails to compile is skipped (nil entry

@@ -90,8 +90,25 @@ static void LCUpdaterSigNumber(LCUpdaterSigState *sig, NSNumber *value) {
         LCUpdaterSigField(sig, nil);
         return;
     }
-    double d = value.doubleValue;
-    LCUpdaterSigBytes(sig, &d, sizeof(d));
+    // Integer-typed numbers sign as int64: signing size via
+    // double aliased adjacent integers past 2^53. Floats
+    // normalize -0.0 to 0.0 (byte-different, value-equal —
+    // the alias caused a spurious rebuild, never a missed
+    // one). A type tag keeps 1 (int) and 1.0 (double) from
+    // colliding across the two encodings.
+    const char *type = value.objCType;
+    if (type && (type[0] == 'f' || type[0] == 'd')) {
+        double d = value.doubleValue;
+        if (d == 0) {
+            d = 0;
+        }
+        LCUpdaterSigRaw(sig, @"d:");
+        LCUpdaterSigBytes(sig, &d, sizeof(d));
+    } else {
+        long long v = value.longLongValue;
+        LCUpdaterSigRaw(sig, @"i:");
+        LCUpdaterSigBytes(sig, &v, sizeof(v));
+    }
 }
 static void LCUpdaterSigDate(LCUpdaterSigState *sig, NSDate *value) {
     if (!value) {
@@ -99,6 +116,9 @@ static void LCUpdaterSigDate(LCUpdaterSigState *sig, NSDate *value) {
         return;
     }
     double t = value.timeIntervalSince1970;
+    if (t == 0) {
+        t = 0;
+    }
     LCUpdaterSigBytes(sig, &t, sizeof(t));
 }
 static void LCUpdaterSigBool(LCUpdaterSigState *sig, BOOL value) {

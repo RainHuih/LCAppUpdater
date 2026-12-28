@@ -468,6 +468,32 @@ static NSInteger LCFailureHTTPStatus(NSString *errorMessage) {
     return [rest substringToIndex:3].integerValue;
 }
 
+/// Content verdicts: this row's text was refused or too
+/// long. Per-text, never per-config — they must be judged
+/// before parameter-shape wording, because gateways phrase
+/// them with shape vocabulary ("HTTP 400: invalid argument:
+/// input too long for context length", "max_tokens …
+/// maximum context length exceeded") and classifying those
+/// permanent silenced every other row for the cooldown.
+/// True account needles (quota, invalid key, balance) still
+/// win: they are checked before this in Classify.
+static BOOL LCIsContentFailureText(NSString *lower) {
+    for (NSString *needle in @[
+             @"content_filter", @"content filter",
+             @"content policy", @"content_policy",
+             @"moderation", @"refusal",
+             @"input too long", @"prompt too long",
+             @"input length", @"context length",
+             @"context window", @"maximum context",
+             @"too many tokens", @"request too large",
+             @"payload too large"]) {
+        if ([lower containsString:needle]) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
 LCUpdaterTranslationFailureClass
 LCUpdaterTranslationFailureClassify(NSString *errorMessage) {
     if (!errorMessage.length) {
@@ -541,6 +567,18 @@ LCUpdaterTranslationFailureClassify(NSString *errorMessage) {
         if ([lower containsString:needle]) {
             return LCUpdaterTranslationFailureClassAccount;
         }
+    }
+    // Content verdicts outrank shape wording (see
+    // LCIsContentFailureText): a context-length 400 that
+    // also says "invalid argument" / names max_tokens is
+    // this row's text being too long, not a broken config.
+    // Model-not-found phrasing is exempt — it is a config
+    // verdict even when the gateway mentions context.
+    if (LCIsContentFailureText(lower) &&
+        ![lower containsString:@"model not found"] &&
+        ![lower containsString:@"model_not_found"] &&
+        ![lower containsString:@"is not found for api version"]) {
+        return LCUpdaterTranslationFailureClassNone;
     }
     // Permanent config errors (wrong model id / invalid
     // argument / bad auth key form) will fail identically
@@ -661,6 +699,16 @@ BOOL LCUpdaterTranslationFailureIsAccountError(
 BOOL LCUpdaterTranslationFailureShouldTripBreaker(
         NSString *errorMessage, BOOL downgradeAttempted) {
     if (!errorMessage.length) {
+        return NO;
+    }
+    // Content first: shape wording inside a content verdict
+    // ("invalid argument: input too long…") must not trip,
+    // whatever Classify or the token branch below would say.
+    // True account needles still trip via Classify, so only
+    // skip when Classify agrees it is not an account error.
+    if (LCIsContentFailureText(errorMessage.lowercaseString) &&
+        LCUpdaterTranslationFailureClassify(errorMessage) !=
+            LCUpdaterTranslationFailureClassAccount) {
         return NO;
     }
     if (LCUpdaterTranslationFailureClassify(errorMessage) !=
@@ -1686,6 +1734,10 @@ static uint64_t LCAPIKeyMemoBatchGeneration;
 static uint64_t LCAPIKeyMemoGeneration;
 static BOOL LCAPIKeyMemoValid;
 static void LCInvalidateAPIKeyMemo(void) {
+    // Every key write/clear invalidates the memo; the log's
+    // exact-secret cache must follow, or a rotated key is
+    // absent from write-time log redaction for 30 seconds.
+    LCUpdaterLogInvalidateExactSecrets();
     [LCAPIKeyMemoLock() lock];
     LCAPIKeyMemoValid = NO;
     LCAPIKeyMemoIdentity = nil;
@@ -3464,6 +3516,20 @@ static void LCUsableSecretsAndSpellings(
         [spellings addObjectsFromArray:
             LCProviderSecretSpellings(secret)];
     }
+    // Global length-descending order, not per-secret: with
+    // prefix-related secrets ("abcd1234" and
+    // "abcd1234wxyz9876") replacing the short one's spelling
+    // first left the long secret's tail in the text. The
+    // per-secret sort inside LCProviderSecretSpellings only
+    // orders one secret's own spellings.
+    [spellings sortUsingComparator:^NSComparisonResult(
+                   NSString *a, NSString *b) {
+        if (a.length != b.length) {
+            return a.length > b.length ? NSOrderedAscending
+                                       : NSOrderedDescending;
+        }
+        return [a compare:b];
+    }];
     *usableOut = usable;
     *spellingsOut = spellings;
 }
@@ -4852,8 +4918,63 @@ NSDictionary *LCUpdaterTranslationDowngradedBody(
         ? @"max_tokens"
         : (body[@"max_completion_tokens"]
                ? @"max_completion_tokens" : nil);
+    // "max_tokens … maximum context length exceeded" is the
+    // input not fitting, not the output cap: halving
+    // max_tokens burns the downgrade budget on a content
+    // problem. Context/input/prompt wording therefore
+    // vetoes the too-large reading — unless the error also
+    // carries an explicit output cap ("maximum context 512,
+    // maximum allowed 384"), which the cap scan below
+    // already distinguishes from the context number.
+    BOOL contextWording =
+        [lower containsString:@"context"] ||
+        [lower containsString:@"input"] ||
+        [lower containsString:@"prompt"];
+    BOOL explicitOutputCap = NO;
+    if (contextWording && tokenKey &&
+        [body[tokenKey] isKindOfClass:[NSNumber class]]) {
+        NSInteger current =
+            ((NSNumber *)body[tokenKey]).integerValue;
+        for (NSString *pattern in @[
+                 @"(?:maximum|max value|at most|less than or equal to|<=|upper bound|limit)[^0-9.;]{0,24}([0-9]{2,6})(?![0-9])",
+                 @"([0-9]{2,6}) or less"]) {
+            NSRegularExpression *regex = [NSRegularExpression
+                regularExpressionWithPattern:pattern
+                                     options:
+                                         NSRegularExpressionCaseInsensitive
+                                       error:nil];
+            for (NSTextCheckingResult *match in [regex
+                     matchesInString:lower options:0
+                               range:NSMakeRange(
+                                         0, lower.length)]) {
+                if (match.numberOfRanges <= 1) {
+                    continue;
+                }
+                NSString *between = [lower substringWithRange:
+                    NSMakeRange(match.range.location,
+                                [match rangeAtIndex:1].location -
+                                    match.range.location)];
+                if ([between containsString:@"context"] ||
+                    [between containsString:@"input"] ||
+                    [between containsString:@"prompt"]) {
+                    continue;
+                }
+                NSInteger candidate = [lower
+                    substringWithRange:[match rangeAtIndex:1]]
+                    .integerValue;
+                if (candidate >= 128 && candidate < current) {
+                    explicitOutputCap = YES;
+                    break;
+                }
+            }
+            if (explicitOutputCap) {
+                break;
+            }
+        }
+    }
     BOOL tokenValueTooLarge = tokenKey &&
         [lower containsString:tokenKey] &&
+        (!contextWording || explicitOutputCap) &&
         ([lower containsString:@"too large"] ||
          [lower containsString:@"too high"] ||
          [lower containsString:@"greater than"] ||

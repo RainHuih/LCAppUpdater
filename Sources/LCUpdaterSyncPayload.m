@@ -527,7 +527,13 @@ static BOOL LCStringCarriesBareCredential(NSString *key, NSString *kind) {
              @"sk-", @"sk_live_", @"sk_test_", @"ghp_", @"gho_",
              @"ghu_", @"ghs_", @"ghr_", @"github_pat_", @"akia",
              @"xoxb-", @"xoxp-", @"xoxa-", @"xoxs-", @"AIza",
-             @"-----begin", @"bearer ",
+             // Aligned with the log/diagnostics shape table
+             // (gsk_/hf_/xai-/glpat-/npm_/ASIA): a bare key of
+             // one of these providers parked under an innocent
+             // field name in a whole-package store synced
+             // while the same shape was scrubbed from logs.
+             @"gsk_", @"hf_", @"xai-", @"glpat-", @"npm_",
+             @"asia", @"-----begin", @"bearer ",
          ]) {
         // Real tokens are long; the floor keeps a short
         // identity string that merely starts with a prefix
@@ -870,6 +876,42 @@ static BOOL LCValueMatchesKindSchema(id _Nullable value, NSString *kind) {
     return dict.count > 0;
 }
 
+/// Tweak-source identity is a Tweaks-relative path. The same
+/// safety rule the tweak layer applies before joining a path
+/// onto the Tweaks root: relative, no empty / dot / dotfile
+/// components. Without it a remote entry id ("../../x.dylib",
+/// "/abs/x.dylib", "a//b.dylib") passed the sanitizer and
+/// landed in the registry as an inert entry no UI surface
+/// could delete, round-tripping collect/apply forever.
+static BOOL LCIsSafeTweakRelativePath(NSString *path) {
+    if (!path.length || [path hasPrefix:@"/"] ||
+        [path containsString:@"\\"]) {
+        return NO;
+    }
+    for (NSString *component in
+         [path componentsSeparatedByString:@"/"]) {
+        if (!component.length || [component hasPrefix:@"."]) {
+            return NO;
+        }
+    }
+    return YES;
+}
+
+/// Canonical tweak sync id: the ".disabled" suffix is file
+/// state, not identity — "foo.dylib" and "foo.dylib.disabled"
+/// are one binding, and syncing both spellings as two ids
+/// made the registry index ambiguous so neither resolved.
+/// Apply preserves a local ".disabled" registry spelling;
+/// only the synced identity is normalized.
+static NSString *LCCanonicalTweakSyncID(NSString *entryID) {
+    NSString *lower = entryID.lowercaseString;
+    if ([lower hasSuffix:@".disabled"]) {
+        lower = [lower substringToIndex:
+                     lower.length - @".disabled".length];
+    }
+    return lower;
+}
+
 static NSDictionary<NSString *, id> *_Nullable LCSanitizedEntryInternal(
     id _Nullable entry, BOOL isRemote, long long now, BOOL *_Nullable clamped) {
     if (clamped) {
@@ -947,6 +989,13 @@ static NSDictionary<NSString *, id> *_Nullable LCSanitizedEntryInternal(
         [kind isEqualToString:LCUpdaterSyncKindIgnored];
     sanitized[@"id"] = LCSingletonIDForKind(kind) ?:
         (lowercaseID ? entryID.lowercaseString : entryID);
+    if ([kind isEqualToString:LCUpdaterSyncKindTweakSource]) {
+        NSString *canonical = LCCanonicalTweakSyncID(entryID);
+        if (!LCIsSafeTweakRelativePath(canonical)) {
+            return nil;
+        }
+        sanitized[@"id"] = canonical;
+    }
     sanitized[@"updatedAt"] = @(updatedAt);
     sanitized[@"deviceId"] = deviceID;
     if (deleted) {
@@ -976,6 +1025,72 @@ static NSDictionary<NSString *, id> *_Nullable LCSanitizedEntryInternal(
 NSDictionary<NSString *, id> *_Nullable LCUpdaterSyncSanitizedEntry(
     NSDictionary<NSString *, id> *_Nullable entry) {
     return LCSanitizedEntryInternal(entry, NO, 0, NULL);
+}
+
+/// Config-backup export/restore sanitizer for the tweak-source
+/// registry (path -> source dictionary). The registry is a
+/// whole-package store like bindings, but backup export and
+/// restore used to pass it through raw: a direct/deb url
+/// carrying ?token=…/userinfo, a sensitive-named field, or a
+/// bare credential under an innocent future field name went
+/// into the exported JSON verbatim (backups get shared and
+/// stored in cloud drives), and a crafted backup could plant
+/// arbitrary registry keys/values on restore. Same standard
+/// as sync: sensitive keys and bare credentials stripped,
+/// credential-bearing URLs and schema/path violations drop
+/// the entry whole. Ordinary source URLs are kept as-is —
+/// only the credential part is refused, never redacted into
+/// a different source. Registry keys keep their spelling
+/// (including ".disabled": enabled/disabled conflict keys
+/// are distinct local state); case-variant duplicates keep
+/// the first in sorted order, matching collect.
+NSDictionary<NSString *, id> *LCUpdaterSanitizedTweakSources(
+    id _Nullable raw, NSUInteger *_Nullable droppedCount) {
+    if (droppedCount) {
+        *droppedCount = 0;
+    }
+    if (![raw isKindOfClass:[NSDictionary class]]) {
+        return @{};
+    }
+    NSDictionary *registry = (NSDictionary *)raw;
+    NSMutableDictionary<NSString *, id> *clean =
+        [NSMutableDictionary dictionary];
+    NSMutableSet<NSString *> *seenLower = [NSMutableSet set];
+    NSUInteger dropped = 0;
+    NSArray *keys = [registry.allKeys
+        sortedArrayUsingComparator:^NSComparisonResult(id a, id b) {
+            return [[a description] compare:[b description]];
+        }];
+    for (id key in keys) {
+        if (![key isKindOfClass:[NSString class]]) {
+            dropped++;
+            continue;
+        }
+        NSString *path = [(NSString *)key
+            stringByTrimmingCharactersInSet:
+                [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        NSString *lower = path.lowercaseString;
+        if (!LCIsSafeTweakRelativePath(path) ||
+            [seenLower containsObject:lower]) {
+            dropped++;
+            continue;
+        }
+        BOOL ok = YES;
+        id value = LCSanitizedValue(registry[key],
+                                    LCUpdaterSyncKindTweakSource,
+                                    nil, 1, &ok);
+        if (!ok || !LCValueMatchesKindSchema(
+                        value, LCUpdaterSyncKindTweakSource)) {
+            dropped++;
+            continue;
+        }
+        [seenLower addObject:lower];
+        clean[path] = value;
+    }
+    if (droppedCount) {
+        *droppedCount = dropped;
+    }
+    return [clean copy];
 }
 
 /// Sanitized "kind/id" descriptor for a dropped entry. The raw

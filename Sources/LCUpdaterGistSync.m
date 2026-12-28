@@ -383,6 +383,20 @@ static NSString *LCTrimmedLowercaseID(NSString *entryID) {
         .lowercaseString;
 }
 
+/// Tweak sync identity: trimmed/lowercased with the
+/// ".disabled" file-state suffix stripped, matching the
+/// sanitizer's canonicalization. Collect/meta/apply must
+/// all derive this spelling or one binding is two ids
+/// (enabled vs disabled) fighting in the registry.
+static NSString *LCTweakSyncID(NSString *path) {
+    NSString *lower = LCTrimmedLowercaseID(path ?: @"");
+    if ([lower hasSuffix:@".disabled"]) {
+        lower = [lower substringToIndex:
+                     lower.length - @".disabled".length];
+    }
+    return lower;
+}
+
 static BOOL LCIsValidGistId(NSString *_Nullable gistId) {
     if (!gistId.length || gistId.length > 64) {
         return NO;
@@ -1539,6 +1553,19 @@ didCompleteWithError:(NSError *_Nullable)error {
         }
         NSString *kind = [key substringToIndex:separator.location];
         NSString *entryID = [key substringFromIndex:separator.location + 1];
+        // Normalize identities written before collect/sanitizer
+        // agreed on trim+lowercase (and ".disabled" stripping
+        // for tweaks): an old " Foo.dylib " meta key otherwise
+        // tombstoned the live trimmed entry same-second and
+        // deleted it. Collisions merge below, newer stamp wins.
+        if ([kind isEqualToString:LCUpdaterSyncKindTweakSource]) {
+            entryID = LCTweakSyncID(entryID);
+        } else if ([kind isEqualToString:LCUpdaterSyncKindBinding] ||
+                   [kind isEqualToString:LCUpdaterSyncKindFollow] ||
+                   [kind isEqualToString:LCUpdaterSyncKindIgnored] ||
+                   [kind isEqualToString:LCUpdaterSyncKindRepo]) {
+            entryID = LCTrimmedLowercaseID(entryID);
+        }
         if (![kinds containsObject:kind] || !entryID.length ||
             entryID.length > LCUpdaterSyncMaxEntryIDLength ||
             [entryID rangeOfCharacterFromSet:
@@ -1603,7 +1630,17 @@ didCompleteWithError:(NSError *_Nullable)error {
         if (baselineVersion && !LCIsBoolNumber(baselineVersion)) {
             clean[@"lhv"] = @((long long)baselineVersion.longLongValue);
         }
-        meta[key] = clean;
+        NSString *metaKey = LCEntryKey(kind, entryID);
+        NSDictionary *existing = meta[metaKey];
+        if (!existing ||
+            [clean[@"t"] longLongValue] >
+                [existing[@"t"] longLongValue] ||
+            ([clean[@"t"] longLongValue] ==
+                 [existing[@"t"] longLongValue] &&
+             [clean[@"del"] boolValue] &&
+             ![existing[@"del"] boolValue])) {
+            meta[metaKey] = clean;
+        }
     }
     return meta;
 }
@@ -1790,6 +1827,16 @@ didCompleteWithError:(NSError *_Nullable)error {
     // and case-variant duplicate ids must bind to the same
     // surviving value on every collect instead of flipping
     // with hash order.
+    // Pre-scan enabled spellings: add() is first-wins and
+    // sorted order can put "Foo.dylib.disabled" before
+    // "foo.dylib", so twin preference cannot be decided
+    // in-loop.
+    NSMutableSet<NSString *> *enabledTweakIDs = [NSMutableSet set];
+    for (NSString *path in tweakSources) {
+        if (![LCTrimmedLowercaseID(path) hasSuffix:@".disabled"]) {
+            [enabledTweakIDs addObject:LCTweakSyncID(path)];
+        }
+    }
     for (NSString *path in
          [tweakSources.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
         NSDictionary *source = LCSyncSafeDictionary(tweakSources[path]);
@@ -1798,7 +1845,16 @@ didCompleteWithError:(NSError *_Nullable)error {
             ![@[ @"github", @"direct", @"deb" ] containsObject:kind ?: @""]) {
             [unreadableKeys
                 addObject:LCEntryKey(LCUpdaterSyncKindTweakSource,
-                                     LCTrimmedLowercaseID(path))];
+                                     LCTweakSyncID(path))];
+            continue;
+        }
+        // Enabled/disabled twin keys are one sync identity;
+        // the enabled spelling's binding wins deterministically
+        // instead of sorted-order overwrite. A lone disabled
+        // binding still collects (apply preserves its local
+        // spelling).
+        if ([LCTrimmedLowercaseID(path) hasSuffix:@".disabled"] &&
+            [enabledTweakIDs containsObject:LCTweakSyncID(path)]) {
             continue;
         }
         NSMutableDictionary *value = [NSMutableDictionary dictionary];
@@ -1819,7 +1875,7 @@ didCompleteWithError:(NSError *_Nullable)error {
         // agree on the one identity instead of tombstoning a
         // case/space variant.
         add(LCUpdaterSyncKindTweakSource,
-            LCTrimmedLowercaseID(path), value);
+            LCTweakSyncID(path), value);
     }
 
     // Bindings / followed / ignored: one entry per bundle ID.
@@ -2857,8 +2913,18 @@ didCompleteWithError:(NSError *_Nullable)error {
         // on the main queue.
         NSMutableDictionary<NSString *, NSDictionary *>
             *currentByLower = [NSMutableDictionary dictionary];
+        NSMutableSet<NSString *> *localDisabledIDs =
+            [NSMutableSet set];
+        NSMutableSet<NSString *> *localEnabledIDs =
+            [NSMutableSet set];
         for (NSString *candidate in current) {
-            NSString *lower = LCTrimmedLowercaseID(candidate);
+            NSString *lower = LCTweakSyncID(candidate);
+            if ([LCTrimmedLowercaseID(candidate)
+                    hasSuffix:@".disabled"]) {
+                [localDisabledIDs addObject:lower];
+            } else {
+                [localEnabledIDs addObject:lower];
+            }
             if (!currentByLower[lower]) {
                 currentByLower[lower] =
                     LCSyncSafeDictionary(current[candidate])
@@ -2880,7 +2946,7 @@ didCompleteWithError:(NSError *_Nullable)error {
             if ([unreadableKeys
                     containsObject:LCEntryKey(
                                        LCUpdaterSyncKindTweakSource,
-                                       LCTrimmedLowercaseID(path))]) {
+                                       LCTweakSyncID(path))]) {
                 continue; // preserve the unreadable local source
             }
             NSMutableDictionary *source =
@@ -2891,7 +2957,7 @@ didCompleteWithError:(NSError *_Nullable)error {
             }
             NSDictionary *local = LCSyncSafeDictionary(current[path]);
             if (!local) {
-                local = currentByLower[LCTrimmedLowercaseID(path)];
+                local = currentByLower[LCTweakSyncID(path)];
                 if (local.count == 0) {
                     local = nil;
                 }
@@ -2931,9 +2997,23 @@ didCompleteWithError:(NSError *_Nullable)error {
             if (!source[@"installedSHA256"]) {
                 source[@"installedSHA256"] = @"";
             }
-            result[path] = source;
+            // Preserve a lone local ".disabled" registry
+            // spelling: the synced id is state-free, but the
+            // local lookup keys on the file's actual spelling
+            // (enabled/disabled conflict keys stay distinct),
+            // so writing the enabled spelling would orphan
+            // the binding until the tweak is re-enabled.
+            NSString *resultPath = path;
+            if ([localDisabledIDs containsObject:
+                     LCTweakSyncID(path)] &&
+                ![localEnabledIDs containsObject:
+                      LCTweakSyncID(path)]) {
+                resultPath = [path stringByAppendingString:
+                                  @".disabled"];
+            }
+            result[resultPath] = source;
             [syncedPaths addObject:path];
-            [syncedLower addObject:LCTrimmedLowercaseID(path)];
+            [syncedLower addObject:LCTweakSyncID(path)];
         }
         for (NSString *path in current) {
             // Tombstone ids are lowercase (collect/sanitizer);
@@ -2941,9 +3021,9 @@ didCompleteWithError:(NSError *_Nullable)error {
             // the tombstone and preserved (resurrected) an
             // unlinked binding whose file name has capitals.
             NSString *key = LCEntryKey(LCUpdaterSyncKindTweakSource,
-                                       LCTrimmedLowercaseID(path));
+                                       LCTweakSyncID(path));
             BOOL synced = [syncedPaths containsObject:path] ||
-                [syncedLower containsObject:LCTrimmedLowercaseID(path)];
+                [syncedLower containsObject:LCTweakSyncID(path)];
             // A live entry with an unusable kind was skipped
             // above and never entered syncedPaths; it must not
             // delete the local source by naming its key. An
@@ -4305,6 +4385,12 @@ didCompleteWithError:(NSError *_Nullable)error {
         baselineByKey[LCEntryKey(entry[@"kind"], entry[@"id"])] = entry;
     }
     long long now = (long long)[[NSDate date] timeIntervalSince1970];
+    // Pre-apply meta (= baseline meta) for the kind-coarse
+    // restamp judgement below; loaded once, not per entry.
+    NSDictionary *baselineMeta =
+        (baselineIncompleteKinds.count ||
+         baselineUnreadableKinds.count)
+            ? [self loadMeta] : @{};
     NSMutableArray *adjusted = [NSMutableArray arrayWithCapacity:fresh.count];
     for (NSDictionary *entry in fresh) {
         NSString *key = LCEntryKey(entry[@"kind"], entry[@"id"]);
@@ -4338,12 +4424,23 @@ didCompleteWithError:(NSError *_Nullable)error {
             // readable now — that pre-existing value must
             // still lose to the cloud copy it never merged
             // against, not restamp to now over it.
+            // Kind-level unreadable/incomplete is coarse: it
+            // says SOME item of the kind could not be read,
+            // not that this one pre-existed. An entry whose
+            // key is absent from meta was never synced, so
+            // absent-from-baseline means created during the
+            // round-trip and it may restamp; a key already in
+            // meta is the pre-existing (possibly the
+            // unreadable) item becoming readable and must
+            // still defer. Per-key unreadable always defers.
+            BOOL kindCoarse =
+                [baselineIncompleteKinds
+                    containsObject:entry[@"kind"]] ||
+                [baselineUnreadableKinds
+                    containsObject:entry[@"kind"]];
             changedFromBaseline =
-                ![baselineIncompleteKinds
-                    containsObject:entry[@"kind"]] &&
-                ![baselineUnreadableKinds
-                    containsObject:entry[@"kind"]] &&
-                ![baselineUnreadableKeys containsObject:key];
+                ![baselineUnreadableKeys containsObject:key] &&
+                (!kindCoarse || !baselineMeta[key]);
         }
         // No snapshot at all means the entry is new since the
         // merge (created during the round-trip): it must
@@ -5800,7 +5897,11 @@ token:token
     }
     double last = [[self defaults] doubleForKey:kSyncGistClockWarnedKey];
     double now = [[NSDate date] timeIntervalSince1970];
-    return !(last > 0 && now - last < 24 * 60 * 60);
+    // A future stamp (clock moved back after it was written,
+    // or tampered) must not suppress the warning until that
+    // future moment + 1 day; same rule as duplicate check.
+    return !(last > 0 && last <= now &&
+             now - last < 24 * 60 * 60);
 }
 
 /// Conflict-loss warning, throttled to once per day like the
@@ -5815,7 +5916,8 @@ token:token
                  (unsigned long)losses);
     double last = [[self defaults] doubleForKey:kSyncGistConflictWarnedKey];
     double now = [[NSDate date] timeIntervalSince1970];
-    return !(last > 0 && now - last < 24 * 60 * 60);
+    return !(last > 0 && last <= now &&
+             now - last < 24 * 60 * 60);
 }
 
 - (void)consumeWarningThrottleFor:(NSString *)warning {

@@ -688,6 +688,43 @@ int main(void) {
         CHECK(LCUpdaterTranslationFailureShouldTripBreaker(
                   @"HTTP 400: max_tokens is too large", NO),
               "token-too-large at floor trips breaker");
+        // Shape + content combinations: content wins. A
+        // context-length verdict phrased with shape
+        // vocabulary must not classify permanent, trip the
+        // breaker, or burn a downgrade halving max_tokens;
+        // a true account needle in the same text still does.
+        for (NSString *contentShape in @[
+                 @"HTTP 400: invalid argument: input too long "
+                 @"for context length",
+                 @"HTTP 400: max_tokens exceeds maximum "
+                 @"context length",
+                 @"HTTP 400: unsupported parameter: prompt "
+                 @"too long",
+             ]) {
+            CHECK(LCUpdaterTranslationFailureClassify(
+                      contentShape) ==
+                      LCUpdaterTranslationFailureClassNone &&
+                  !LCUpdaterTranslationFailureShouldTripBreaker(
+                      contentShape, NO) &&
+                  !LCUpdaterTranslationFailureShouldTripBreaker(
+                      contentShape, YES),
+                  "shape+content classifies none, never trips");
+        }
+        CHECK(LCUpdaterTranslationDowngradedBody(
+                  @"max_tokens exceeds maximum context length",
+                  customBody) == nil,
+              "context-length error does not downgrade "
+              "max_tokens");
+        CHECK(LCUpdaterTranslationFailureClassify(
+                  @"HTTP 400: insufficient_quota: context "
+                  @"length exceeded") ==
+                  LCUpdaterTranslationFailureClassAccount,
+              "account needle outranks content wording");
+        CHECK(LCUpdaterTranslationFailureClassify(
+                  @"HTTP 400: model not found for context "
+                  @"length") ==
+                  LCUpdaterTranslationFailureClassAccount,
+              "model-not-found outranks content wording");
 
         // --- Parse: happy paths ---
         NSString *error = nil;
@@ -1259,6 +1296,14 @@ int main(void) {
                   @"model gpt-4o-mini is fine", @[fakeKey])
                   isEqualToString:@"model gpt-4o-mini is fine"],
               "provider error prose preserved");
+        // Prefix-related secrets, short one first: global
+        // length-descending replacement must not leave the
+        // long secret's tail behind.
+        CHECK([LCUpdaterTranslationScrubbedProviderErrorText(
+                  @"key abcd1234wxyz9876 rejected",
+                  @[@"abcd1234", @"abcd1234wxyz9876"])
+                  isEqualToString:@"key *** rejected"],
+              "prefix-related secrets scrub whole, short first");
 
         // --- Defaults-based behaviour (snapshot + restore) ---
         NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];

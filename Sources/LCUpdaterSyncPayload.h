@@ -121,6 +121,15 @@ typedef NS_ENUM(NSInteger, LCUpdaterSyncPayloadError) {
 NSDictionary<NSString *, id> *_Nullable LCUpdaterSyncSanitizedEntry(
     NSDictionary<NSString *, id> *_Nullable entry);
 
+/// Config-backup sanitizer for the tweak-source registry
+/// (path -> source dictionary), shared by backup export and
+/// restore: sensitive keys / bare credentials stripped,
+/// credential-bearing URLs, schema violations and unsafe
+/// registry paths dropped whole (counted in `droppedCount`
+/// when non-NULL). Ordinary source URLs pass unchanged.
+NSDictionary<NSString *, id> *LCUpdaterSanitizedTweakSources(
+    id _Nullable raw, NSUInteger *_Nullable droppedCount);
+
 /// Last-writer-wins merge of local and remote entry arrays.
 /// Both sides are sanitized; remote entries stamped more than
 /// LCUpdaterSyncMaxClockSkew ahead of `now` are clamped to
