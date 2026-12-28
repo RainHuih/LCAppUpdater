@@ -5254,16 +5254,66 @@ static void *LCUpdaterPluginTabsKVOContext =
             }
         }
     }
+    // Multitask guest (Hui 2026-12-29: single-task has
+    // no leak, multitask does): the guest runs in its
+    // own window/scene in front while the host window
+    // stays alive underneath, possibly still key. Two
+    // tells: the host scene is no longer foreground-
+    // active, or a visible window ordered above the
+    // host window (same scene, back-to-front array)
+    // covers the tab bar area. Either hides the badge;
+    // it returns on the tick after multitask closes.
+    BOOL multitaskCover = NO;
+    if (window) {
+        UISceneActivationState state =
+            window.windowScene.activationState;
+        if (state ==
+                UISceneActivationStateForegroundInactive ||
+            state == UISceneActivationStateBackground) {
+            // Inactive also fires for control center /
+            // app switcher, where hiding is correct too;
+            // DidBecomeActive resyncs on return.
+            multitaskCover = YES;
+        } else {
+            BOOL aboveHost = NO;
+            CGRect barFrame =
+                [tabBar convertRect:tabBar.bounds
+                             toView:window];
+            for (UIWindow *other in
+                     window.windowScene.windows) {
+                if (other == window) {
+                    aboveHost = YES;
+                    continue;
+                }
+                if (!aboveHost || other.hidden ||
+                    other.alpha <= 0.01 ||
+                    other.windowLevel <
+                        window.windowLevel) {
+                    continue;
+                }
+                // Keyboard / alert windows sit above but
+                // do not cover the tab bar slot area for
+                // long; covering it at all still means
+                // the badge would float over foreign UI.
+                if (CGRectIntersectsRect(other.frame,
+                                         barFrame)) {
+                    multitaskCover = YES;
+                    break;
+                }
+            }
+        }
+    }
     if (!host || !window || tabBar.hidden ||
         tabBar.alpha < 0.01 || sheetPresented ||
-        otherKeyWindow) {
+        otherKeyWindow || multitaskCover) {
         badgeLog([NSString stringWithFormat:
             @"hidden reason=%@ count=%lu path=overlay",
             !host ? @"no-host" : !window ? @"no-window"
             : tabBar.hidden ? @"tabbar-hidden"
             : tabBar.alpha < 0.01 ? @"tabbar-alpha"
             : sheetPresented ? @"sheet-presented"
-            : @"other-key-window",
+            : otherKeyWindow ? @"other-key-window"
+            : @"multitask-cover",
             (unsigned long)_lastBadgeTotal]);
         _hostTabBadge.hidden = YES;
         return;
