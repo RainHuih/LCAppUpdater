@@ -82,12 +82,12 @@ xargs -P "$JOBS" -I SRC sh -c '
   if [ "$USE_CCACHE" -eq 1 ]; then
     ccache "$CLANG" -Wall -Wextra -Werror -fstack-protector-strong \
       -D_FORTIFY_SOURCE=2 -arch arm64 -isysroot "$SDK" \
-      -miphoneos-version-min=15.0 -fobjc-arc -O2 \
+      -miphoneos-version-min=15.0 -fobjc-arc -Os \
       -c "$src" -o "$WORK/obj/$base.o" 2>"$WORK/log/$base.log"
   else
     "$CLANG" -Wall -Wextra -Werror -fstack-protector-strong \
       -D_FORTIFY_SOURCE=2 -arch arm64 -isysroot "$SDK" \
-      -miphoneos-version-min=15.0 -fobjc-arc -O2 \
+      -miphoneos-version-min=15.0 -fobjc-arc -Os \
       -c "$src" -o "$WORK/obj/$base.o" 2>"$WORK/log/$base.log"
   fi
 ' _ SRC < "$WORK/sources.txt"
@@ -116,7 +116,7 @@ START="$(date +%s)"
 if ! "$CLANG" -arch arm64 \
   -isysroot "$SDK" \
   -miphoneos-version-min=15.0 \
-  -O2 \
+  -Os \
   -dynamiclib \
   -framework Foundation \
   -framework UIKit \
@@ -139,6 +139,15 @@ if ! "$CLANG" -arch arm64 \
 fi
 [ -s "$WORK/link.log" ] && cat "$WORK/link.log" >&2
 echo "Link step: $(( $(date +%s) - START ))s"
+
+# Size (2026-12-28 audit): strip local symbols before
+# the sidecar, so the shipped dylib, its sha256 and
+# the self-update staged bytes are all the stripped
+# form. Exported symbols stay (-x). Provenance compares
+# staged vs signed outside signing-owned fields, so a
+# smaller LINKEDIT is not a mismatch.
+xcrun strip -x "$OUT"
+echo "Stripped $OUT: $(wc -c < "$OUT" | tr -d ' ') bytes"
 
 # D12: checksum sidecar next to the dylib. Mandatory:
 # a missing/empty sidecar fails the build (E-m9).
