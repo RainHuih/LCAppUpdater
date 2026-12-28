@@ -20,6 +20,34 @@ static NSData *MakeZip(NSString *name, NSData *data){
  [out appendBytes:&eo length:sizeof(eo)];
  return out;
 }
+
+// Multi-entry stored zip; entries are name/data/attrs triples.
+static NSData *MakeZipEntries(NSArray *entries){
+ NSMutableData *zip=[NSMutableData data];
+ NSMutableArray *cds=[NSMutableArray array];
+ for (NSArray *entry in entries) {
+  NSData *nameData=[entry[0] dataUsingEncoding:NSUTF8StringEncoding];
+  NSData *data=entry[1];
+  uint32_t crc=(uint32_t)crc32(crc32(0L,Z_NULL,0),data.bytes,(uInt)data.length);
+  NSUInteger local=zip.length;
+  struct __attribute__((packed)){uint32_t sig;uint16_t ver,flags,method,time,date;uint32_t crc,comp,uncomp;uint16_t nl,el;}
+   lh={0x04034b50,20,0,0,0,0,crc,(uint32_t)data.length,(uint32_t)data.length,(uint16_t)nameData.length,0};
+  [zip appendBytes:&lh length:sizeof(lh)];[zip appendData:nameData];[zip appendData:data];
+  [cds addObject:@[nameData,data,entry[2],@(crc),@(local)]];
+ }
+ NSUInteger cdOffset=zip.length;
+ for (NSArray *cd in cds) {
+  NSData *nameData=cd[0]; NSData *data=cd[1];
+  struct __attribute__((packed)){uint32_t sig;uint16_t vmade,vneed,flags,method,time,date;uint32_t crc,comp,uncomp;uint16_t nl,el,cl,disk;uint16_t iattr;uint32_t eattr,local;}
+   c={0x02014b50,(3<<8)|20,20,0,0,0,0,[cd[3] unsignedIntValue],(uint32_t)data.length,(uint32_t)data.length,(uint16_t)nameData.length,0,0,0,0,[cd[2] unsignedIntValue],[cd[4] unsignedIntValue]};
+  [zip appendBytes:&c length:sizeof(c)];[zip appendData:nameData];
+ }
+ NSUInteger cdSize=zip.length-cdOffset;
+ struct __attribute__((packed)){uint32_t sig;uint16_t disk,cddisk,entries,total;uint32_t size,offset;uint16_t comment;}
+  eo={0x06054b50,0,0,(uint16_t)cds.count,(uint16_t)cds.count,(uint32_t)cdSize,(uint32_t)cdOffset,0};
+ [zip appendBytes:&eo length:sizeof(eo)];
+ return zip;
+}
 int main(void){@autoreleasepool{
  CHECK(fabs(LCUpdaterSmoothedSpeed(0,100)-100)<0.001);
  CHECK(fabs(LCUpdaterSmoothedSpeed(100,200)-130)<0.001);
@@ -114,6 +142,428 @@ int main(void){@autoreleasepool{
  LCUpdaterIPAInfo *buildNewer=[[LCUpdaterIPAInfo alloc]init];
  buildNewer.bundleIdentifier=@"com.example.app"; buildNewer.version=@"1.2.3"; buildNewer.buildVersion=@"47";
  CHECK(LCUpdaterIPAIdentityCheckWithInstalled(buildNewer,@"com.example.app",@"1.2.3",@"46",YES,@"1.2.3",@"45")==LCUpdaterIPAIdentityWarning);
+ // M4/m9: symlink and case/normalization-variant identity
+ // entries, overlapping local ranges, deep plist.
+ {
+  // Multi-entry stored zip with per-entry external attrs.
+  // (Built inline: entries are name/data/attrs triples.)
+  NSArray *variantCases = @[
+   // symlink Info.plist: identity bytes are a link target
+   @[@[@"Payload/Example.app/Info.plist", pd, @(0120777 << 16)]],
+   // fifo Info.plist
+   @[@[@"Payload/Example.app/Info.plist", pd, @(0010644 << 16)]],
+   // case variant beside the exact entry
+   @[@[@"Payload/Example.app/Info.plist", pd, @0],
+     @[@"Payload/Example.app/info.plist", pd, @0]],
+   @[@[@"Payload/Example.app/Info.plist", pd, @0],
+     @[@"payload/Example.app/Info.plist", pd, @0]],
+   // another app's variant plist
+   @[@[@"Payload/Example.app/Info.plist", pd, @0],
+     @[@"Payload/Other.app/info.plist", pd, @0]],
+   // symlink parent directories
+   @[@[@"Payload/", [NSData data], @(0120777 << 16)],
+     @[@"Payload/Example.app/Info.plist", pd, @0]],
+   @[@[@"Payload/Example.app/", [NSData data], @(0120777 << 16)],
+     @[@"Payload/Example.app/Info.plist", pd, @0]],
+   // something under the identity plist path
+   @[@[@"Payload/Example.app/Info.plist", pd, @0],
+     @[@"Payload/Example.app/Info.plist/evil", pd, @0]],
+  ];
+  for (NSArray *entries in variantCases) {
+   NSMutableData *zip = [NSMutableData data];
+   NSMutableArray *cds = [NSMutableArray array];
+   for (NSArray *entry in entries) {
+    NSData *nameData = [entry[0] dataUsingEncoding:NSUTF8StringEncoding];
+    NSData *data = entry[1];
+    uint32_t crc = (uint32_t)crc32(crc32(0L,Z_NULL,0), data.bytes,
+                                   (uInt)data.length);
+    NSUInteger local = zip.length;
+    struct __attribute__((packed)){uint32_t sig;uint16_t ver,flags,method,time,date;uint32_t crc,comp,uncomp;uint16_t nl,el;}
+      lh = {0x04034b50,20,0,0,0,0,crc,(uint32_t)data.length,
+            (uint32_t)data.length,(uint16_t)nameData.length,0};
+    [zip appendBytes:&lh length:sizeof(lh)];
+    [zip appendData:nameData];
+    [zip appendData:data];
+    [cds addObject:@[nameData, data, entry[2], @(crc), @(local)]];
+   }
+   NSUInteger cdOffset = zip.length;
+   for (NSArray *cd in cds) {
+    NSData *nameData = cd[0];
+    NSData *data = cd[1];
+    struct __attribute__((packed)){uint32_t sig;uint16_t vmade,vneed,flags,method,time,date;uint32_t crc,comp,uncomp;uint16_t nl,el,cl,disk;uint16_t iattr;uint32_t eattr,local;}
+      c = {0x02014b50,(3<<8)|20,20,0,0,0,0,[cd[3] unsignedIntValue],
+           (uint32_t)data.length,(uint32_t)data.length,
+           (uint16_t)nameData.length,0,0,0,0,
+           [cd[2] unsignedIntValue],[cd[4] unsignedIntValue]};
+    [zip appendBytes:&c length:sizeof(c)];
+    [zip appendData:nameData];
+   }
+   NSUInteger cdSize = zip.length - cdOffset;
+   struct __attribute__((packed)){uint32_t sig;uint16_t disk,cddisk,entries,total;uint32_t size,offset;uint16_t comment;}
+     eo = {0x06054b50,0,0,(uint16_t)cds.count,(uint16_t)cds.count,
+           (uint32_t)cdSize,(uint32_t)cdOffset,0};
+   [zip appendBytes:&eo length:sizeof(eo)];
+   [zip writeToFile:path atomically:YES];
+   CHECK(LCUpdaterReadIPAInfo(path)==nil);
+  }
+  // Regular-file attrs and directory attrs are accepted.
+  {
+   NSMutableData *zip = [NSMutableData data];
+   NSArray *entries = @[
+    @[@"Payload/", [NSData data], @(0040755 << 16)],
+    @[@"Payload/Example.app/", [NSData data], @(0040755 << 16)],
+    @[@"Payload/Example.app/Info.plist", pd, @(0100644 << 16)],
+   ];
+   NSMutableArray *cds = [NSMutableArray array];
+   for (NSArray *entry in entries) {
+    NSData *nameData = [entry[0] dataUsingEncoding:NSUTF8StringEncoding];
+    NSData *data = entry[1];
+    uint32_t crc = (uint32_t)crc32(crc32(0L,Z_NULL,0), data.bytes,
+                                   (uInt)data.length);
+    NSUInteger local = zip.length;
+    struct __attribute__((packed)){uint32_t sig;uint16_t ver,flags,method,time,date;uint32_t crc,comp,uncomp;uint16_t nl,el;}
+      lh = {0x04034b50,20,0,0,0,0,crc,(uint32_t)data.length,
+            (uint32_t)data.length,(uint16_t)nameData.length,0};
+    [zip appendBytes:&lh length:sizeof(lh)];
+    [zip appendData:nameData];
+    [zip appendData:data];
+    [cds addObject:@[nameData, data, entry[2], @(crc), @(local)]];
+   }
+   NSUInteger cdOffset = zip.length;
+   for (NSArray *cd in cds) {
+    NSData *nameData = cd[0];
+    NSData *data = cd[1];
+    struct __attribute__((packed)){uint32_t sig;uint16_t vmade,vneed,flags,method,time,date;uint32_t crc,comp,uncomp;uint16_t nl,el,cl,disk;uint16_t iattr;uint32_t eattr,local;}
+      c = {0x02014b50,(3<<8)|20,20,0,0,0,0,[cd[3] unsignedIntValue],
+           (uint32_t)data.length,(uint32_t)data.length,
+           (uint16_t)nameData.length,0,0,0,0,
+           [cd[2] unsignedIntValue],[cd[4] unsignedIntValue]};
+    [zip appendBytes:&c length:sizeof(c)];
+    [zip appendData:nameData];
+   }
+   NSUInteger cdSize = zip.length - cdOffset;
+   struct __attribute__((packed)){uint32_t sig;uint16_t disk,cddisk,entries,total;uint32_t size,offset;uint16_t comment;}
+     eo = {0x06054b50,0,0,(uint16_t)cds.count,(uint16_t)cds.count,
+           (uint32_t)cdSize,(uint32_t)cdOffset,0};
+   [zip appendBytes:&eo length:sizeof(eo)];
+   [zip writeToFile:path atomically:YES];
+   LCUpdaterIPAInfo *regularInfo = LCUpdaterReadIPAInfo(path);
+   CHECK(regularInfo!=nil);
+   CHECK([regularInfo.bundleIdentifier isEqualToString:@"com.example.app"]);
+  }
+  // Overlapping local range: second entry's CD local
+  // offset patched into the identity entry's bytes.
+  {
+   NSMutableData *zip = [MakeZip(@"Payload/Example.app/Info.plist", pd)
+       mutableCopy];
+   // Append a second entry by rebuilding is complex; patch
+   // the single entry's CD local offset to point into its
+   // own data instead: local header then fails name check
+   // or the range check, either way nil. The two-entry
+   // overlap is covered by construction below.
+   uint8_t *bytes = zip.mutableBytes;
+   NSUInteger cdAt = NSNotFound;
+   for (NSUInteger i = 0; i + 4 <= zip.length; i++) {
+    if (bytes[i]==0x50 && bytes[i+1]==0x4b &&
+        bytes[i+2]==0x01 && bytes[i+3]==0x02) { cdAt = i; break; }
+   }
+   CHECK(cdAt != NSNotFound);
+   if (cdAt != NSNotFound) {
+    uint32_t intoData = 40; // inside name/data area
+    memcpy(bytes + cdAt + 42, &intoData, 4);
+    [zip writeToFile:path atomically:YES];
+    CHECK(LCUpdaterReadIPAInfo(path)==nil);
+   }
+  }
+  // Deep XML plist nesting is refused before parsing.
+  {
+   NSMutableString *xml = [NSMutableString stringWithString:
+    @"<?xml version=\"1.0\"?><plist version=\"1.0\">"];
+   for (int i = 0; i < 100; i++) {
+    [xml appendString:@"<dict><key>a</key>"];
+   }
+   [xml appendString:@"<string>x</string>"];
+   for (int i = 0; i < 100; i++) {
+    [xml appendString:@"</dict>"];
+   }
+   [xml appendString:@"</plist>"];
+   [MakeZip(@"Payload/Example.app/Info.plist",
+            [xml dataUsingEncoding:NSUTF8StringEncoding])
+       writeToFile:path atomically:YES];
+   CHECK(LCUpdaterReadIPAInfo(path)==nil);
+   // Shallow XML plist still reads.
+   NSString *shallow = @"<?xml version=\"1.0\"?>"
+    @"<plist version=\"1.0\"><dict>"
+    @"<key>CFBundleIdentifier</key><string>com.example.app</string>"
+    @"<key>CFBundleShortVersionString</key><string>2.3.4</string>"
+    @"</dict></plist>";
+   [MakeZip(@"Payload/Example.app/Info.plist",
+            [shallow dataUsingEncoding:NSUTF8StringEncoding])
+       writeToFile:path atomically:YES];
+   CHECK(LCUpdaterReadIPAInfo(path)!=nil);
+  }
+ }
+
+  // NFC/NFD app-name variant beside the exact entry.
+  [MakeZipEntries(@[
+    @[@"Payload/Caf\u00e9.app/Info.plist", pd, @0],
+    @[@"Payload/Cafe\u0301.app/Info.plist", pd, @0],
+   ]) writeToFile:path atomically:YES];
+  CHECK(LCUpdaterReadIPAInfo(path)==nil);
+  // Two-entry overlap: other entry's CD local offset
+  // patched into the identity entry's local range.
+  {
+   NSMutableData *zip = [MakeZipEntries(@[
+     @[@"Payload/Example.app/Info.plist", pd, @0],
+     @[@"Payload/Example.app/other.bin",
+       [@"abcd" dataUsingEncoding:NSUTF8StringEncoding], @0],
+    ]) mutableCopy];
+   uint8_t *bytes = zip.mutableBytes;
+   NSUInteger cdCount = 0, secondCD = NSNotFound;
+   for (NSUInteger i = 0; i + 4 <= zip.length; i++) {
+    if (bytes[i]==0x50 && bytes[i+1]==0x4b &&
+        bytes[i+2]==0x01 && bytes[i+3]==0x02) {
+     if (++cdCount == 2) { secondCD = i; break; }
+    }
+   }
+   CHECK(secondCD != NSNotFound);
+   if (secondCD != NSNotFound) {
+    uint32_t intoBest = 10;
+    memcpy(bytes + secondCD + 42, &intoBest, 4);
+    [zip writeToFile:path atomically:YES];
+    CHECK(LCUpdaterReadIPAInfo(path)==nil);
+   }
+  }
+ // m5 identity: build-as-version strict direction,
+ // declared-empty strict, build-only declaration.
+ {
+  LCUpdaterIPAInfo *downgrade = [[LCUpdaterIPAInfo alloc] init];
+  downgrade.bundleIdentifier = @"com.example.app";
+  downgrade.version = @"1.0"; downgrade.buildVersion = @"45";
+  // Declared "45" is the build; actual version downgrades
+  // below installed 2.0: strict blocks, ordinary OK.
+  CHECK(LCUpdaterIPAIdentityCheckWithInstalled(
+      downgrade,@"com.example.app",@"45",nil,YES,@"2.0",@"44")
+      ==LCUpdaterIPAIdentityBlocked);
+  CHECK(LCUpdaterIPAIdentityCheckWithInstalled(
+      downgrade,@"com.example.app",@"45",nil,NO,@"2.0",@"44")
+      ==LCUpdaterIPAIdentityOK);
+  // Unknown installed: strict cannot prove direction.
+  CHECK(LCUpdaterIPAIdentityCheck(
+      downgrade,@"com.example.app",@"45",nil,YES)
+      ==LCUpdaterIPAIdentityWarning);
+  LCUpdaterIPAInfo *upgrade = [[LCUpdaterIPAInfo alloc] init];
+  upgrade.bundleIdentifier = @"com.example.app";
+  upgrade.version = @"2.1"; upgrade.buildVersion = @"45";
+  CHECK(LCUpdaterIPAIdentityCheckWithInstalled(
+      upgrade,@"com.example.app",@"45",nil,YES,@"2.0",@"44")
+      ==LCUpdaterIPAIdentityOK);
+  // Nothing declared: strict warns, ordinary OK.
+  CHECK(LCUpdaterIPAIdentityCheck(
+      ident,@"com.example.app",nil,nil,YES)
+      ==LCUpdaterIPAIdentityWarning);
+  CHECK(LCUpdaterIPAIdentityCheck(
+      ident,@"com.example.app",nil,nil,NO)
+      ==LCUpdaterIPAIdentityOK);
+  // Build-only declaration is verified.
+  CHECK(LCUpdaterIPAIdentityCheck(
+      ident,@"com.example.app",nil,@"45",YES)
+      ==LCUpdaterIPAIdentityOK);
+  CHECK(LCUpdaterIPAIdentityCheck(
+      ident,@"com.example.app",nil,@"46",NO)
+      ==LCUpdaterIPAIdentityWarning);
+  CHECK(LCUpdaterIPAIdentityCheckWithInstalled(
+      ident,@"com.example.app",nil,@"48",YES,@"1.2.3",@"47")
+      ==LCUpdaterIPAIdentityBlocked);
+  // Declared build, actual build missing: ordinary warns.
+  LCUpdaterIPAInfo *noBuild = [[LCUpdaterIPAInfo alloc] init];
+  noBuild.bundleIdentifier = @"com.example.app";
+  noBuild.version = @"1.2.3";
+  CHECK(LCUpdaterIPAIdentityCheck(
+      noBuild,@"com.example.app",@"1.2.3",@"45",NO)
+      ==LCUpdaterIPAIdentityWarning);
+  CHECK(LCUpdaterIPAIdentityCheck(
+      noBuild,@"com.example.app",@"1.2.3",@"45",YES)
+      ==LCUpdaterIPAIdentityBlocked);
+ }
+ // Backslash-separated identity variant beside the exact
+ // entry: extractors that treat '\\' as a separator land
+ // it where the identity was read from.
+ [MakeZipEntries(@[
+   @[@"Payload/Example.app/Info.plist", pd, @0],
+   @[@"Payload\\Example.app\\Info.plist", pd, @0],
+  ]) writeToFile:path atomically:YES];
+ CHECK(LCUpdaterReadIPAInfo(path)==nil);
+ // Version-made-by: a DOS-host writer's high attribute
+ // bits are not a Unix mode (fifo bits accepted), but a
+ // symlink type is refused whatever the host claims.
+ {
+  NSMutableData *zip = [MakeZipEntries(@[
+    @[@"Payload/Example.app/Info.plist", pd, @(0010644 << 16)],
+   ]) mutableCopy];
+  uint8_t *bytes = zip.mutableBytes;
+  NSUInteger cdAt = NSNotFound;
+  for (NSUInteger i = 0; i + 4 <= zip.length; i++) {
+   if (bytes[i]==0x50 && bytes[i+1]==0x4b &&
+       bytes[i+2]==0x01 && bytes[i+3]==0x02) { cdAt = i; break; }
+  }
+  CHECK(cdAt != NSNotFound);
+  if (cdAt != NSNotFound) {
+   uint16_t dosMadeBy = 20; // host 0
+   memcpy(bytes + cdAt + 4, &dosMadeBy, 2);
+   [zip writeToFile:path atomically:YES];
+   CHECK(LCUpdaterReadIPAInfo(path)!=nil);
+   uint32_t symlinkAttrs = 0120777 << 16;
+   memcpy(bytes + cdAt + 38, &symlinkAttrs, 4);
+   [zip writeToFile:path atomically:YES];
+   CHECK(LCUpdaterReadIPAInfo(path)==nil);
+  }
+ }
+ // Zip64: identity sizes/offset behind sentinels resolve
+ // and read; another entry's zip64 compressed size that
+ // reaches into the identity range rejects.
+ {
+  // Identity entry with zip64 CD extra (uncomp, comp,
+  // local all sentinel, values in that order).
+  NSMutableData *zip = [NSMutableData data];
+  NSString *name = @"Payload/Example.app/Info.plist";
+  NSData *nameData = [name dataUsingEncoding:NSUTF8StringEncoding];
+  uint32_t crc = (uint32_t)crc32(crc32(0L,Z_NULL,0), pd.bytes,
+                                 (uInt)pd.length);
+  struct __attribute__((packed)){uint32_t sig;uint16_t ver,flags,method,time,date;uint32_t crc,comp,uncomp;uint16_t nl,el;}
+    lh = {0x04034b50,45,0,0,0,0,crc,(uint32_t)pd.length,
+          (uint32_t)pd.length,(uint16_t)nameData.length,0};
+  [zip appendBytes:&lh length:sizeof(lh)];
+  [zip appendData:nameData];
+  [zip appendData:pd];
+  NSUInteger cdOffset = zip.length;
+  NSMutableData *extra = [NSMutableData data];
+  uint16_t zip64ID = 0x0001, zip64Size = 24;
+  uint64_t values[3] = {pd.length, pd.length, 0};
+  [extra appendBytes:&zip64ID length:2];
+  [extra appendBytes:&zip64Size length:2];
+  [extra appendBytes:values length:sizeof(values)];
+  struct __attribute__((packed)){uint32_t sig;uint16_t vmade,vneed,flags,method,time,date;uint32_t crc,comp,uncomp;uint16_t nl,el,cl,disk;uint16_t iattr;uint32_t eattr,local;}
+    cd = {0x02014b50,(3<<8)|45,45,0,0,0,0,crc,0xFFFFFFFF,
+          0xFFFFFFFF,(uint16_t)nameData.length,
+          (uint16_t)extra.length,0,0,0,0,0xFFFFFFFF};
+  [zip appendBytes:&cd length:sizeof(cd)];
+  [zip appendData:nameData];
+  [zip appendData:extra];
+  NSUInteger cdSize = zip.length - cdOffset;
+  struct __attribute__((packed)){uint32_t sig;uint16_t disk,cddisk,entries,total;uint32_t size,offset;uint16_t comment;}
+    eo = {0x06054b50,0,0,1,1,(uint32_t)cdSize,
+          (uint32_t)cdOffset,0};
+  [zip appendBytes:&eo length:sizeof(eo)];
+  [zip writeToFile:path atomically:YES];
+  LCUpdaterIPAInfo *zip64Info = LCUpdaterReadIPAInfo(path);
+  CHECK(zip64Info!=nil);
+  CHECK([zip64Info.bundleIdentifier
+      isEqualToString:@"com.example.app"]);
+ }
+ {
+  // Other entry first; its CD compressed size is a zip64
+  // sentinel resolving to a span covering the identity.
+  NSMutableData *zip = [NSMutableData data];
+  NSString *otherName = @"Payload/Example.app/other.bin";
+  NSData *otherNameData =
+      [otherName dataUsingEncoding:NSUTF8StringEncoding];
+  NSData *otherData = [@"abcd" dataUsingEncoding:NSUTF8StringEncoding];
+  uint32_t otherCRC = (uint32_t)crc32(
+      crc32(0L,Z_NULL,0), otherData.bytes, (uInt)otherData.length);
+  struct __attribute__((packed)){uint32_t sig;uint16_t ver,flags,method,time,date;uint32_t crc,comp,uncomp;uint16_t nl,el;}
+    lh1 = {0x04034b50,45,0,0,0,0,otherCRC,4,4,
+           (uint16_t)otherNameData.length,0};
+  [zip appendBytes:&lh1 length:sizeof(lh1)];
+  [zip appendData:otherNameData];
+  [zip appendData:otherData];
+  NSUInteger identityLocal = zip.length;
+  NSString *name = @"Payload/Example.app/Info.plist";
+  NSData *nameData = [name dataUsingEncoding:NSUTF8StringEncoding];
+  uint32_t crc = (uint32_t)crc32(crc32(0L,Z_NULL,0), pd.bytes,
+                                 (uInt)pd.length);
+  struct __attribute__((packed)){uint32_t sig;uint16_t ver,flags,method,time,date;uint32_t crc,comp,uncomp;uint16_t nl,el;}
+    lh2 = {0x04034b50,20,0,0,0,0,crc,(uint32_t)pd.length,
+           (uint32_t)pd.length,(uint16_t)nameData.length,0};
+  [zip appendBytes:&lh2 length:sizeof(lh2)];
+  [zip appendData:nameData];
+  [zip appendData:pd];
+  NSUInteger cdOffset = zip.length;
+  NSMutableData *extra = [NSMutableData data];
+  uint16_t zip64ID = 0x0001, zip64Size = 8;
+  uint64_t bigComp = 100000;
+  [extra appendBytes:&zip64ID length:2];
+  [extra appendBytes:&zip64Size length:2];
+  [extra appendBytes:&bigComp length:8];
+  struct __attribute__((packed)){uint32_t sig;uint16_t vmade,vneed,flags,method,time,date;uint32_t crc,comp,uncomp;uint16_t nl,el,cl,disk;uint16_t iattr;uint32_t eattr,local;}
+    cd1 = {0x02014b50,(3<<8)|45,45,0,0,0,0,otherCRC,
+           0xFFFFFFFF,4,(uint16_t)otherNameData.length,
+           (uint16_t)extra.length,0,0,0,0,0};
+  [zip appendBytes:&cd1 length:sizeof(cd1)];
+  [zip appendData:otherNameData];
+  [zip appendData:extra];
+  struct __attribute__((packed)){uint32_t sig;uint16_t vmade,vneed,flags,method,time,date;uint32_t crc,comp,uncomp;uint16_t nl,el,cl,disk;uint16_t iattr;uint32_t eattr,local;}
+    cd2 = {0x02014b50,(3<<8)|20,20,0,0,0,0,crc,
+           (uint32_t)pd.length,(uint32_t)pd.length,
+           (uint16_t)nameData.length,0,0,0,0,0,
+           (uint32_t)identityLocal};
+  [zip appendBytes:&cd2 length:sizeof(cd2)];
+  [zip appendData:nameData];
+  NSUInteger cdSize = zip.length - cdOffset;
+  struct __attribute__((packed)){uint32_t sig;uint16_t disk,cddisk,entries,total;uint32_t size,offset;uint16_t comment;}
+    eo = {0x06054b50,0,0,2,2,(uint32_t)cdSize,
+          (uint32_t)cdOffset,0};
+  [zip appendBytes:&eo length:sizeof(eo)];
+  [zip writeToFile:path atomically:YES];
+  CHECK(LCUpdaterReadIPAInfo(path)==nil);
+ }
+ // Other entry's local name tail overlapping the identity
+ // local record: full-span check, not 30+comp minimum.
+ {
+  NSMutableData *zip = [NSMutableData dataWithLength:100];
+  NSString *otherName =
+      [@"Payload/Example.app/" stringByPaddingToLength:200
+                                           withString:@"x"
+                                      startingAtIndex:0];
+  NSData *otherNameData =
+      [otherName dataUsingEncoding:NSUTF8StringEncoding];
+  struct __attribute__((packed)){uint32_t sig;uint16_t ver,flags,method,time,date;uint32_t crc,comp,uncomp;uint16_t nl,el;}
+    lh1 = {0x04034b50,20,0,0,0,0,0,4,4,
+           (uint16_t)otherNameData.length,0};
+  [zip replaceBytesInRange:NSMakeRange(0, sizeof(lh1))
+                 withBytes:&lh1 length:sizeof(lh1)];
+  // Identity local record starts at 100, inside the other
+  // entry's 200-byte local name.
+  NSString *name = @"Payload/Example.app/Info.plist";
+  NSData *nameData = [name dataUsingEncoding:NSUTF8StringEncoding];
+  uint32_t crc = (uint32_t)crc32(crc32(0L,Z_NULL,0), pd.bytes,
+                                 (uInt)pd.length);
+  struct __attribute__((packed)){uint32_t sig;uint16_t ver,flags,method,time,date;uint32_t crc,comp,uncomp;uint16_t nl,el;}
+    lh2 = {0x04034b50,20,0,0,0,0,crc,(uint32_t)pd.length,
+           (uint32_t)pd.length,(uint16_t)nameData.length,0};
+  [zip appendBytes:&lh2 length:sizeof(lh2)];
+  [zip appendData:nameData];
+  [zip appendData:pd];
+  NSUInteger cdOffset = zip.length;
+  struct __attribute__((packed)){uint32_t sig;uint16_t vmade,vneed,flags,method,time,date;uint32_t crc,comp,uncomp;uint16_t nl,el,cl,disk;uint16_t iattr;uint32_t eattr,local;}
+    cd1 = {0x02014b50,(3<<8)|20,20,0,0,0,0,0,4,4,
+           (uint16_t)otherNameData.length,0,0,0,0,0,0};
+  [zip appendBytes:&cd1 length:sizeof(cd1)];
+  [zip appendData:otherNameData];
+  struct __attribute__((packed)){uint32_t sig;uint16_t vmade,vneed,flags,method,time,date;uint32_t crc,comp,uncomp;uint16_t nl,el,cl,disk;uint16_t iattr;uint32_t eattr,local;}
+    cd2 = {0x02014b50,(3<<8)|20,20,0,0,0,0,crc,
+           (uint32_t)pd.length,(uint32_t)pd.length,
+           (uint16_t)nameData.length,0,0,0,0,0,100};
+  [zip appendBytes:&cd2 length:sizeof(cd2)];
+  [zip appendData:nameData];
+  NSUInteger cdSize = zip.length - cdOffset;
+  struct __attribute__((packed)){uint32_t sig;uint16_t disk,cddisk,entries,total;uint32_t size,offset;uint16_t comment;}
+    eo = {0x06054b50,0,0,2,2,(uint32_t)cdSize,
+          (uint32_t)cdOffset,0};
+  [zip appendBytes:&eo length:sizeof(eo)];
+  [zip writeToFile:path atomically:YES];
+  CHECK(LCUpdaterReadIPAInfo(path)==nil);
+ }
  // Symlink leaf is refused (O_NOFOLLOW), matching the
  // structural check and content hash.
  [MakeZip(@"Payload/Example.app/Info.plist",pd) writeToFile:path atomically:YES];

@@ -105,6 +105,13 @@ LCUpdaterRecommendedSources(void) {
     return sources;
 }
 
+const NSUInteger LCUpdaterSourceListMaxEntries = 500;
+/// Junk bound: stop examining after this many invalid items
+/// so a paste of a million garbage tokens stays linear-small.
+static const NSUInteger LCBatchMaxInvalidExamined = 5000;
+/// Clipboard text bound (characters) before any parsing.
+static const NSUInteger LCBatchMaxTextLength = 4 * 1024 * 1024;
+
 @implementation LCUpdaterSourceListParseResult
 @end
 
@@ -721,11 +728,17 @@ BOOL LCUpdaterJSONSourceIsConfigured(NSString *urlString,
 static void LCBatchCollectJSONValue(id value,
                                     NSMutableArray *entries,
                                     NSUInteger *invalidCount,
+                                    NSUInteger *truncatedCount,
                                     NSUInteger depth);
 
 static void LCBatchCollectJSONString(NSString *text,
                                      NSMutableArray *entries,
-                                     NSUInteger *invalidCount) {
+                                     NSUInteger *invalidCount,
+                                     NSUInteger *truncatedCount) {
+    if (entries.count >= LCUpdaterSourceListMaxEntries) {
+        (*truncatedCount)++;
+        return;
+    }
     NSDictionary *entry = LCUpdaterSourceEntryFromString(text);
     if (entry) {
         [entries addObject:entry];
@@ -737,6 +750,7 @@ static void LCBatchCollectJSONString(NSString *text,
 static void LCBatchCollectJSONDictionary(NSDictionary *dict,
                                          NSMutableArray *entries,
                                          NSUInteger *invalidCount,
+                                         NSUInteger *truncatedCount,
                                          NSUInteger depth) {
     // Container shapes first: {sources: [...]}, this plugin's config
     // backup {preferences: {LCAltStoreSourceURLs: [...],
@@ -751,16 +765,27 @@ static void LCBatchCollectJSONDictionary(NSDictionary *dict,
         id value = dict[key];
         if ([value isKindOfClass:[NSArray class]]) {
             sawContainer = YES;
-            for (id item in (NSArray *)value) {
-                LCBatchCollectJSONValue(item, entries, invalidCount,
-                                        depth + 1);
+            NSArray *items = (NSArray *)value;
+            for (NSUInteger i = 0; i < items.count; i++) {
+                if (entries.count >=
+                        LCUpdaterSourceListMaxEntries ||
+                    *invalidCount >= LCBatchMaxInvalidExamined) {
+                    // Early stop like the bare-array path:
+                    // count the remainder, don't walk it.
+                    *truncatedCount += items.count - i;
+                    break;
+                }
+                LCBatchCollectJSONValue(items[i], entries,
+                                        invalidCount,
+                                        truncatedCount, depth + 1);
             }
         }
     }
     if ([dict[@"preferences"] isKindOfClass:[NSDictionary class]]) {
         sawContainer = YES;
         LCBatchCollectJSONDictionary(dict[@"preferences"], entries,
-                                     invalidCount, depth + 1);
+                                     invalidCount, truncatedCount,
+                                     depth + 1);
     }
     if (sawContainer) {
         return;
@@ -776,7 +801,7 @@ static void LCBatchCollectJSONDictionary(NSDictionary *dict,
         LCBatchCollectJSONString(
             [NSString stringWithFormat:@"%@/%@", LCBatchTrimmed(owner),
                                        LCBatchTrimmed(repo)],
-            entries, invalidCount);
+            entries, invalidCount, truncatedCount);
         return;
     }
     // Single-entry object shapes.
@@ -786,7 +811,7 @@ static void LCBatchCollectJSONDictionary(NSDictionary *dict,
         id value = dict[key];
         if ([value isKindOfClass:[NSString class]] &&
             LCBatchTrimmed(value).length) {
-            LCBatchCollectJSONString(value, entries, invalidCount);
+            LCBatchCollectJSONString(value, entries, invalidCount, truncatedCount);
             return;
         }
     }
@@ -796,6 +821,7 @@ static void LCBatchCollectJSONDictionary(NSDictionary *dict,
 static void LCBatchCollectJSONValue(id value,
                                     NSMutableArray *entries,
                                     NSUInteger *invalidCount,
+                                    NSUInteger *truncatedCount,
                                     NSUInteger depth) {
     // Pasted JSON nesting is attacker-controlled; unbounded
     // recursion here was a stack-overflow on a crafted list.
@@ -804,15 +830,22 @@ static void LCBatchCollectJSONValue(id value,
         return;
     }
     if ([value isKindOfClass:[NSArray class]]) {
-        for (id item in (NSArray *)value) {
-            LCBatchCollectJSONValue(item, entries, invalidCount,
-                                        depth + 1);
+        NSArray *array = (NSArray *)value;
+        for (NSUInteger i = 0; i < array.count; i++) {
+            if (entries.count >= LCUpdaterSourceListMaxEntries ||
+                *invalidCount >= LCBatchMaxInvalidExamined) {
+                // Remainder unexamined: count it, don't walk it.
+                *truncatedCount += array.count - i;
+                break;
+            }
+            LCBatchCollectJSONValue(array[i], entries, invalidCount,
+                                        truncatedCount, depth + 1);
         }
     } else if ([value isKindOfClass:[NSString class]]) {
-        LCBatchCollectJSONString(value, entries, invalidCount);
+        LCBatchCollectJSONString(value, entries, invalidCount, truncatedCount);
     } else if ([value isKindOfClass:[NSDictionary class]]) {
         LCBatchCollectJSONDictionary(value, entries, invalidCount,
-                                     depth + 1);
+                                     truncatedCount, depth + 1);
     } else if (value && ![value isKindOfClass:[NSNull class]]) {
         (*invalidCount)++;
     }
@@ -823,10 +856,51 @@ LCUpdaterSourceListParseResult *LCUpdaterParseSourceListText(NSString *text) {
         [[LCUpdaterSourceListParseResult alloc] init];
     NSMutableArray *entries = [NSMutableArray array];
     NSUInteger invalid = 0;
+    NSUInteger truncated = 0;
     NSString *trimmed = LCBatchTrimmed(text);
+    if (trimmed.length > LCBatchMaxTextLength) {
+        // Count the unexamined tail in lines (lower bound,
+        // see truncatedCount) without materializing it, and
+        // never cut a surrogate pair in half.
+        NSUInteger cut = LCBatchMaxTextLength;
+        unichar before = [trimmed characterAtIndex:cut - 1];
+        unichar after = [trimmed characterAtIndex:cut];
+        if (before >= 0xD800 && before <= 0xDBFF &&
+            after >= 0xDC00 && after <= 0xDFFF) {
+            cut--;
+        }
+        // Lines starting in the tail: one per newline
+        // sequence that is not the final character.
+        NSRange tail = NSMakeRange(cut, trimmed.length - cut);
+        NSCharacterSet *newlines =
+            [NSCharacterSet newlineCharacterSet];
+        while (tail.length) {
+            NSRange hit = [trimmed rangeOfCharacterFromSet:newlines
+                                                   options:0
+                                                     range:tail];
+            if (hit.location == NSNotFound) {
+                break;
+            }
+            NSUInteger next = NSMaxRange(hit);
+            if ([trimmed characterAtIndex:hit.location] == '\r' &&
+                next < trimmed.length &&
+                [trimmed characterAtIndex:next] == '\n') {
+                next++;
+            }
+            if (next < trimmed.length) {
+                truncated++;
+            }
+            tail = NSMakeRange(next, trimmed.length - next);
+        }
+        if (!truncated) {
+            truncated = 1;
+        }
+        trimmed = [trimmed substringToIndex:cut];
+    }
     if (trimmed.length == 0) {
         result.entries = @[];
         result.invalidCount = 0;
+        result.truncatedCount = truncated;
         return result;
     }
     if ([trimmed hasPrefix:@"["] || [trimmed hasPrefix:@"{"]) {
@@ -835,9 +909,11 @@ LCUpdaterSourceListParseResult *LCUpdaterParseSourceListText(NSString *text) {
             options:0 error:nil];
         if ([json isKindOfClass:[NSArray class]] ||
             [json isKindOfClass:[NSDictionary class]]) {
-            LCBatchCollectJSONValue(json, entries, &invalid, 0);
+            LCBatchCollectJSONValue(json, entries, &invalid,
+                                    &truncated, 0);
             result.entries = entries;
             result.invalidCount = invalid;
+            result.truncatedCount = truncated;
             return result;
         }
         // Not actually JSON: fall through to plain-token parsing so a
@@ -848,8 +924,18 @@ LCUpdaterSourceListParseResult *LCUpdaterParseSourceListText(NSString *text) {
     // their words counting as invalid entries.
     NSCharacterSet *separators = [NSCharacterSet characterSetWithCharactersInString:
         @" \t,;"];
-    for (NSString *rawLine in [trimmed componentsSeparatedByCharactersInSet:
-             [NSCharacterSet newlineCharacterSet]]) {
+    NSArray<NSString *> *lines =
+        [trimmed componentsSeparatedByCharactersInSet:
+            [NSCharacterSet newlineCharacterSet]];
+    for (NSUInteger lineIndex = 0; lineIndex < lines.count;
+         lineIndex++) {
+        NSString *rawLine = lines[lineIndex];
+        if (entries.count >= LCUpdaterSourceListMaxEntries ||
+            invalid >= LCBatchMaxInvalidExamined) {
+            // Remaining unexamined lines (lower bound).
+            truncated += lines.count - lineIndex;
+            break;
+        }
         NSString *line = LCBatchTrimmed(rawLine);
         if (line.length == 0 || [line hasPrefix:@"#"]) {
             continue;
@@ -867,11 +953,13 @@ LCUpdaterSourceListParseResult *LCUpdaterParseSourceListText(NSString *text) {
                 [item isEqualToString:@"•"]) {
                 continue; // list bullet, entry follows as next token
             }
-            LCBatchCollectJSONString(item, entries, &invalid);
+            LCBatchCollectJSONString(item, entries, &invalid,
+                                    &truncated);
         }
     }
     result.entries = entries;
     result.invalidCount = invalid;
+    result.truncatedCount = truncated;
     return result;
 }
 

@@ -249,7 +249,8 @@ static BOOL LCUpdaterRollbackBundleMatches(NSString *candidateBundle,
 /// spellings of the excluded file eligible as its own backup.
 static NSString *LCUpdaterRollbackPathKey(NSString *path) {
     return path.stringByStandardizingPath
-        .stringByResolvingSymlinksInPath.lowercaseString;
+        .stringByResolvingSymlinksInPath
+        .precomposedStringWithCanonicalMapping.lowercaseString;
 }
 
 /// Newest-first ordering shared by both selections; the path tie

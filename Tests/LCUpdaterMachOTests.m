@@ -194,6 +194,171 @@ static NSMutableData *LCSignedDylibFixture(uint32_t filetype,
     return data;
 }
 
+/// Synthetic slice for signed-vs-staged binding tests:
+/// __TEXT (one section) + __LINKEDIT + optional LC_UUID +
+/// both exact LC_RPATHs (+ LC_CODE_SIGNATURE when signed)
+/// in header pad, pattern data at 512..1024, signature
+/// blob at 1024 when signed. `count2Blob` makes the
+/// SuperBlob carry a primary CodeDirectory whose length
+/// (4160) sits in the alternate-CD type range plus a
+/// Requirements entry — the shape real signers emit and
+/// a 12-byte-stride SuperBlob index walk misreads.
+/// `sectionAtCommandsEnd` puts zero-filled section data
+/// exactly at the unsigned commandsEnd, where an added
+/// signature command would land.
+static NSMutableData *LCBindingSlice(uint32_t cputype,
+                                     uint32_t cpusubtype,
+                                     unsigned char uuidByte,
+                                     BOOL includeUUID,
+                                     BOOL signedSlice,
+                                     BOOL count2Blob,
+                                     BOOL sectionAtCommandsEnd) {
+    const NSUInteger blobSize = count2Blob ? 4204 : 96;
+    NSUInteger size = signedSlice ? 1024 + blobSize : 1024;
+    NSMutableData *data = [NSMutableData dataWithLength:size];
+    unsigned char *bytes = data.mutableBytes;
+    uint32_t sizeofcmds = 152 + 72 + (includeUUID ? 24 : 0) +
+        48 + 32 + (signedSlice ? 16 : 0);
+    uint32_t ncmds = 4 + (includeUUID ? 1 : 0) +
+        (signedSlice ? 1 : 0);
+    uint32_t unsignedCommandsEnd = 32 + 152 + 72 +
+        (includeUUID ? 24 : 0) + 48 + 32;
+    LCWriteU32(data, 0, kMHMagic64);
+    LCWriteU32(data, 4, cputype);
+    LCWriteU32(data, 8, cpusubtype);
+    LCWriteU32(data, 12, kMHDylib);
+    LCWriteU32(data, 16, ncmds);
+    LCWriteU32(data, 20, sizeofcmds);
+    NSUInteger off = 32;
+    // __TEXT with one section.
+    LCWriteU32(data, off, 0x19);
+    LCWriteU32(data, off + 4, 152);
+    memcpy(bytes + off + 8, "__TEXT", 6);
+    LCWriteU64(data, off + 32, 8192); // vmsize
+    LCWriteU64(data, off + 48, 512);  // filesize
+    LCWriteU32(data, off + 56, 7);
+    LCWriteU32(data, off + 60, 5);
+    LCWriteU32(data, off + 64, 1); // nsects
+    NSUInteger sec = off + 72;
+    if (sectionAtCommandsEnd) {
+        memcpy(bytes + sec, "__data", 6);
+        memcpy(bytes + sec + 16, "__TEXT", 6);
+        LCWriteU64(data, sec + 32, unsignedCommandsEnd);
+        LCWriteU64(data, sec + 40, 48);
+        LCWriteU32(data, sec + 48, unsignedCommandsEnd);
+    } else {
+        memcpy(bytes + sec, "__bss", 5);
+        memcpy(bytes + sec + 16, "__DATA", 6);
+        LCWriteU64(data, sec + 32, 512);  // addr
+        LCWriteU64(data, sec + 40, 5000); // size
+        LCWriteU32(data, sec + 48, 2000); // offset
+        LCWriteU32(data, sec + 64, 0x1);  // S_ZEROFILL
+    }
+    off += 152;
+    // __LINKEDIT covering the blob when signed.
+    uint64_t linkeditSize = signedSlice ? 512 + blobSize : 512;
+    LCWriteU32(data, off, 0x19);
+    LCWriteU32(data, off + 4, 72);
+    memcpy(bytes + off + 8, "__LINKEDIT", 10);
+    LCWriteU64(data, off + 24, 8192); // vmaddr
+    LCWriteU64(data, off + 32, linkeditSize);
+    LCWriteU64(data, off + 40, 512); // fileoff
+    LCWriteU64(data, off + 48, linkeditSize);
+    LCWriteU32(data, off + 56, 7);
+    LCWriteU32(data, off + 60, 1);
+    off += 72;
+    if (includeUUID) {
+        LCWriteU32(data, off, 0x1b);
+        LCWriteU32(data, off + 4, 24);
+        memset(bytes + off + 8, uuidByte, 16);
+        off += 24;
+    }
+    const char *execRPath = "@executable_path/../../Tweaks";
+    LCWriteU32(data, off, 0x8000001c);
+    LCWriteU32(data, off + 4, 48);
+    LCWriteU32(data, off + 8, 12);
+    memcpy(bytes + off + 12, execRPath, strlen(execRPath) + 1);
+    off += 48;
+    LCWriteU32(data, off, 0x8000001c);
+    LCWriteU32(data, off + 4, 32);
+    LCWriteU32(data, off + 8, 12);
+    memcpy(bytes + off + 12, "@loader_path", 13);
+    off += 32;
+    if (signedSlice) {
+        LCWriteU32(data, off, kLCCodeSignature);
+        LCWriteU32(data, off + 4, 16);
+        LCWriteU32(data, off + 8, 1024);
+        LCWriteU32(data, off + 12, (uint32_t)blobSize);
+        off += 16;
+    }
+    for (NSUInteger i = 512; i < 1024; i++) {
+        bytes[i] = (unsigned char)(i % 251);
+    }
+    if (signedSlice) {
+        NSUInteger blob = 1024;
+        uint32_t cdOffset = count2Blob ? 28 : 20;
+        LCWriteU32BE(data, blob, 0xfade0cc0);
+        LCWriteU32BE(data, blob + 4, (uint32_t)blobSize);
+        LCWriteU32BE(data, blob + 8, count2Blob ? 2 : 1);
+        LCWriteU32BE(data, blob + 12, 0); // primary CD
+        LCWriteU32BE(data, blob + 16, cdOffset);
+        if (count2Blob) {
+            LCWriteU32BE(data, blob + 20, 2); // requirements
+            LCWriteU32BE(data, blob + 24, cdOffset + 4160);
+            LCWriteU32BE(data, blob + cdOffset + 4160,
+                         0xfade0c01);
+            LCWriteU32BE(data, blob + cdOffset + 4164, 16);
+        }
+        NSUInteger cd = blob + cdOffset;
+        LCWriteU32BE(data, cd, 0xfade0c02);
+        LCWriteU32BE(data, cd + 4, count2Blob ? 4160 : 76);
+        LCWriteU32BE(data, cd + 8, 0x20000);
+        LCWriteU32BE(data, cd + 16, 44); // hashOffset
+        LCWriteU32BE(data, cd + 28, 1);  // nCodeSlots
+        LCWriteU32BE(data, cd + 32, 1024); // codeLimit
+        unsigned char hashFields[4] = {32, 2, 0, 12};
+        [data replaceBytesInRange:NSMakeRange(cd + 36, 4)
+                        withBytes:hashFields length:4];
+        unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+        CC_SHA256(data.bytes, 1024, digest);
+        [data replaceBytesInRange:NSMakeRange(cd + 44,
+                                              sizeof(digest))
+                        withBytes:digest length:sizeof(digest)];
+    }
+    return data;
+}
+
+/// Fat file: arm64 slice at 4096, second slice at 16384,
+/// zero gaps, table subtypes mirrored from slice headers.
+static NSMutableData *LCBindingFat(NSData *arm64Slice,
+                                   NSData *otherSlice) {
+    NSMutableData *data =
+        [NSMutableData dataWithLength:16384 + otherSlice.length];
+    uint32_t subtypeA = 0, subtypeB = 0, typeB = 0;
+    memcpy(&subtypeA, (const unsigned char *)arm64Slice.bytes + 8, 4);
+    memcpy(&typeB, (const unsigned char *)otherSlice.bytes + 4, 4);
+    memcpy(&subtypeB, (const unsigned char *)otherSlice.bytes + 8, 4);
+    LCWriteU32BE(data, 0, kFatMagic);
+    LCWriteU32BE(data, 4, 2);
+    LCWriteU32BE(data, 8, kCPUTypeARM64);
+    LCWriteU32BE(data, 12, subtypeA);
+    LCWriteU32BE(data, 16, 4096);
+    LCWriteU32BE(data, 20, (uint32_t)arm64Slice.length);
+    LCWriteU32BE(data, 24, 12);
+    LCWriteU32BE(data, 28, typeB);
+    LCWriteU32BE(data, 32, subtypeB);
+    LCWriteU32BE(data, 36, 16384);
+    LCWriteU32BE(data, 40, (uint32_t)otherSlice.length);
+    LCWriteU32BE(data, 44, 12);
+    [data replaceBytesInRange:NSMakeRange(4096, arm64Slice.length)
+                    withBytes:arm64Slice.bytes
+                       length:arm64Slice.length];
+    [data replaceBytesInRange:NSMakeRange(16384, otherSlice.length)
+                    withBytes:otherSlice.bytes
+                       length:otherSlice.length];
+    return data;
+}
+
 static int LCFail(NSString *name) {
     fprintf(stderr, "FAIL: %s\n", name.UTF8String);
     return 1;
@@ -626,6 +791,552 @@ int main(void) {
         failures += LCFail(@"missing executable has no valid signature");
     } else {
         failures += LCPass(@"missing executable has no valid signature");
+    }
+    {
+        // Section / linkedit / string offset validation
+        // (route-A part3 M3): a crafted dylib whose segment
+        // ranges are fine but whose section, chained-fixups,
+        // dyld-info, encryption, note, or string ranges run
+        // past the slice must not pass the download gate or
+        // the post-sign gate.
+        // Segment with one section pointing past EOF.
+        NSMutableData *sectionPastEOF = [NSMutableData dataWithLength:512];
+        LCWriteU32(sectionPastEOF, 0, kMHMagic64);
+        LCWriteU32(sectionPastEOF, 4, kCPUTypeARM64);
+        LCWriteU32(sectionPastEOF, 12, kMHDylib);
+        LCWriteU32(sectionPastEOF, 16, 1);
+        LCWriteU32(sectionPastEOF, 20, 72 + 80);
+        LCWriteU32(sectionPastEOF, 32, 0x19);
+        LCWriteU32(sectionPastEOF, 36, 72 + 80);
+        LCWriteU64(sectionPastEOF, 64, 512);  // vmsize
+        LCWriteU64(sectionPastEOF, 80, 512);  // filesize
+        LCWriteU32(sectionPastEOF, 32 + 64, 1); // nsects
+        LCWriteU64(sectionPastEOF, 32 + 72 + 40, 16); // section size
+        LCWriteU32(sectionPastEOF, 32 + 72 + 48, 4096); // section offset
+        failures += LCExpect(!LCUpdaterDataIsMachODylib(sectionPastEOF),
+                             @"section past EOF rejected");
+        // Zerofill section has no file bytes: same shape passes.
+        LCWriteU32(sectionPastEOF, 32 + 72 + 64, 0x1); // S_ZEROFILL
+        failures += LCExpect(LCUpdaterDataIsMachODylib(sectionPastEOF),
+                             @"zerofill section past EOF accepted");
+        // Section addressed outside its segment's vm range.
+        LCWriteU64(sectionPastEOF, 32 + 72 + 32, 8192); // addr
+        failures += LCExpect(!LCUpdaterDataIsMachODylib(sectionPastEOF),
+                             @"section addr outside segment rejected");
+        // One extra command after a valid segment.
+        // (cmd, cmdsize, field offset, field value) cases
+        // whose declared range runs past the 1024-byte slice.
+        struct { uint32_t cmd; uint32_t cmdsize;
+                 uint32_t field; uint32_t value;
+                 __unsafe_unretained NSString *name; } rangeCases[] = {
+            {0x80000034, 16, 8, 4096, @"chained fixups past EOF rejected"},
+            {0x1e, 16, 8, 4096, @"segment split info past EOF rejected"},
+            {0x80000033, 16, 8, 4096, @"exports trie past EOF rejected"},
+            {0x36, 16, 8, 4096, @"atom info past EOF rejected"},
+            {0x37, 16, 8, 4096, @"function variants past EOF rejected"},
+            {0x38, 16, 8, 4096, @"function variant fixups past EOF rejected"},
+            {0x2c, 24, 8, 4096, @"encryption range past EOF rejected"},
+            {0x8000001c, 32, 8, 64, @"rpath string offset outside cmd rejected"},
+            {0xc, 24, 8, 24, @"load dylib empty string rejected"},
+        };
+        for (NSUInteger i = 0;
+             i < sizeof(rangeCases) / sizeof(rangeCases[0]); i++) {
+            NSMutableData *data = [NSMutableData dataWithLength:1024];
+            LCWriteU32(data, 0, kMHMagic64);
+            LCWriteU32(data, 4, kCPUTypeARM64);
+            LCWriteU32(data, 12, kMHDylib);
+            LCWriteU32(data, 16, 2);
+            LCWriteU32(data, 20, 72 + rangeCases[i].cmdsize);
+            LCWriteU32(data, 32, 0x19);
+            LCWriteU32(data, 36, 72);
+            LCWriteU64(data, 64, 1024);
+            LCWriteU64(data, 80, 1024);
+            NSUInteger extra = 32 + 72;
+            LCWriteU32(data, extra, rangeCases[i].cmd);
+            LCWriteU32(data, extra + 4, rangeCases[i].cmdsize);
+            LCWriteU32(data, extra + rangeCases[i].field,
+                       rangeCases[i].value);
+            if (rangeCases[i].cmd == 0x80000034 ||
+                rangeCases[i].cmd == 0x1e ||
+                rangeCases[i].cmd == 0x80000033 ||
+                rangeCases[i].cmd == 0x36 ||
+                rangeCases[i].cmd == 0x37 ||
+                rangeCases[i].cmd == 0x38) {
+                LCWriteU32(data, extra + 12, 64); // datasize
+            }
+            if (rangeCases[i].cmd == 0x2c) {
+                LCWriteU32(data, extra + 12, 64); // cryptsize
+            }
+            failures += LCExpect(!LCUpdaterDataIsMachODylib(data),
+                                 rangeCases[i].name);
+        }
+        // dyld-info bind pair past EOF; note past EOF;
+        // unterminated rpath string.
+        {
+            NSMutableData *data = [NSMutableData dataWithLength:1024];
+            LCWriteU32(data, 0, kMHMagic64);
+            LCWriteU32(data, 4, kCPUTypeARM64);
+            LCWriteU32(data, 12, kMHDylib);
+            LCWriteU32(data, 16, 2);
+            LCWriteU32(data, 20, 72 + 48);
+            LCWriteU32(data, 32, 0x19);
+            LCWriteU32(data, 36, 72);
+            LCWriteU64(data, 64, 1024);
+            LCWriteU64(data, 80, 1024);
+            LCWriteU32(data, 104, 0x22); // LC_DYLD_INFO
+            LCWriteU32(data, 108, 48);
+            LCWriteU32(data, 104 + 16, 4096); // bind_off
+            LCWriteU32(data, 104 + 20, 64);   // bind_size
+            failures += LCExpect(!LCUpdaterDataIsMachODylib(data),
+                                 @"dyld-info bind past EOF rejected");
+            LCWriteU32(data, 104, 0x31); // LC_NOTE, cmdsize 48 >= 40
+            LCWriteU64(data, 104 + 24, 4096);
+            LCWriteU64(data, 104 + 32, 64);
+            failures += LCExpect(!LCUpdaterDataIsMachODylib(data),
+                                 @"note past EOF rejected");
+        }
+        {
+            NSMutableData *data = LCThinMachO(kCPUTypeARM64, kMHDylib);
+            LCWriteU32(data, 16, 2);
+            LCWriteU32(data, 20, 72 + 32);
+            LCWriteU32(data, 104, 0x8000001c);
+            LCWriteU32(data, 108, 32);
+            LCWriteU32(data, 112, 12);
+            memset((unsigned char *)data.mutableBytes + 116, 'A', 20);
+            failures += LCExpect(!LCUpdaterDataIsMachODylib(data),
+                                 @"unterminated rpath string rejected");
+        }
+        // Subtype / endianness (m3).
+        {
+            NSMutableData *data = LCThinMachO(kCPUTypeARM64, kMHDylib);
+            LCWriteU32(data, 8, 2); // arm64e
+            failures += LCExpect(LCUpdaterDataIsMachODylib(data),
+                                 @"thin arm64e dylib accepted");
+            LCWriteU32(data, 8, 3); // unknown subtype
+            failures += LCExpect(!LCUpdaterDataIsMachODylib(data),
+                                 @"unknown arm64 subtype rejected");
+            LCWriteU32(data, 8, 0);
+            LCWriteU32(data, 0, 0xcffaedfe); // MH_CIGAM_64
+            failures += LCExpect(!LCUpdaterDataIsMachODylib(data),
+                                 @"big-endian arm64 header rejected");
+        }
+        // Fat: every arm64 slice judged, duplicates and
+        // fat/slice subtype mismatch rejected.
+        {
+            // Two arm64 slices at 4096/8192, subtypes and
+            // filetypes parameterized via the slices; fat
+            // table subtypes mirror the slices unless the
+            // caller overrides the second.
+            NSMutableData *fat = [NSMutableData dataWithLength:8704];
+            LCWriteU32BE(fat, 0, kFatMagic);
+            LCWriteU32BE(fat, 4, 2);
+            LCWriteU32BE(fat, 8, kCPUTypeARM64);
+            LCWriteU32BE(fat, 12, 0);
+            LCWriteU32BE(fat, 16, 4096);
+            LCWriteU32BE(fat, 20, 512);
+            LCWriteU32BE(fat, 24, 12);
+            LCWriteU32BE(fat, 28, kCPUTypeARM64);
+            LCWriteU32BE(fat, 32, 2);
+            LCWriteU32BE(fat, 36, 8192);
+            LCWriteU32BE(fat, 40, 512);
+            LCWriteU32BE(fat, 44, 12);
+            NSMutableData *sliceA = LCThinMachO(kCPUTypeARM64, kMHDylib);
+            NSMutableData *sliceB = LCThinMachO(kCPUTypeARM64, kMHDylib);
+            LCWriteU32(sliceB, 8, 2);
+            [fat replaceBytesInRange:NSMakeRange(4096, 512)
+                           withBytes:sliceA.bytes length:512];
+            [fat replaceBytesInRange:NSMakeRange(8192, 512)
+                           withBytes:sliceB.bytes length:512];
+            failures += LCExpect(LCUpdaterDataIsMachODylib(fat),
+                                 @"fat arm64+arm64e dylib accepted");
+            NSMutableData *execSecond = [fat mutableCopy];
+            LCWriteU32(execSecond, 8192 + 12, kMHExecutable);
+            failures += LCExpect(!LCUpdaterDataIsMachODylib(execSecond),
+                                 @"fat second arm64 executable rejected");
+            NSMutableData *dup = [fat mutableCopy];
+            LCWriteU32BE(dup, 32, 0);
+            LCWriteU32(dup, 8192 + 8, 0);
+            failures += LCExpect(!LCUpdaterDataIsMachODylib(dup),
+                                 @"fat duplicate arm64 subtype rejected");
+            NSMutableData *mismatch = [fat mutableCopy];
+            LCWriteU32(mismatch, 8192 + 8, 0);
+            failures += LCExpect(!LCUpdaterDataIsMachODylib(mismatch),
+                                 @"fat/slice subtype mismatch rejected");
+        }
+        // Rpath insertion must not overwrite data starting
+        // exactly at commandsEnd (M7), whatever command
+        // declares it.
+        {
+            NSString *path = [NSTemporaryDirectory()
+                stringByAppendingPathComponent:
+                    [NSString stringWithFormat:@"lc-rpath-m7-%@.dylib",
+                                               NSUUID.UUID.UUIDString]];
+            // Section data (zero-filled) at commandsEnd.
+            NSMutableData *data = [NSMutableData dataWithLength:512];
+            LCWriteU32(data, 0, kMHMagic64);
+            LCWriteU32(data, 4, kCPUTypeARM64);
+            LCWriteU32(data, 12, kMHDylib);
+            LCWriteU32(data, 16, 1);
+            LCWriteU32(data, 20, 72 + 80);
+            LCWriteU32(data, 32, 0x19);
+            LCWriteU32(data, 36, 72 + 80);
+            LCWriteU64(data, 64, 512);
+            LCWriteU64(data, 80, 512);
+            LCWriteU32(data, 32 + 64, 1);
+            LCWriteU64(data, 32 + 72 + 40, 48);
+            LCWriteU32(data, 32 + 72 + 48, 32 + 72 + 80);
+            [data writeToFile:path atomically:NO];
+            failures += LCExpect(!LCUpdaterPatchRPathsAtPath(path) &&
+                                     [[NSData dataWithContentsOfFile:path]
+                                         isEqualToData:data],
+                                 @"rpath patch over section at commandsEnd refused");
+            // Linkedit-data (split info) at commandsEnd.
+            NSMutableData *split = [NSMutableData dataWithLength:512];
+            LCWriteU32(split, 0, kMHMagic64);
+            LCWriteU32(split, 4, kCPUTypeARM64);
+            LCWriteU32(split, 12, kMHDylib);
+            LCWriteU32(split, 16, 2);
+            LCWriteU32(split, 20, 72 + 16);
+            LCWriteU32(split, 32, 0x19);
+            LCWriteU32(split, 36, 72);
+            LCWriteU64(split, 64, 512);
+            LCWriteU64(split, 80, 512);
+            LCWriteU32(split, 104, 0x1e); // LC_SEGMENT_SPLIT_INFO
+            LCWriteU32(split, 108, 16);
+            LCWriteU32(split, 112, 32 + 72 + 16);
+            LCWriteU32(split, 116, 48);
+            [split writeToFile:path atomically:NO];
+            failures += LCExpect(!LCUpdaterPatchRPathsAtPath(path) &&
+                                     [[NSData dataWithContentsOfFile:path]
+                                         isEqualToData:split],
+                                 @"rpath patch over split-info at commandsEnd refused");
+            // Atom-info payload at commandsEnd: same rule.
+            NSMutableData *atom = [split mutableCopy];
+            LCWriteU32(atom, 104, 0x36); // LC_ATOM_INFO
+            [atom writeToFile:path atomically:NO];
+            failures += LCExpect(!LCUpdaterPatchRPathsAtPath(path) &&
+                                     [[NSData dataWithContentsOfFile:path]
+                                         isEqualToData:atom],
+                                 @"rpath patch over atom-info at commandsEnd refused");
+            [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+        }
+    }
+    {
+        // CodeDirectory shape (m4) + per-slice provenance
+        // helpers (B1/B2). Synthetic staged/signed pair:
+        // __LINKEDIT segment + LC_UUID + LC_RPATH, body
+        // pattern, signing inserts LC_CODE_SIGNATURE into
+        // header pad and appends the SuperBlob.
+        NSMutableData *staged = [NSMutableData dataWithLength:4096];
+        LCWriteU32(staged, 0, kMHMagic64);
+        LCWriteU32(staged, 4, kCPUTypeARM64);
+        LCWriteU32(staged, 12, kMHDylib);
+        LCWriteU32(staged, 16, 3);
+        LCWriteU32(staged, 20, 72 + 24 + 32);
+        LCWriteU32(staged, 32, 0x19);
+        LCWriteU32(staged, 36, 72);
+        memcpy((unsigned char *)staged.mutableBytes + 40,
+               "__LINKEDIT", 10);
+        LCWriteU64(staged, 64, 4096); // vmsize
+        LCWriteU64(staged, 80, 4096); // filesize
+        LCWriteU32(staged, 104, 0x1b); // LC_UUID
+        LCWriteU32(staged, 108, 24);
+        for (int i = 0; i < 16; i++) {
+            ((unsigned char *)staged.mutableBytes)[112 + i] =
+                (unsigned char)(i + 1);
+        }
+        LCWriteU32(staged, 128, 0x8000001c); // LC_RPATH
+        LCWriteU32(staged, 132, 32);
+        LCWriteU32(staged, 136, 12);
+        memcpy((unsigned char *)staged.mutableBytes + 140,
+               "@loader_path", 13);
+        unsigned char *stagedBytes = staged.mutableBytes;
+        for (NSUInteger i = 176; i < 4096; i++) {
+            stagedBytes[i] = (unsigned char)(i & 0xff);
+        }
+        NSMutableData *signedData = [NSMutableData dataWithLength:4096 + 96];
+        [signedData replaceBytesInRange:NSMakeRange(0, 4096)
+                              withBytes:staged.bytes length:4096];
+        LCWriteU32(signedData, 16, 4);
+        LCWriteU32(signedData, 20, 72 + 24 + 32 + 16);
+        LCWriteU64(signedData, 64, 8192);       // __LINKEDIT vmsize grows
+        LCWriteU64(signedData, 80, 4096 + 96);  // filesize grows
+        LCWriteU32(signedData, 160, kLCCodeSignature);
+        LCWriteU32(signedData, 164, 16);
+        LCWriteU32(signedData, 168, 4096);
+        LCWriteU32(signedData, 172, 96);
+        LCWriteU32BE(signedData, 4096, 0xfade0cc0);
+        LCWriteU32BE(signedData, 4100, 96);
+        LCWriteU32BE(signedData, 4104, 1);
+        LCWriteU32BE(signedData, 4108, 0);
+        LCWriteU32BE(signedData, 4112, 20);
+        NSUInteger cd = 4096 + 20;
+        LCWriteU32BE(signedData, cd, 0xfade0c02);
+        LCWriteU32BE(signedData, cd + 4, 76);
+        LCWriteU32BE(signedData, cd + 8, 0x20000);
+        LCWriteU32BE(signedData, cd + 16, 44);
+        LCWriteU32BE(signedData, cd + 28, 1);
+        LCWriteU32BE(signedData, cd + 32, 4096);
+        unsigned char hashFields[4] = {32, 2, 0, 12};
+        [signedData replaceBytesInRange:NSMakeRange(cd + 36, 4)
+                              withBytes:hashFields length:4];
+        unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+        CC_SHA256(signedData.bytes, 4096, digest);
+        [signedData replaceBytesInRange:NSMakeRange(cd + 44, sizeof(digest))
+                              withBytes:digest length:sizeof(digest)];
+
+        LCUpdaterMachOSliceInfo infos[2];
+        NSUInteger infoCount =
+            LCUpdaterMachOArm64SliceInfos(staged, infos, 2);
+        failures += LCExpect(infoCount == 1 && infos[0].hasUUID &&
+                                 infos[0].uuid[0] == 1 &&
+                                 infos[0].uuid[15] == 16 &&
+                                 infos[0].codeLimit == 0 &&
+                                 infos[0].signatureSize == 0,
+                             @"slice infos staged uuid, no signature");
+        infoCount = LCUpdaterMachOArm64SliceInfos(signedData, infos, 2);
+        failures += LCExpect(infoCount == 1 &&
+                                 infos[0].codeLimit == 4096 &&
+                                 infos[0].signatureOffset == 4096 &&
+                                 infos[0].signatureSize == 96,
+                             @"slice infos signed codeLimit range");
+        NSArray *rpaths = LCUpdaterMachOArm64SliceRPaths(signedData);
+        failures += LCExpect(rpaths.count == 1 &&
+                                 [rpaths[0] isEqualToArray:@[@"@loader_path"]],
+                             @"slice rpaths bounded extraction");
+        failures += LCExpect(
+            LCUpdaterMachOSignedContentMatchesStaged(staged, signedData),
+            @"signed content matches staged");
+        // Same UUID, different code: the B2 swap.
+        NSMutableData *swapped = [signedData mutableCopy];
+        ((unsigned char *)swapped.mutableBytes)[2048] ^= 0xff;
+        failures += LCExpect(
+            !LCUpdaterMachOSignedContentMatchesStaged(staged, swapped),
+            @"signed content swap with copied UUID rejected");
+        // Same UUID/code, different rpath.
+        NSMutableData *rpathSwap = [signedData mutableCopy];
+        ((unsigned char *)rpathSwap.mutableBytes)[140 + 12] = 'x';
+        failures += LCExpect(
+            !LCUpdaterMachOSignedContentMatchesStaged(staged, rpathSwap),
+            @"signed rpath change rejected");
+        // Unsigned "signed" side and thin/fat mismatch.
+        failures += LCExpect(
+            !LCUpdaterMachOSignedContentMatchesStaged(staged, staged),
+            @"unsigned signed-side rejected");
+
+        NSString *path = [NSTemporaryDirectory()
+            stringByAppendingPathComponent:
+                [NSString stringWithFormat:@"lc-cd-%@.dylib",
+                                           NSUUID.UUID.UUIDString]];
+        [signedData writeToFile:path atomically:NO];
+        failures += LCExpect(LCUpdaterFileHasValidDylibCodeSignature(path),
+                             @"synthetic signed dylib passes gate");
+        // Alternate-only SuperBlob: no primary slot.
+        NSMutableData *alternateOnly = [signedData mutableCopy];
+        LCWriteU32BE(alternateOnly, 4108, 0x1000);
+        [alternateOnly writeToFile:path atomically:NO];
+        failures += LCExpect(!LCUpdaterFileHasValidDylibCodeSignature(path),
+                             @"alternate-only CodeDirectory rejected");
+        failures += LCExpect(
+            LCUpdaterMachOArm64SliceInfos(alternateOnly, infos, 2) == 0,
+            @"alternate-only slice infos rejected");
+        [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+    }
+    {
+        // Signed-vs-staged binding, merged-parser rules:
+        // fat dual-sign / single-sign, count>=2 SuperBlob,
+        // non-arm64 UUID rules, blob tails, fat gaps,
+        // __LINKEDIT coverage/shrink, firstData equality.
+        NSData *thinStaged = LCBindingSlice(
+            kCPUTypeARM64, 0, 0x11, YES, NO, NO, NO);
+        NSData *thinSigned = LCBindingSlice(
+            kCPUTypeARM64, 0, 0x11, YES, YES, NO, NO);
+        failures += LCExpect(
+            LCUpdaterMachOSignedContentMatchesStaged(
+                thinStaged, thinSigned),
+            @"binding thin unsigned staged vs signed accepted");
+        failures += LCExpect(
+            LCUpdaterMachOSignedContentMatchesStaged(
+                thinSigned, thinSigned),
+            @"binding thin re-signed accepted");
+        NSArray *exactRPaths =
+            LCUpdaterMachOArm64SliceRPaths(thinSigned);
+        failures += LCExpect(
+            exactRPaths.count == 1 &&
+                [exactRPaths[0] containsObject:
+                    @"@executable_path/../../Tweaks"] &&
+                [exactRPaths[0] containsObject:@"@loader_path"],
+            @"binding slice rpaths exact pair extracted");
+        // Count>=2 SuperBlob (primary CD + requirements,
+        // CD length in the alternate-type range): the
+        // normal signer shape a 12-byte index stride
+        // misread into a rejection.
+        NSData *count2Signed = LCBindingSlice(
+            kCPUTypeARM64, 0, 0x11, YES, YES, YES, NO);
+        LCUpdaterMachOSliceInfo count2Infos[2];
+        failures += LCExpect(
+            LCUpdaterMachOArm64SliceInfos(count2Signed,
+                                          count2Infos, 2) == 1 &&
+                count2Infos[0].codeLimit == 1024,
+            @"binding count>=2 SuperBlob slice infos");
+        failures += LCExpect(
+            LCUpdaterMachOSignedContentMatchesStaged(
+                thinStaged, count2Signed),
+            @"binding count>=2 SuperBlob accepted");
+        NSString *bindingPath = [NSTemporaryDirectory()
+            stringByAppendingPathComponent:
+                [NSString stringWithFormat:@"lc-binding-%@.dylib",
+                                           NSUUID.UUID.UUIDString]];
+        [count2Signed writeToFile:bindingPath atomically:NO];
+        failures += LCExpect(
+            LCUpdaterFileHasValidDylibCodeSignature(bindingPath),
+            @"binding count>=2 SuperBlob passes gate");
+        // hashOffset inside the version header: CD
+        // version 0x20400 declares an 88-byte header, the
+        // slots still start at 44.
+        NSMutableData *hashInHeader = [count2Signed mutableCopy];
+        LCWriteU32BE(hashInHeader, 1024 + 28 + 8, 0x20400);
+        [hashInHeader writeToFile:bindingPath atomically:NO];
+        failures += LCExpect(
+            !LCUpdaterFileHasValidDylibCodeSignature(bindingPath),
+            @"binding hashOffset inside CD header rejected");
+        // SuperBlob index entry overlapping the CD entry.
+        NSMutableData *indexOverlap = [count2Signed mutableCopy];
+        LCWriteU32BE(indexOverlap, 1024 + 24, 28);
+        [indexOverlap writeToFile:bindingPath atomically:NO];
+        failures += LCExpect(
+            !LCUpdaterFileHasValidDylibCodeSignature(bindingPath) &&
+                LCUpdaterMachOArm64SliceInfos(indexOverlap,
+                                              count2Infos, 2) == 0,
+            @"binding SuperBlob index overlap rejected");
+        // SHA-1-only CodeDirectory with a correct hash.
+        NSMutableData *sha1Only = [thinSigned mutableCopy];
+        unsigned char sha1Fields[4] = {20, 1, 0, 12};
+        [sha1Only replaceBytesInRange:NSMakeRange(1024 + 20 + 36, 4)
+                            withBytes:sha1Fields length:4];
+        unsigned char sha1Digest[CC_SHA1_DIGEST_LENGTH];
+        CC_SHA1(sha1Only.bytes, 1024, sha1Digest);
+        [sha1Only replaceBytesInRange:
+                      NSMakeRange(1024 + 20 + 44, sizeof(sha1Digest))
+                            withBytes:sha1Digest
+                               length:sizeof(sha1Digest)];
+        [sha1Only writeToFile:bindingPath atomically:NO];
+        failures += LCExpect(
+            !LCUpdaterFileHasValidDylibCodeSignature(bindingPath),
+            @"binding SHA-1-only CodeDirectory rejected");
+        [[NSFileManager defaultManager] removeItemAtPath:bindingPath
+                                                   error:nil];
+        // Blob-after nonzero tail, and staged nonzero tail
+        // the signed blob offset would truncate.
+        NSMutableData *tailSigned = [thinSigned mutableCopy];
+        [tailSigned increaseLengthBy:16];
+        ((unsigned char *)tailSigned.mutableBytes)
+            [tailSigned.length - 1] = 0x5a;
+        failures += LCExpect(
+            !LCUpdaterMachOSignedContentMatchesStaged(
+                thinStaged, tailSigned),
+            @"binding nonzero tail after blob rejected");
+        NSMutableData *tailStaged = [thinStaged mutableCopy];
+        [tailStaged increaseLengthBy:1024];
+        ((unsigned char *)tailStaged.mutableBytes)[1500] = 0x5a;
+        failures += LCExpect(
+            !LCUpdaterMachOSignedContentMatchesStaged(
+                tailStaged, thinSigned),
+            @"binding staged nonzero tail not truncated");
+        // __LINKEDIT shrink covering the blob is signing;
+        // not covering it is not.
+        NSMutableData *bigLinkeditStaged = [thinSigned mutableCopy];
+        [bigLinkeditStaged setLength:512 + 8192];
+        // __LINKEDIT is the second command at 32+152.
+        LCWriteU64(bigLinkeditStaged, 32 + 152 + 32, 8192);
+        LCWriteU64(bigLinkeditStaged, 32 + 152 + 48, 8192);
+        failures += LCExpect(
+            LCUpdaterMachOSignedContentMatchesStaged(
+                bigLinkeditStaged, thinSigned),
+            @"binding LINKEDIT shrink covering blob accepted");
+        NSMutableData *shortLinkedit = [thinSigned mutableCopy];
+        LCWriteU64(shortLinkedit, 32 + 152 + 32, 512);
+        LCWriteU64(shortLinkedit, 32 + 152 + 48, 512);
+        failures += LCExpect(
+            !LCUpdaterMachOSignedContentMatchesStaged(
+                thinStaged, shortLinkedit),
+            @"binding LINKEDIT not covering blob rejected");
+        // Added signature command over zero-filled section
+        // data starting exactly at commandsEnd.
+        NSData *sectionStaged = LCBindingSlice(
+            kCPUTypeARM64, 0, 0x11, YES, NO, NO, YES);
+        NSData *sectionSigned = LCBindingSlice(
+            kCPUTypeARM64, 0, 0x11, YES, YES, NO, YES);
+        failures += LCExpect(
+            !LCUpdaterMachOSignedContentMatchesStaged(
+                sectionStaged, sectionSigned),
+            @"binding added command over section at commandsEnd rejected");
+        // Fat: signer signs both slices, or only arm64.
+        NSData *x86Staged = LCBindingSlice(
+            kCPUTypeX8664, 3, 0x33, YES, NO, NO, NO);
+        NSData *x86Signed = LCBindingSlice(
+            kCPUTypeX8664, 3, 0x33, YES, YES, NO, NO);
+        NSData *fatStaged = LCBindingFat(thinStaged, x86Staged);
+        failures += LCExpect(
+            LCUpdaterMachOSignedContentMatchesStaged(
+                fatStaged, LCBindingFat(thinSigned, x86Signed)),
+            @"binding fat dual-signed accepted");
+        failures += LCExpect(
+            LCUpdaterMachOSignedContentMatchesStaged(
+                fatStaged, LCBindingFat(thinSigned, x86Staged)),
+            @"binding fat arm64-only signed accepted");
+        failures += LCExpect(
+            !LCUpdaterMachOSignedContentMatchesStaged(
+                fatStaged, LCBindingFat(thinStaged, x86Signed)),
+            @"binding fat arm64 unsigned rejected");
+        NSMutableData *x86Flipped = [x86Signed mutableCopy];
+        ((unsigned char *)x86Flipped.mutableBytes)[700] ^= 0xff;
+        failures += LCExpect(
+            !LCUpdaterMachOSignedContentMatchesStaged(
+                fatStaged, LCBindingFat(thinSigned, x86Flipped)),
+            @"binding fat second slice flip rejected");
+        // Non-arm64 slice without UUID, signed: accepted;
+        // UUID present on both sides but different: no.
+        NSData *x86NoUUIDStaged = LCBindingSlice(
+            kCPUTypeX8664, 3, 0, NO, NO, NO, NO);
+        NSData *x86NoUUIDSigned = LCBindingSlice(
+            kCPUTypeX8664, 3, 0, NO, YES, NO, NO);
+        failures += LCExpect(
+            LCUpdaterMachOSignedContentMatchesStaged(
+                LCBindingFat(thinStaged, x86NoUUIDStaged),
+                LCBindingFat(thinSigned, x86NoUUIDSigned)),
+            @"binding fat non-arm64 no UUID dual-signed accepted");
+        NSData *x86WrongUUID = LCBindingSlice(
+            kCPUTypeX8664, 3, 0x44, YES, YES, NO, NO);
+        failures += LCExpect(
+            !LCUpdaterMachOSignedContentMatchesStaged(
+                fatStaged, LCBindingFat(thinSigned, x86WrongUUID)),
+            @"binding fat non-arm64 UUID mismatch rejected");
+        // Nonzero fat gap bytes bind to nothing: rejected
+        // on either side.
+        NSMutableData *gapSigned =
+            [LCBindingFat(thinSigned, x86Signed) mutableCopy];
+        ((unsigned char *)gapSigned.mutableBytes)[2000] = 0x5a;
+        failures += LCExpect(
+            !LCUpdaterMachOSignedContentMatchesStaged(
+                fatStaged, gapSigned),
+            @"binding fat signed gap nonzero rejected");
+        NSMutableData *gapStaged = [fatStaged mutableCopy];
+        ((unsigned char *)gapStaged.mutableBytes)[8000] = 0x5a;
+        failures += LCExpect(
+            !LCUpdaterMachOSignedContentMatchesStaged(
+                gapStaged, LCBindingFat(thinSigned, x86Signed)),
+            @"binding fat staged gap nonzero rejected");
+        // Unterminated rpath: bounded parse fails whole.
+        NSMutableData *unterminated = [thinSigned mutableCopy];
+        memset((unsigned char *)unterminated.mutableBytes +
+                   32 + 152 + 72 + 24 + 48 + 12,
+               'A', 20);
+        failures += LCExpect(
+            LCUpdaterMachOArm64SliceRPaths(unterminated) == nil &&
+                !LCUpdaterMachOSignedContentMatchesStaged(
+                    thinStaged, unterminated),
+            @"binding unterminated rpath rejected");
     }
     {
         // Post-signing dylib gate (F2): the signer's success

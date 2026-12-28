@@ -18,9 +18,24 @@ FOUNDATION_EXPORT NSString * const LCUpdaterSourceEntryKeyKey;
 FOUNDATION_EXPORT NSString * const LCUpdaterSourceEntryKindJSON;
 FOUNDATION_EXPORT NSString * const LCUpdaterSourceEntryKindGitHub;
 
+/// Hard cap on entries one clipboard import may add. The
+/// configured-source caps in the service use the same bound:
+/// pasting 10k unique sources must not freeze the UI or bloat
+/// defaults/refresh without limit. Excess entries are counted
+/// in truncatedCount, never silently dropped.
+FOUNDATION_EXPORT const NSUInteger LCUpdaterSourceListMaxEntries;
+
 @interface LCUpdaterSourceListParseResult : NSObject
 @property (nonatomic, copy) NSArray<NSDictionary<NSString *, NSString *> *> *entries;
 @property (nonatomic, assign) NSUInteger invalidCount;
+/// Input past LCUpdaterSourceListMaxEntries (or past the
+/// examined-input/text bounds) that was not parsed, counted
+/// in unexamined items: JSON array elements and plain-text
+/// lines. A line can carry several entries and a text-cap
+/// cut can hide part of a line, so for plain text this is
+/// a lower bound on skipped entries, never an exact count;
+/// it is exact for JSON element lists.
+@property (nonatomic, assign) NSUInteger truncatedCount;
 @end
 
 @interface LCUpdaterSourceListClassification : NSObject

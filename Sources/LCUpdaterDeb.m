@@ -283,7 +283,9 @@ LCDebMembers(NSData *debData, NSError **error) {
 // gzip
 // ---------------------------------------------------------------------------
 
-static NSData * _Nullable LCDebGunzip(NSData *data, NSError **error) {
+static NSData * _Nullable LCDebGunzip(NSData *data,
+                                      NSUInteger maxOutputBytes,
+                                      NSError **error) {
     z_stream stream;
     memset(&stream, 0, sizeof(stream));
     stream.next_in = (Bytef *)data.bytes;
@@ -299,8 +301,12 @@ static NSData * _Nullable LCDebGunzip(NSData *data, NSError **error) {
     // Preallocate from the gzip ISIZE trailer when plausible:
     // appendBytes growth otherwise realloc-doubles toward
     // 2x the decompressed tar at peak (input + ~2x output).
-    // ISIZE is only a hint (mod 2^32, last member only) —
-    // the cap check below still bounds every append.
+    // ISIZE is only a hint (mod 2^32, last member only) and
+    // is attacker-controlled: a tiny crafted member must
+    // not reserve the full output cap up front. Trust it
+    // only up to a ratio of the compressed size and an
+    // absolute preallocation ceiling; growth past that is
+    // bounded by the per-append cap check below.
     NSUInteger capacity =
         MIN(data.length * 3, (NSUInteger)1024 * 1024);
     if (data.length >= 18) {
@@ -310,11 +316,17 @@ static NSData * _Nullable LCDebGunzip(NSData *data, NSError **error) {
             ((uint32_t)tail[1] << 8) |
             ((uint32_t)tail[2] << 16) |
             ((uint32_t)tail[3] << 24);
-        if (isize > capacity &&
-            isize <= kLCDebMaxGunzipBytes) {
+        NSUInteger trusted = MAX((NSUInteger)1024 * 1024,
+                                 data.length * 32);
+        trusted = MIN(trusted, (NSUInteger)64 * 1024 * 1024);
+        trusted = MIN(trusted, maxOutputBytes);
+        if (isize > capacity && isize <= trusted) {
             capacity = isize;
+        } else if (isize > trusted) {
+            capacity = MAX(capacity, trusted);
         }
     }
+    capacity = MIN(capacity, maxOutputBytes);
     NSMutableData *out = [NSMutableData dataWithCapacity:capacity];
     uint8_t buffer[262144];
     int result;
@@ -350,7 +362,7 @@ static NSData * _Nullable LCDebGunzip(NSData *data, NSError **error) {
             return nil;
         }
         NSUInteger produced = sizeof(buffer) - stream.avail_out;
-        if (out.length + produced > kLCDebMaxGunzipBytes) {
+        if (out.length + produced > maxOutputBytes) {
             inflateEnd(&stream);
             if (error) { *error = LCDebError(LCUpdaterDebErrorCorruptArchive, @"Could not decompress the .deb data."); }
             return nil;
@@ -433,7 +445,9 @@ static NSString *LCDebTarField(const uint8_t *bytes, NSUInteger length) {
 /// covering the whole record. Unknown keys (atime, SCHILY.*…)
 /// are ignored, but a malformed record — or a path/size
 /// override that cannot be honored exactly (empty/over-long
-/// path, non-numeric size) — fails the parse: silently
+/// path, non-numeric size, a duplicate path/size override
+/// in one header or across consecutive 'x' headers) —
+/// fails the parse: silently
 /// falling back to the truncated ustar name/size extracted
 /// the wrong entry under the wrong name.
 static BOOL LCDebParsePax(const uint8_t *bytes, NSUInteger length,
@@ -475,7 +489,12 @@ static BOOL LCDebParsePax(const uint8_t *bytes, NSUInteger length,
                                           equals - space - 1);
             NSUInteger valueLength = recordEnd - equals - 1;
             if ([key isEqualToString:@"path"]) {
-                if (valueLength == 0 || valueLength > 4096 ||
+                // A second path override (same header or a
+                // consecutive 'x' header) is ambiguous:
+                // readers disagree on first-vs-last wins,
+                // and the name is the dylib's identity.
+                if (*outName ||
+                    valueLength == 0 || valueLength > 4096 ||
                     memchr(bytes + equals + 1, '\0',
                            valueLength)) {
                     return NO;
@@ -486,7 +505,8 @@ static BOOL LCDebParsePax(const uint8_t *bytes, NSUInteger length,
                     return NO;
                 }
             } else if ([key isEqualToString:@"size"]) {
-                if (valueLength == 0 || valueLength > 19) {
+                if (*outSize >= 0 ||
+                    valueLength == 0 || valueLength > 19) {
                     return NO;
                 }
                 long long value = 0;
@@ -606,6 +626,19 @@ static NSArray<NSString *> * _Nullable LCDebExtractTar(NSData *tarData,
             }
             return nil;
         }
+        if (pendingLongName.length && paxName.length &&
+            typeflag != 'x' && typeflag != 'g' &&
+            typeflag != 'L' && typeflag != 'K') {
+            // GNU longname and pax path for the same entry:
+            // the standards give pax precedence, other
+            // readers take the longname — refuse the
+            // ambiguity instead of picking a side.
+            if (error) {
+                *error = LCDebError(LCUpdaterDebErrorCorruptArchive,
+                                    @"Corrupt .deb file.");
+            }
+            return nil;
+        }
         NSString *name = nil;
         if (pendingLongName.length && typeflag != 'x' &&
             typeflag != 'g' && typeflag != 'L' &&
@@ -676,7 +709,7 @@ static NSArray<NSString *> * _Nullable LCDebExtractTar(NSData *tarData,
                 return nil;
             }
         } else if (typeflag == 'L') {
-            if (size > 4096) {
+            if (size > 4096 || pendingLongName.length) {
                 if (error) { *error = LCDebError(LCUpdaterDebErrorCorruptArchive, @"Corrupt .deb file."); }
                 return nil;
             }
@@ -829,6 +862,11 @@ static NSData * _Nullable LCDebControlFileData(NSData *tarData) {
             offset + 512 + (NSUInteger)size > length) {
             return nil;
         }
+        if (pendingLongName.length && paxName.length &&
+            typeflag != 'x' && typeflag != 'g' &&
+            typeflag != 'L' && typeflag != 'K') {
+            return nil; // longname/pax ambiguity, as data tar
+        }
         NSString *name = nil;
         if (pendingLongName.length && typeflag != 'x' &&
             typeflag != 'g' && typeflag != 'L' &&
@@ -870,7 +908,7 @@ static NSData * _Nullable LCDebControlFileData(NSData *tarData) {
                 return nil;
             }
         } else if (typeflag == 'L') {
-            if (size > 4096) {
+            if (size > 4096 || pendingLongName.length) {
                 return nil;
             }
             pendingLongName = LCDebTarField(
@@ -907,6 +945,57 @@ static BOOL LCDebPackageNameIsValid(NSString *package) {
             (c >= '0' && c <= '9');
         if (!alnum && !(i > 0 &&
                         (c == '.' || c == '+' || c == '-'))) {
+            return NO;
+        }
+    }
+    return YES;
+}
+
+/// Debian version shape, tightened to what a tweak
+/// version legitimately carries: ASCII alphanumerics and
+/// '.', '+', '-', ':', '~', '_' (underscore is not Debian-
+/// legal but appears in tweak versions), starting
+/// alphanumeric, at most one ':' and then only as an
+/// epoch separator after digits. Unicode, bidi/control
+/// characters, and shell/UI punctuation are refused —
+/// the version is displayed and compared as identity.
+static BOOL LCDebVersionIsValid(NSString *version) {
+    if (version.length == 0 || version.length > 128) {
+        return NO;
+    }
+    NSUInteger colons = 0;
+    for (NSUInteger i = 0; i < version.length; i++) {
+        unichar c = [version characterAtIndex:i];
+        BOOL alnum = (c >= 'a' && c <= 'z') ||
+            (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+        if (i == 0 && !alnum) {
+            return NO;
+        }
+        if (c == ':') {
+            colons++;
+            if (colons > 1 || i == 0 ||
+                i + 1 >= version.length) {
+                // "1:" — an epoch with no version behind
+                // it is not a version.
+                return NO;
+            }
+            unichar next = [version characterAtIndex:i + 1];
+            BOOL nextAlnum = (next >= 'a' && next <= 'z') ||
+                (next >= 'A' && next <= 'Z') ||
+                (next >= '0' && next <= '9');
+            if (!nextAlnum) {
+                return NO;
+            }
+            for (NSUInteger j = 0; j < i; j++) {
+                unichar epoch = [version characterAtIndex:j];
+                if (epoch < '0' || epoch > '9') {
+                    return NO;
+                }
+            }
+            continue;
+        }
+        if (!alnum && c != '.' && c != '+' && c != '-' &&
+            c != '~' && c != '_') {
             return NO;
         }
     }
@@ -961,7 +1050,12 @@ static LCUpdaterDebIdentity * _Nullable LCDebIdentityFromMembers(
         ((const uint8_t *)controlTar.bytes)[0] == 0x1f &&
         ((const uint8_t *)controlTar.bytes)[1] == 0x8b) {
         NSError *gunzipError = nil;
-        controlTar = LCDebGunzip(controlTar, &gunzipError);
+        // The control tar is identity + maintainer scripts;
+        // it has no business decompressing to the data
+        // member's 256MB ceiling.
+        controlTar = LCDebGunzip(controlTar,
+                                 16 * 1024 * 1024,
+                                 &gunzipError);
         if (!controlTar) {
             if (error) {
                 *error = gunzipError ?: LCDebError(
@@ -985,17 +1079,33 @@ static LCUpdaterDebIdentity * _Nullable LCDebIdentityFromMembers(
     }
     NSMutableDictionary<NSString *, NSString *> *fields =
         [NSMutableDictionary dictionary];
+    // One paragraph only: a blank line ends the package
+    // stanza, and fields after it belong to another
+    // package (dpkg status format) — merging them would
+    // let a second stanza supply or shadow identity.
+    BOOL seenField = NO;
     for (NSString *line in
          [controlText componentsSeparatedByString:@"\n"]) {
-        if (!line.length || [line hasPrefix:@" "] ||
-            [line hasPrefix:@"\t"]) {
-            continue; // blank / continuation line
+        if (!line.length || [line isEqualToString:@"\r"]) {
+            if (seenField) {
+                break;
+            }
+            continue;
+        }
+        if ([line hasPrefix:@" "] || [line hasPrefix:@"\t"]) {
+            continue; // continuation line
         }
         NSRange colon = [line rangeOfString:@":"];
         if (colon.location == NSNotFound ||
             colon.location == 0) {
-            continue;
+            if (error) {
+                *error = LCDebError(
+                    LCUpdaterDebErrorCorruptArchive,
+                    @"Corrupt .deb file.");
+            }
+            return nil; // not a field line
         }
+        seenField = YES;
         NSString *key = [[line substringToIndex:colon.location]
             stringByTrimmingCharactersInSet:
                 [NSCharacterSet whitespaceCharacterSet]];
@@ -1004,9 +1114,23 @@ static LCUpdaterDebIdentity * _Nullable LCDebIdentityFromMembers(
             stringByTrimmingCharactersInSet:
                 [NSCharacterSet
                     whitespaceAndNewlineCharacterSet]];
-        if ([key isEqualToString:@"Package"] ||
-            [key isEqualToString:@"Version"] ||
-            [key isEqualToString:@"Architecture"]) {
+        NSString *lowerKey = key.lowercaseString;
+        if ([lowerKey isEqualToString:@"package"] ||
+            [lowerKey isEqualToString:@"version"] ||
+            [lowerKey isEqualToString:@"architecture"]) {
+            // Field names are case-insensitive to dpkg; a
+            // case variant beside (or instead of) the
+            // canonical spelling is ambiguous identity.
+            if (![key isEqualToString:@"Package"] &&
+                ![key isEqualToString:@"Version"] &&
+                ![key isEqualToString:@"Architecture"]) {
+                if (error) {
+                    *error = LCDebError(
+                        LCUpdaterDebErrorCorruptArchive,
+                        @"Corrupt .deb file.");
+                }
+                return nil;
+            }
             if (fields[key]) {
                 if (error) {
                     *error = LCDebError(
@@ -1021,12 +1145,8 @@ static LCUpdaterDebIdentity * _Nullable LCDebIdentityFromMembers(
     NSString *package = fields[@"Package"];
     NSString *version = fields[@"Version"];
     NSString *architecture = fields[@"Architecture"];
-    NSCharacterSet *badVersionChars = [NSCharacterSet
-        characterSetWithCharactersInString:@" \t\r\n/\\"];
     BOOL identityValid = LCDebPackageNameIsValid(package) &&
-        version.length > 0 && version.length <= 128 &&
-        [version rangeOfCharacterFromSet:badVersionChars]
-                .location == NSNotFound &&
+        LCDebVersionIsValid(version) &&
         ([architecture isEqualToString:@"iphoneos-arm64"] ||
          [architecture isEqualToString:@"iphoneos-arm"] ||
          [architecture isEqualToString:@"all"]);
@@ -1100,7 +1220,8 @@ NSArray<NSString *> * _Nullable LCUpdaterDebExtractDylibs(NSData *debData,
     if (tarData.length >= 2 && ((const uint8_t *)tarData.bytes)[0] == 0x1f &&
         ((const uint8_t *)tarData.bytes)[1] == 0x8b) {
         NSError *gunzipError = nil;
-        tar = LCDebGunzip(tarData, &gunzipError);
+        tar = LCDebGunzip(tarData, kLCDebMaxGunzipBytes,
+                          &gunzipError);
         if (!tar) {
             if (error) {
                 *error = gunzipError;

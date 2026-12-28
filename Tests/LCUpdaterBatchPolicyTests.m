@@ -114,6 +114,37 @@ int main(void) {
                         roundTrip.invalidCount == 0,
                         @"export text round-trips");
 
+    // Import cap: excess entries truncate with a count,
+    // never parse/canonicalize without bound.
+    NSMutableString *many = [NSMutableString string];
+    for (NSUInteger i = 0; i < LCUpdaterSourceListMaxEntries + 25; i++) {
+        [many appendFormat:@"https://example.com/%lu.json\n",
+            (unsigned long)i];
+    }
+    LCUpdaterSourceListParseResult *capped =
+        LCUpdaterParseSourceListText(many);
+    failures += LCCheck(
+        capped.entries.count == LCUpdaterSourceListMaxEntries &&
+        capped.truncatedCount > 0,
+        @"source list import caps entries with truncated count");
+    // Truncated count is the remaining unexamined lines,
+    // not a token +1: 25 lines past the cap count as 25.
+    NSMutableArray<NSString *> *capLines = [NSMutableArray array];
+    for (NSUInteger i = 0;
+         i < LCUpdaterSourceListMaxEntries + 25; i++) {
+        [capLines addObject:[NSString stringWithFormat:
+            @"https://example.invalid/%lu.json",
+            (unsigned long)i]];
+    }
+    LCUpdaterSourceListParseResult *capCounted =
+        LCUpdaterParseSourceListText(
+            [capLines componentsJoinedByString:@"\n"]);
+    failures += LCCheck(
+        capCounted.entries.count ==
+            LCUpdaterSourceListMaxEntries &&
+        capCounted.truncatedCount == 25,
+        @"truncated count equals remaining lines");
+
     // Auto-link classification: one exact, one ambiguous, one
     // no-match, one already linked; duplicate candidate from the
     // same source is not ambiguity.

@@ -64,7 +64,13 @@ static const int64_t LCUpdaterMaxMachODylibBytes =
 static const NSUInteger LCUpdaterReleasePageSize = 100;
 static const NSUInteger LCUpdaterReleaseMaxPages = 5;
 static const NSTimeInterval LCUpdaterReleasePageCacheTTL = 60;
-static const NSUInteger LCUpdaterReleasePageCacheLimit = 40; // parsed object graphs; 200 was GB-scale
+// Parsed object graphs, not raw bytes: 40 pages of 100
+// releases each was hundreds of MB resident. A bulk
+// check reuses one repo's pages (max 5) across tweaks
+// within the 60 s TTL; 8 pages / 400 releases covers
+// that with headroom and bounds the graph.
+static const NSUInteger LCUpdaterReleasePageCacheLimit = 8;
+static const NSUInteger LCUpdaterReleasePageCacheItemLimit = 400;
 /// 1.5.16: how long GitHub checks stay paused after a rate limit.
 static const NSTimeInterval LCUpdaterGitHubRateLimitBackoff = 15 * 60;
 static NSString * const LCUpdaterGitHubRateLimitedUntilKey = @"LCAppUpdaterGitHubRateLimitedUntil";
@@ -265,6 +271,13 @@ static BOOL LCUpdaterInitialDownloadURLAllowed(NSURL *url) {
          ![scheme isEqualToString:@"https"])) {
         return NO;
     }
+    // Embedded credentials are refused for every host,
+    // not just GitHub names: NSURLSession would otherwise
+    // send them as Basic auth to whatever the source
+    // configured, and no supported source needs them.
+    if (url.user.length || url.password.length) {
+        return NO;
+    }
     if ([host isEqualToString:@"github.com"] ||
         [host isEqualToString:@"api.github.com"] ||
         [host isEqualToString:@"codeload.github.com"] ||
@@ -306,6 +319,19 @@ didReceiveResponse:(NSURLResponse *)response
         self.capExceeded = YES;
         completionHandler(NSURLSessionResponseCancel);
         return;
+    }
+    // Reserve the declared size up front (still empty at
+    // response time): NSMutableData growth otherwise
+    // doubles through the 272 MB ceiling, transiently
+    // holding old+new buffers at each step.
+    if (self.data.length == 0 &&
+        response.expectedContentLength > 0) {
+        // Capped reserve: a hostile server declaring the
+        // full 272 MB ceiling must not make us preallocate
+        // it for a body that never arrives.
+        self.data = [NSMutableData dataWithCapacity:
+            (NSUInteger)MIN(response.expectedContentLength,
+                            32LL * 1024 * 1024)];
     }
     (void)dataTask;
     completionHandler(NSURLSessionResponseAllow);
@@ -349,7 +375,14 @@ didCompleteWithError:(NSError *)error {
                 nil));
         return;
     }
-    self.completion([self.data copy], http.statusCode, error);
+    // Hand the accumulated buffer over without copying:
+    // a 272 MB .deb otherwise peaks at twice its size
+    // while the delegate still holds the original. The
+    // delegate never touches it again (one-shot session,
+    // invalidated above); receivers treat it as NSData.
+    NSData *result = self.data;
+    self.data = nil;
+    self.completion(result, http.statusCode, error);
 }
 @end
 
@@ -370,11 +403,6 @@ static BOOL LCUpdaterResponseIndicatesRateLimit(NSHTTPURLResponse *http, id json
     NSString *message = LCSafeString(LCSafeDictionary(json)[@"message"]);
     return message.length && [message.lowercaseString rangeOfString:@"rate limit"].location != NSNotFound;
 }
-
-// Best-effort rpath patch for a staged replacement, mirroring the import
-// path in LCUpdaterTweaks.m. Applied BEFORE Mach-O re-validation and
-// the atomic rename, so a broken patch is caught and the old file is
-// never touched.
 
 /// Durability barrier (F_FULLFSYNC where offered) for the
 /// staged replacement and its directory: rename without it
@@ -410,58 +438,249 @@ static BOOL LCUpdaterSelfUpdateSyncPath(NSString *path,
     return ok;
 }
 
-static void LCUpdaterTryPatchRPath(NSString *path) {
+/// Rpath patch for a staged replacement, mirroring the
+/// import path in LCUpdaterTweaks.m. Applied BEFORE
+/// Mach-O re-validation and the atomic rename. Failure
+/// is NOT best-effort: a dylib published without the two
+/// rpaths loads without its sibling dependencies, and
+/// the old post-sign check vacuously passed exactly when
+/// the patch had not landed. The caller aborts the
+/// replace (old file untouched) on NO; a fat file may
+/// have one slice already patched, which is another
+/// reason not to publish it half-patched.
+static BOOL LCUpdaterTryPatchRPath(NSString *path) {
     // Own 8-aligned insertion (LCUpdaterMachO.m): the host
     // LCPatchAddRPath writes 44/28-byte LC_RPATH commands
     // that our validator rejected, failing self-update
     // rpath-verify on device 2026-12-27.
-    if (!LCUpdaterPatchRPathsAtPath(path)) {
-        LCUpdaterLog(@"rpath patch skipped for %@: no header pad or not Mach-O",
+    BOOL patched = LCUpdaterPatchRPathsAtPath(path);
+    if (!patched) {
+        LCUpdaterLog(@"rpath patch failed for %@: no header pad or not Mach-O; replace aborted",
                      path.lastPathComponent);
     }
+    return patched;
+}
+
+/// Post-signing provenance: every arm64 slice's LC_UUID
+/// (LCUpdaterMachOArm64SliceInfos, fat order) must be
+/// present on both sides and match the staged slice's.
+/// A fat file judged by its head bytes alone rejected
+/// every fat dylib; a UUID alone is copyable, so this
+/// pairs with the content binding below, never replaces
+/// it. Non-arm64 slices carry no provenance requirement
+/// here — their binding is the content comparison.
+static BOOL LCUpdaterSignedProvenanceOK(NSData *staged,
+                                        NSData *signedData) {
+    LCUpdaterMachOSliceInfo stagedInfos[64];
+    LCUpdaterMachOSliceInfo signedInfos[64];
+    NSUInteger stagedCount = LCUpdaterMachOArm64SliceInfos(
+        staged, stagedInfos, 64);
+    NSUInteger signedCount = LCUpdaterMachOArm64SliceInfos(
+        signedData, signedInfos, 64);
+    if (stagedCount == 0 || stagedCount != signedCount) {
+        return NO;
+    }
+    for (NSUInteger i = 0; i < stagedCount; i++) {
+        if ((stagedInfos[i].cpusubtype & 0x00ffffffu) !=
+                (signedInfos[i].cpusubtype & 0x00ffffffu) ||
+            !stagedInfos[i].hasUUID ||
+            !signedInfos[i].hasUUID ||
+            memcmp(stagedInfos[i].uuid, signedInfos[i].uuid,
+                   16) != 0) {
+            return NO;
+        }
+    }
+    return YES;
+}
+
+/// Both exact rpaths the patcher inserts, in every arm64
+/// slice, staged and signed (LCUpdaterMachOArm64SliceRPaths,
+/// strings bounded by their command size). A substring
+/// lookalike does not count, and a slice missing either
+/// rpath — the patch never landed — fails instead of
+/// passing vacuously.
+static BOOL LCUpdaterExactRPathsOK(NSData *staged,
+                                   NSData *signedData) {
+    NSArray<NSArray<NSString *> *> *stagedRPaths =
+        LCUpdaterMachOArm64SliceRPaths(staged);
+    NSArray<NSArray<NSString *> *> *signedRPaths =
+        LCUpdaterMachOArm64SliceRPaths(signedData);
+    if (!stagedRPaths.count ||
+        stagedRPaths.count != signedRPaths.count) {
+        return NO;
+    }
+    for (NSUInteger i = 0; i < stagedRPaths.count; i++) {
+        for (NSArray<NSString *> *rpaths in
+             @[stagedRPaths[i], signedRPaths[i]]) {
+            if (![rpaths containsObject:
+                     @"@executable_path/../../Tweaks"] ||
+                ![rpaths containsObject:@"@loader_path"]) {
+                return NO;
+            }
+        }
+    }
+    return YES;
+}
+
+/// Atomically write already-validated bytes to
+/// `destination`: temp file in the destination directory
+/// (opened O_NOFOLLOW and pinned by fd, so a symlinked
+/// UIAddOns directory never receives the copy outside
+/// the Tweaks root), fsync, rename over the destination,
+/// fsync the directory. An existing destination must be
+/// a regular file, re-checked before the rename so a
+/// raced-in symlink is never replaced through. Writing
+/// the validated in-memory bytes — never copying from
+/// the destination path — is what binds the sibling
+/// mirror: a destination swapped after validation
+/// cannot leak its bytes into the sibling copy that an
+/// LC downgrade would load.
+static BOOL LCUpdaterAtomicWriteData(NSData *data,
+                                     NSString *destination,
+                                     mode_t mode) {
+    if (!data.length || !destination.length) {
+        return NO;
+    }
+    NSString *dir =
+        destination.stringByDeletingLastPathComponent;
+    NSString *leaf = destination.lastPathComponent;
+    if (!dir.length || !leaf.length ||
+        [leaf isEqualToString:@"."] ||
+        [leaf isEqualToString:@".."]) {
+        return NO;
+    }
+    int dirFd = open(dir.fileSystemRepresentation,
+                     O_RDONLY | O_DIRECTORY | O_NOFOLLOW |
+                         O_CLOEXEC);
+    if (dirFd < 0) {
+        return NO;
+    }
+    struct stat destinationInfo;
+    memset(&destinationInfo, 0, sizeof(destinationInfo));
+    if (fstatat(dirFd, leaf.fileSystemRepresentation,
+                &destinationInfo, AT_SYMLINK_NOFOLLOW) == 0 &&
+        !S_ISREG(destinationInfo.st_mode)) {
+        close(dirFd);
+        return NO;
+    }
+    NSString *temp = [NSString stringWithFormat:@".%@.%@.tmp",
+        leaf, NSUUID.UUID.UUIDString];
+    int tempFd = openat(dirFd, temp.fileSystemRepresentation,
+                        O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW |
+                            O_CLOEXEC,
+                        0644);
+    if (tempFd < 0) {
+        close(dirFd);
+        return NO;
+    }
+    BOOL ok = YES;
+    const unsigned char *bytes = data.bytes;
+    NSUInteger written = 0;
+    while (ok && written < data.length) {
+        ssize_t count = write(tempFd, bytes + written,
+                              data.length - written);
+        if (count < 0 && errno == EINTR) {
+            continue;
+        }
+        if (count <= 0) {
+            ok = NO;
+            break;
+        }
+        written += (NSUInteger)count;
+    }
+    if (ok) {
+        // Preserve the validated file's mode (executable
+        // bit on a dylib copy) before publishing.
+        fchmod(tempFd, (mode_t)(mode & 0777));
+#if defined(F_FULLFSYNC)
+        ok = fcntl(tempFd, F_FULLFSYNC) == 0 || fsync(tempFd) == 0;
+#else
+        ok = fsync(tempFd) == 0;
+#endif
+    }
+    if (close(tempFd) != 0) {
+        ok = NO;
+    }
+    if (ok) {
+        struct stat racedInfo;
+        memset(&racedInfo, 0, sizeof(racedInfo));
+        if (fstatat(dirFd, leaf.fileSystemRepresentation,
+                    &racedInfo, AT_SYMLINK_NOFOLLOW) == 0 &&
+            !S_ISREG(racedInfo.st_mode)) {
+            ok = NO;
+        }
+    }
+    if (ok) {
+        ok = renameat(dirFd, temp.fileSystemRepresentation,
+                      dirFd, leaf.fileSystemRepresentation) == 0;
+    }
+    if (ok) {
+        // The rename is only durable once the directory
+        // is; reporting success without it lets a power
+        // loss roll the sibling back to the stale copy.
+#if defined(F_FULLFSYNC)
+        ok = fcntl(dirFd, F_FULLFSYNC) == 0 || fsync(dirFd) == 0;
+#else
+        ok = fsync(dirFd) == 0;
+#endif
+    } else {
+        unlinkat(dirFd, temp.fileSystemRepresentation, 0);
+    }
+    close(dirFd);
+    return ok;
 }
 
 static NSString *LCNormalizeRepo(NSString *input) {
-    NSString *text = [LCSafeString(input) stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    if (text.length == 0) {
-        return nil;
+    // Strict character validation lives in the policy
+    // layer (host-tested): the old "$"-anchored regex let
+    // a trailing newline through into a nil URL.
+    return LCUpdaterNormalizedRepoFullName(input);
+}
+
+/// The real host Tweaks roots, in preference order. Every
+/// self-copy location decision (installed path, sibling
+/// mirror) derives from these — never from the
+/// destination's parent, which invents a fake root for a
+/// global/ or per-app-folder copy.
+static NSArray<NSString *> *LCUpdaterSelfUpdateTweaksRoots(void) {
+    NSMutableArray<NSString *> *roots = [NSMutableArray arrayWithObject:
+        [LCUpdaterHomePath() stringByAppendingPathComponent:
+            @"Documents/Tweaks"]];
+    NSString *group = LCUpdaterAppGroupPath();
+    if (group.length) {
+        [roots addObject:[group stringByAppendingPathComponent:
+            @"LiveContainer/Tweaks"]];
     }
-    NSString *candidate = text;
-    NSURL *url = [NSURL URLWithString:text];
-    if (url.host.length && ([url.host.lowercaseString isEqualToString:@"github.com"] || [url.host.lowercaseString isEqualToString:@"www.github.com"])) {
-        NSArray *parts = [url.path componentsSeparatedByString:@"/"];
-        NSMutableArray *clean = [NSMutableArray array];
-        for (NSString *part in parts) {
-            if (part.length) {
-                [clean addObject:part];
+    return roots;
+}
+
+/// The real Tweaks root `destination` directly belongs to
+/// (root copy or root/UIAddOns copy), or nil when it sits
+/// anywhere else (global/, a per-app folder, outside).
+/// Compared on standardized and symlink-resolved
+/// spellings so /var vs /private/var both bind; the
+/// caller still runs the no-symlink-components check
+/// before writing through the result.
+static NSString *LCUpdaterSelfUpdateRootForDestination(
+        NSString *destination) {
+    NSString *parent =
+        destination.stringByDeletingLastPathComponent;
+    for (NSString *root in LCUpdaterSelfUpdateTweaksRoots()) {
+        NSString *addOns = [root stringByAppendingPathComponent:
+            @"UIAddOns"];
+        for (NSString *dir in @[root, addOns]) {
+            if ([parent.stringByStandardizingPath.lowercaseString
+                    isEqualToString:
+                        dir.stringByStandardizingPath
+                            .lowercaseString] ||
+                [parent.stringByResolvingSymlinksInPath
+                        .lowercaseString
+                    isEqualToString:
+                        dir.stringByResolvingSymlinksInPath
+                            .lowercaseString]) {
+                return root;
             }
         }
-        if (clean.count >= 2 &&
-            [url.scheme.lowercaseString isEqualToString:@"https"]) {
-            // Only exact .git suffix: stringByDeletingPathExtension
-            // turned my.repo into my (different repo).
-            NSString *repoPart = clean[1];
-            if ([repoPart.lowercaseString hasSuffix:@".git"]) {
-                repoPart = [repoPart substringToIndex:repoPart.length - 4];
-            }
-            candidate = [NSString stringWithFormat:@"%@/%@", clean[0], repoPart];
-        }
-    }
-    // The plain owner/repo form is literal: a repo actually
-    // named foo.git stays foo.git. Only the URL form above
-    // strips .git, where it is clone-URL syntax, not part of
-    // the repository name.
-    NSArray *parts = [candidate componentsSeparatedByString:@"/"];
-    NSRegularExpression *ok = [NSRegularExpression regularExpressionWithPattern:@"^[A-Za-z0-9._-]+$" options:0 error:nil];
-    if (parts.count == 2 &&
-        ![parts[0] isEqualToString:@"."] &&
-        ![parts[0] isEqualToString:@".."] &&
-        ![parts[1] isEqualToString:@"."] &&
-        ![parts[1] isEqualToString:@".."] &&
-        [parts[0] length] <= 39 && [parts[1] length] <= 100 &&
-        [ok numberOfMatchesInString:parts[0] options:0 range:NSMakeRange(0, [parts[0] length])] > 0 &&
-        [ok numberOfMatchesInString:parts[1] options:0 range:NSMakeRange(0, [parts[1] length])] > 0) {
-        return [NSString stringWithFormat:@"%@/%@", parts[0], parts[1]];
     }
     return nil;
 }
@@ -646,20 +865,47 @@ static void LCUpdaterSweepStaleReplaceResidueAtPath(NSString *path) {
                                             staleAge, &info)) {
         return;
     }
-    // Unlink only the inode just judged stale: a swap after
-    // the check must not delete the replacement by name.
+    // Unlink only the inode just judged stale, through a
+    // pinned parent dirfd: re-lstat by path then unlink by
+    // path left a window where a swap (or a destination
+    // deleted in between, making this residue the only
+    // copy) was deleted by name. fstatat + unlinkat on the
+    // same dirfd, with the destination's existence
+    // rechecked at unlink time, closes both.
+    NSString *parent = path.stringByDeletingLastPathComponent;
+    NSString *name = path.lastPathComponent;
+    NSString *stem = [name substringToIndex:name.length - suffix.length];
+    NSRange dot = [stem rangeOfString:@"." options:NSBackwardsSearch];
+    NSString *destinationName = dot.location == NSNotFound
+        ? nil : [stem substringToIndex:dot.location];
+    int dirFd = open(parent.fileSystemRepresentation,
+                     O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dirFd < 0) {
+        return;
+    }
     struct stat now;
     memset(&now, 0, sizeof(now));
-    if (lstat(path.fileSystemRepresentation, &now) == 0 &&
+    struct stat destinationNow;
+    memset(&destinationNow, 0, sizeof(destinationNow));
+    BOOL stillStale =
+        destinationName.length &&
+        fstatat(dirFd, name.fileSystemRepresentation, &now,
+                AT_SYMLINK_NOFOLLOW) == 0 &&
         S_ISREG(now.st_mode) && now.st_dev == info.st_dev &&
         now.st_ino == info.st_ino && now.st_nlink == 1 &&
         now.st_mtime == info.st_mtime &&
         now.st_ctime == info.st_ctime &&
         now.st_size == info.st_size &&
-        unlink(path.fileSystemRepresentation) == 0) {
-        LCUpdaterLog(@"Swept stale replace residue: %@",
-                     path.lastPathComponent);
+        fstatat(dirFd, destinationName.fileSystemRepresentation,
+                &destinationNow, AT_SYMLINK_NOFOLLOW) == 0 &&
+        S_ISREG(destinationNow.st_mode) &&
+        !(destinationNow.st_dev == now.st_dev &&
+          destinationNow.st_ino == now.st_ino);
+    if (stillStale &&
+        unlinkat(dirFd, name.fileSystemRepresentation, 0) == 0) {
+        LCUpdaterLog(@"Swept stale replace residue: %@", name);
     }
+    close(dirFd);
 }
 
 static BOOL LCUpdaterIsReplaceResidueName(NSString *name) {
@@ -676,7 +922,21 @@ static void LCUpdaterSweepStaleRollbacksInDirectory(NSString *directory,
     NSFileManager *fm = [NSFileManager defaultManager];
     NSMutableArray<NSString *> *candidates = [NSMutableArray array];
     if (recursive) {
-        for (NSString *relative in [fm enumeratorAtPath:directory]) {
+        NSDirectoryEnumerator<NSString *> *walk =
+            [fm enumeratorAtPath:directory];
+        for (NSString *relative in walk) {
+            // Never descend through a symlinked directory:
+            // residue outside the Tweaks root is not ours
+            // to sweep, however stale it looks.
+            NSString *full = [directory
+                stringByAppendingPathComponent:relative];
+            struct stat entryInfo;
+            if (lstat(full.fileSystemRepresentation,
+                      &entryInfo) == 0 &&
+                S_ISLNK(entryInfo.st_mode)) {
+                [walk skipDescendants];
+                continue;
+            }
             if (LCUpdaterIsReplaceResidueName(relative)) {
                 [candidates addObject:
                     [directory stringByAppendingPathComponent:relative]];
@@ -1004,13 +1264,7 @@ static void LCUpdaterSweepStaleRollbacksForDestination(
         loaded = [NSString stringWithUTF8String:info.dli_fname];
     }
     NSFileManager *fm = [NSFileManager defaultManager];
-    NSMutableArray<NSString *> *roots = [NSMutableArray arrayWithObject:
-        [LCUpdaterHomePath() stringByAppendingPathComponent:@"Documents/Tweaks"]];
-    NSString *group = LCUpdaterAppGroupPath();
-    if (group.length) {
-        [roots addObject:[group stringByAppendingPathComponent:
-            @"LiveContainer/Tweaks"]];
-    }
+    NSArray<NSString *> *roots = LCUpdaterSelfUpdateTweaksRoots();
     // Strict identity: the loaded image counts only when
     // it is the plugin's own file name (exact, or the
     // importer's "LCAppUpdater (1).dylib") sitting under
@@ -1027,11 +1281,29 @@ static void LCUpdaterSweepStaleRollbacksForDestination(
             loaded.lastPathComponent)) {
         for (NSString *root in roots) {
             // /var vs /private/var spellings of the same
-            // container must both match.
-            if (!LCUpdaterSelfUpdatePathIsUnderRoot(loaded, root) &&
+            // container must both match — but a symlinked
+            // intermediate directory must not: lexical
+            // containment plus a regular leaf used to accept
+            // Tweaks/UIAddOns -> guest-container, writing
+            // the update outside the root. Require the
+            // resolved path to stay under the resolved root
+            // AND every component from the root down to be
+            // a real directory (checked on whichever
+            // spelling lexically contains the loaded path).
+            NSString *lexicalRoot = nil;
+            if (LCUpdaterSelfUpdatePathIsUnderRoot(loaded, root)) {
+                lexicalRoot = root;
+            } else if (LCUpdaterSelfUpdatePathIsUnderRoot(
+                           loaded,
+                           root.stringByResolvingSymlinksInPath)) {
+                lexicalRoot = root.stringByResolvingSymlinksInPath;
+            }
+            if (!lexicalRoot ||
                 !LCUpdaterSelfUpdatePathIsUnderRoot(
                     loaded.stringByResolvingSymlinksInPath,
-                    root.stringByResolvingSymlinksInPath)) {
+                    root.stringByResolvingSymlinksInPath) ||
+                !LCUpdaterPathHasNoSymlinkComponentsBelowRoot(
+                    loaded, lexicalRoot)) {
                 continue;
             }
             struct stat loadedStat;
@@ -1052,6 +1324,8 @@ static void LCUpdaterSweepStaleRollbacksForDestination(
         NSString *addOns = LCUpdaterUIAddOnsTargetPath(root);
         struct stat addOnsStat;
         if (addOns.length &&
+            LCUpdaterPathHasNoSymlinkComponentsBelowRoot(
+                addOns, root) &&
             lstat(addOns.fileSystemRepresentation,
                   &addOnsStat) == 0 &&
             S_ISREG(addOnsStat.st_mode)) {
@@ -1062,7 +1336,9 @@ static void LCUpdaterSweepStaleRollbacksForDestination(
         NSString *exact = [root stringByAppendingPathComponent:
             @"LCAppUpdater.dylib"];
         struct stat exactStat;
-        if (lstat(exact.fileSystemRepresentation, &exactStat) == 0 &&
+        if (LCUpdaterPathHasNoSymlinkComponentsBelowRoot(
+                exact, root) &&
+            lstat(exact.fileSystemRepresentation, &exactStat) == 0 &&
             S_ISREG(exactStat.st_mode)) {
             return exact;
         }
@@ -1079,14 +1355,25 @@ static void LCUpdaterSweepStaleRollbacksForDestination(
         NSDirectoryEnumerator<NSString *> *walk =
             [fm enumeratorAtPath:root];
         for (NSString *relative in walk) {
+            NSString *path = [root
+                stringByAppendingPathComponent:relative];
+            // Do not descend into (or accept candidates
+            // under) a symlinked directory.
+            struct stat entryStat;
+            if (lstat(path.fileSystemRepresentation,
+                      &entryStat) == 0 &&
+                S_ISLNK(entryStat.st_mode)) {
+                [walk skipDescendants];
+                continue;
+            }
             NSString *name = relative.lastPathComponent;
             if (!LCUpdaterSelfUpdateDylibNameAllowed(name)) {
                 continue;
             }
-            NSString *path = [root
-                stringByAppendingPathComponent:relative];
             struct stat candidateStat;
-            if (lstat(path.fileSystemRepresentation,
+            if (!LCUpdaterPathHasNoSymlinkComponentsBelowRoot(
+                    path, root) ||
+                lstat(path.fileSystemRepresentation,
                       &candidateStat) != 0 ||
                 !S_ISREG(candidateStat.st_mode)) {
                 continue;
@@ -1120,6 +1407,11 @@ static void LCUpdaterSweepStaleRollbacksForDestination(
 - (NSMutableURLRequest *)requestForURL:(NSURL *)url
                                 accept:(NSString *)accept
                                  token:(NSString *)token {
+    if (![url isKindOfClass:[NSURL class]]) {
+        // requestWithURL:nil throws; a malformed repo/URL
+        // upstream must degrade to an error, not a crash.
+        return nil;
+    }
     NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
     request.HTTPMethod = @"GET";
     [request setValue:accept.length ? accept : @"application/vnd.github+json" forHTTPHeaderField:@"Accept"];
@@ -1569,6 +1861,13 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
 }
 
 - (void)fetchJSON:(NSURL *)url completion:(void (^)(id json, NSInteger status, NSError *error))completion {
+    if (![url isKindOfClass:[NSURL class]]) {
+        if (completion) {
+            completion(nil, 0, LCUpdateError(
+                LCLocalized(@"That is not a valid URL.")));
+        }
+        return;
+    }
     NSString *token = nil;
     LCUpdaterAuthRedirector *redirector =
         [self authRedirectorWithToken:&token];
@@ -1781,7 +2080,15 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
 /// @synchronized is recursive in ObjC, but the contract stays
 /// explicit so a future unlocked caller is a review catch.
 - (void)pruneReleasePageCacheLocked {
-    if (_releasePageCache.count <= LCUpdaterReleasePageCacheLimit) {
+    NSUInteger totalItems = 0;
+    for (NSString *key in _releasePageCache) {
+        NSArray *items = _releasePageCache[key][@"items"];
+        if ([items isKindOfClass:[NSArray class]]) {
+            totalItems += items.count;
+        }
+    }
+    if (_releasePageCache.count <= LCUpdaterReleasePageCacheLimit &&
+        totalItems <= LCUpdaterReleasePageCacheItemLimit) {
         return;
     }
     NSDate *now = [NSDate date];
@@ -1796,7 +2103,8 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
     [_releasePageCache removeObjectsForKeys:remove];
     // B08: evict oldest-first by store date (FIFO), never by
     // dictionary enumeration order.
-    while (_releasePageCache.count > LCUpdaterReleasePageCacheLimit) {
+    while (_releasePageCache.count > LCUpdaterReleasePageCacheLimit ||
+           totalItems > LCUpdaterReleasePageCacheItemLimit) {
         NSString *oldestKey = nil;
         NSDate *oldestDate = nil;
         for (NSString *key in _releasePageCache) {
@@ -1812,6 +2120,10 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
         }
         if (!oldestKey) {
             break;
+        }
+        NSArray *evicted = _releasePageCache[oldestKey][@"items"];
+        if ([evicted isKindOfClass:[NSArray class]]) {
+            totalItems -= MIN(totalItems, evicted.count);
         }
         [_releasePageCache removeObjectForKey:oldestKey];
     }
@@ -2052,6 +2364,35 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
                                         token:(NSString **)outToken {
     if (outToken) { *outToken = nil; }
     if (!destination.length) { return nil; }
+    // A destination that lexically sits under a real
+    // Tweaks root must not reach outside it through a
+    // symlinked intermediate directory: resolving first
+    // and operating on the target silently wrote the
+    // update into whatever the link pointed at. Generic
+    // caller-chosen destinations outside the roots keep
+    // the resolve-through-target behavior below.
+    for (NSString *root in LCUpdaterSelfUpdateTweaksRoots()) {
+        NSString *lexicalRoot = nil;
+        if (LCUpdaterSelfUpdatePathIsUnderRoot(destination, root)) {
+            lexicalRoot = root;
+        } else if (LCUpdaterSelfUpdatePathIsUnderRoot(
+                       destination,
+                       root.stringByResolvingSymlinksInPath)) {
+            lexicalRoot = root.stringByResolvingSymlinksInPath;
+        }
+        if (lexicalRoot &&
+            (!LCUpdaterPathHasNoSymlinkComponentsBelowRoot(
+                 destination, lexicalRoot) ||
+             !LCUpdaterSelfUpdatePathIsUnderRoot(
+                 destination.stringByResolvingSymlinksInPath,
+                 root.stringByResolvingSymlinksInPath))) {
+            LCUpdaterLog(@"Install claim refused: %@ reaches "
+                         @"outside the Tweaks root through a "
+                         @"symlinked directory",
+                         destination.lastPathComponent);
+            return nil;
+        }
+    }
     NSString *key = destination.stringByStandardizingPath
         .stringByResolvingSymlinksInPath;
     NSMutableArray<NSString *> *keys =
@@ -2114,6 +2455,22 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
           reinstall:(BOOL)reinstall
            progress:(void (^)(int64_t, int64_t))progress
          completion:(void (^)(BOOL, NSString *, BOOL))completion {
+    // Snapshot the offer fields up front: info is a
+    // mutable object other holders can still reach, and
+    // the digest/version/size judged at completion must
+    // be the ones judged here, not whatever the object
+    // holds after the download.
+    LCUpdaterSelfUpdateInfo *snapshot =
+        [[LCUpdaterSelfUpdateInfo alloc] init];
+    snapshot.version = info.version;
+    snapshot.tagName = info.tagName;
+    snapshot.notes = info.notes;
+    snapshot.browserDownloadURL = info.browserDownloadURL;
+    snapshot.apiAssetURL = info.apiAssetURL;
+    snapshot.size = info.size;
+    snapshot.isNewer = info.isNewer;
+    snapshot.isPrerelease = info.isPrerelease;
+    snapshot.assetSHA256 = info.assetSHA256;
     __block NSString *installClaim = nil;
     __block NSString *installClaimToken = nil;
     __block BOOL installReleased = NO;
@@ -2138,13 +2495,13 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
         done(NO, LCLocalized(@"Update the tweak from LiveContainer's host UI."), NO);
         return;
     }
-    BOOL sameVersion = reinstall && info.version.length &&
+    BOOL sameVersion = reinstall && snapshot.version.length &&
         !LCUpdaterSelfUpdateVersionIsNewer(self.installedVersion,
-                                           info.version) &&
-        !LCUpdaterSelfUpdateVersionIsNewer(info.version,
+                                           snapshot.version) &&
+        !LCUpdaterSelfUpdateVersionIsNewer(snapshot.version,
                                            self.installedVersion);
-    if ((!info.isNewer && !sameVersion) ||
-        (!info.apiAssetURL && !info.browserDownloadURL)) {
+    if ((!snapshot.isNewer && !sameVersion) ||
+        (!snapshot.apiAssetURL && !snapshot.browserDownloadURL)) {
         done(NO, LCLocalized(@"No installable update is available. Check for an update first."), NO);
         return;
     }
@@ -2181,7 +2538,7 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
     // code, so an offer without a well-formed GitHub asset digest
     // is never installed (previously the check was skipped when
     // the digest was absent).
-    if (!LCUpdaterIsSHA256HexString(info.assetSHA256)) {
+    if (!LCUpdaterIsSHA256HexString(snapshot.assetSHA256)) {
         done(NO, LCLocalized(@"The GitHub Release does not provide a SHA-256 digest for this update, so it cannot be verified. Replacement was cancelled."), NO);
         return;
     }
@@ -2189,17 +2546,17 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
     // pass validation; refuse before it can raise the
     // streaming cap (a tampered persisted size otherwise
     // set the download ceiling to itself).
-    if (info.size.longLongValue > LCUpdaterMaxMachODylibBytes) {
+    if (snapshot.size.longLongValue > LCUpdaterMaxMachODylibBytes) {
         done(NO, LCLocalized(@"The download size does not match the GitHub Release metadata. Replacement was cancelled."), NO);
         return;
     }
     // A05: known asset size must fit before downloading; the
     // replace step re-checks for backup+temporary copies.
-    if (info.size.longLongValue > 0) {
+    if (snapshot.size.longLongValue > 0) {
         int64_t freeBytes = LCUpdaterFreeDiskBytesAtPath(
             destination.stringByDeletingLastPathComponent);
         if (!LCUpdaterFreeSpaceAllowsBytes(freeBytes, freeBytes >= 0,
-                                           info.size.longLongValue)) {
+                                           snapshot.size.longLongValue)) {
             done(NO, LCLocalized(@"Not enough free space to install this update."), NO);
             return;
         }
@@ -2226,14 +2583,33 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
         // with a self-consistent digest under a newer version
         // label — a silent downgrade. Fail closed; a recheck
         // restores both URLs.
+        // Prerelease by tag shape as well as by flag: a
+        // beta tag with isPrerelease mislabelled/tampered
+        // to NO must not install on the stable channel.
+        BOOL effectivePrerelease = snapshot.isPrerelease ||
+            LCUpdaterTagLooksLikePrerelease(snapshot.tagName) ||
+            LCUpdaterTagLooksLikePrerelease(snapshot.version);
         BOOL bound = (LCUpdaterSelfUpdateVersionIsNewer(
-            self.installedVersion, info.version) || sameVersion) &&
-            (!info.isPrerelease || channel > 0) &&
-            info.browserDownloadURL != nil;
+            self.installedVersion, snapshot.version) || sameVersion) &&
+            (!effectivePrerelease || channel > 0) &&
+            snapshot.browserDownloadURL != nil;
         for (NSURL *candidate in
-             @[info.apiAssetURL ?: [NSURL new],
-               info.browserDownloadURL ?: [NSURL new]]) {
-            if (!candidate.host.length) { continue; }
+             @[snapshot.apiAssetURL ?: [NSURL new],
+               snapshot.browserDownloadURL ?: [NSURL new]]) {
+            if (!candidate.host.length) {
+                // A present-but-hostless URL (file://…/repo/…)
+                // used to skip the binding loop entirely,
+                // letting the dev channel's api URL install
+                // an asset the browser URL never bound to
+                // the tag. Only a genuinely absent api URL
+                // (the placeholder) may skip.
+                if (candidate == snapshot.browserDownloadURL ||
+                    candidate == snapshot.apiAssetURL) {
+                    bound = NO;
+                    break;
+                }
+                continue;
+            }
             if (![candidate.scheme.lowercaseString
                     isEqualToString:@"https"] ||
                 (candidate.port &&
@@ -2289,14 +2665,14 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
                     tag.length &&
                     // The tag alone binds the bytes: its version
                     // must be exactly the offer's version.
-                    // Matching info.tagName as an alternative
+                    // Matching snapshot.tagName as an alternative
                     // let a tampered persisted offer pair
                     // version 9.0.0 with tagName v2.0.0 and
                     // install the old asset (self-consistent
                     // digest) as a silent downgrade — both
                     // fields are equally tamperable.
                     [LCUpdaterSelfUpdateVersionFromTag(tag)
-                        isEqualToString:info.version ?: @""];
+                        isEqualToString:snapshot.version ?: @""];
             } else {
                 bound = NO;
             }
@@ -2315,9 +2691,9 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
     // there the browser tag check still binds the offer, and
     // the residual api/browser mismatch needs a tampered
     // defaults entry on the owner's own device.
-    NSURL *assetURL = channel == 2 && info.apiAssetURL
-        ? info.apiAssetURL
-        : info.browserDownloadURL;
+    NSURL *assetURL = channel == 2 && snapshot.apiAssetURL
+        ? snapshot.apiAssetURL
+        : snapshot.browserDownloadURL;
     {
         NSString *host = assetURL.host.lowercaseString;
         BOOL githubHost = [host isEqualToString:@"github.com"] ||
@@ -2330,7 +2706,7 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
             return;
         }
     }
-    NSString *accept = assetURL == info.apiAssetURL
+    NSString *accept = assetURL == snapshot.apiAssetURL
         ? @"application/octet-stream" : @"*/*";
     NSString *installToken = nil;
     LCUpdaterAuthRedirector *installRedirector =
@@ -2354,11 +2730,13 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
     // after download); undeclared falls back to the 32 MB
     // Mach-O ceiling validation would apply anyway. The
     // declared size never raises the ceiling past that cap.
-    delegate.maxBytes = info.size.longLongValue > 0
-        ? MIN(info.size.longLongValue, LCUpdaterMaxMachODylibBytes)
+    delegate.maxBytes = snapshot.size.longLongValue > 0
+        ? MIN(snapshot.size.longLongValue, LCUpdaterMaxMachODylibBytes)
         : LCUpdaterMaxMachODylibBytes;
     NSURLSession *downloadSession = [NSURLSession sessionWithConfiguration:config delegate:delegate delegateQueue:nil];
+    [_stateLock lock];
     _installSession = downloadSession;
+    [_stateLock unlock];
     __weak typeof(self) weakSelf = self;
     delegate.completion = ^(NSURL *fileURL, NSHTTPURLResponse *http, NSError *error, BOOL capExceeded) {
         [downloadSession finishTasksAndInvalidate];
@@ -2373,7 +2751,11 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
             done(NO, LCLocalized(@"Update Failed"), NO);
             return;
         }
-        strongSelf->_installSession = nil;
+        [strongSelf->_stateLock lock];
+        if (strongSelf->_installSession == downloadSession) {
+            strongSelf->_installSession = nil;
+        }
+        [strongSelf->_stateLock unlock];
         NSDictionary *attrs = fileURL
             ? [[NSFileManager defaultManager] attributesOfItemAtPath:fileURL.path error:nil]
             : nil;
@@ -2389,23 +2771,25 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
             done(NO, message, NO);
             return;
         }
-        // Memory-mapped validation: no whole-file RAM copy.
-        NSData *mapped = [NSData dataWithContentsOfFile:fileURL.path
-                                                options:NSDataReadingMappedIfSafe
-                                                  error:nil];
-        if (!LCUpdaterDataIsMachODylib(mapped)) {
+        // Plain read, not memory-mapped: a concurrent
+        // truncation of a mapped file SIGBUSes on access.
+        // The download is capped at the 32 MB Mach-O
+        // ceiling, so the copy is bounded.
+        NSData *downloaded = [NSData
+            dataWithContentsOfFile:fileURL.path];
+        if (!LCUpdaterDataIsMachODylib(downloaded)) {
             cleanup();
             done(NO, LCLocalized(@"The download is not a valid arm64 Mach-O tweak (it may be a login page or error JSON). Replacement was cancelled to avoid damaging LiveContainer."), NO);
             return;
         }
-        if (info.size && info.size.longLongValue > 0 && fileSize != info.size.longLongValue) {
+        if (snapshot.size && snapshot.size.longLongValue > 0 && fileSize != snapshot.size.longLongValue) {
             cleanup();
             done(NO, LCLocalized(@"The download size does not match the GitHub Release metadata. Replacement was cancelled."), NO);
             return;
         }
         NSString *payloadSHA = LCSHA256HexOfFileAtPath(fileURL.path);
         if (!payloadSHA ||
-            [payloadSHA caseInsensitiveCompare:info.assetSHA256] != NSOrderedSame) {
+            [payloadSHA caseInsensitiveCompare:snapshot.assetSHA256] != NSOrderedSame) {
             cleanup();
             done(NO, LCLocalized(@"The downloaded file does not match the SHA-256 declared by the GitHub Release. Replacement was cancelled."), NO);
             return;
@@ -2415,16 +2799,16 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
                 progress(fileSize, fileSize);
             });
         }
-        NSString *installedVersion = info.version;
+        NSString *installedVersion = snapshot.version;
         NSString *successMessage = LCLocalizedFormat(@"Updated to %@ and signed successfully. Restart LiveContainer to apply.", installedVersion.length ? installedVersion : LCLocalized(@"new version"));
-        [strongSelf replaceAndSignFile:fileURL.path expectedSHA256:info.assetSHA256 destination:destination signer:utils signSelector:signSel successMessage:successMessage needsRestart:YES completion:^(BOOL ok, NSString *message, BOOL restart) {
+        [strongSelf replaceAndSignFile:fileURL.path expectedSHA256:snapshot.assetSHA256 destination:destination signer:utils signSelector:signSel successMessage:successMessage needsRestart:YES completion:^(BOOL ok, NSString *message, BOOL restart) {
             cleanup();
             if (ok) {
                 [strongSelf->_stateLock lock];
                 LCUpdaterSelfUpdateInfo *cached = strongSelf->_latestInfo;
                 if (cached == info ||
-                    ([cached.version isEqualToString:info.version ?: @""] &&
-                     [cached.tagName isEqualToString:info.tagName ?: @""])) {
+                    ([cached.version isEqualToString:snapshot.version ?: @""] &&
+                     [cached.tagName isEqualToString:snapshot.tagName ?: @""])) {
                     strongSelf->_latestInfo = nil;
                 }
                 [strongSelf->_stateLock unlock];
@@ -2754,10 +3138,10 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
             [stagedSHA caseInsensitiveCompare:
                 expectedSHA256] == NSOrderedSame;
     } else if (stagedVerified && binary) {
+        // Plain read (see installInfo): mapped access
+        // SIGBUSes if the file is truncated under us.
         NSData *stagedData = [NSData
-            dataWithContentsOfFile:temporary
-                           options:NSDataReadingMappedIfSafe
-                             error:nil];
+            dataWithContentsOfFile:temporary];
         stagedVerified = [stagedData isEqualToData:binary];
     }
     if (!stagedVerified) {
@@ -2778,19 +3162,21 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
     // must still match immediately before the rename. A
     // patch that truncated/corrupted (or a swap during it)
     // must not publish on the pre-patch verification.
-    LCUpdaterTryPatchRPath(temporary);
+    BOOL rpathPatched = LCUpdaterTryPatchRPath(temporary);
     struct stat patchedInfo;
     memset(&patchedInfo, 0, sizeof(patchedInfo));
     NSString *patchedSHA = LCSHA256HexOfFileAtPath(temporary);
     BOOL patchedLstat = lstat(
         temporary.fileSystemRepresentation,
         &patchedInfo) == 0;
+    // Plain read, retained through signing for the
+    // post-sign content comparison: a mapped copy of the
+    // staged inode could SIGBUS if truncated in place
+    // during the signing window.
     NSData *patchedData = [NSData
-        dataWithContentsOfFile:temporary
-                       options:NSDataReadingMappedIfSafe
-                         error:nil];
+        dataWithContentsOfFile:temporary];
     BOOL patchedMachO = LCUpdaterDataIsMachODylib(patchedData);
-    BOOL patchedVerified = patchedSHA.length &&
+    BOOL patchedVerified = rpathPatched && patchedSHA.length &&
         patchedLstat &&
         S_ISREG(patchedInfo.st_mode) &&
         patchedInfo.st_nlink == 1 &&
@@ -2811,10 +3197,11 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
                    4);
         }
         LCUpdaterLog(
-            @"Replace rpath-verify detail: sha %@ lstat %d "
+            @"Replace rpath-verify detail: patched %d sha %@ lstat %d "
             @"reg %d nlink %d sameInode %d macho %d "
             @"size %lld->%lld dataLen %lu ncmds %u "
             @"sizeofcmds %u mode %o",
+            rpathPatched,
             patchedSHA.length ? @"yes" : @"no", patchedLstat,
             patchedLstat && S_ISREG(patchedInfo.st_mode),
             (int)patchedInfo.st_nlink,
@@ -3161,101 +3548,76 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
             BOOL signatureOK = machoOK &&
                 LCUpdaterFileDescriptorHasValidDylibCodeSignature(
                     signedFd);
-            // M1 provenance: signing must not swap content.
-            // LC_UUID survives signing (signature blob and
-            // header pad change, identity does not): the
-            // signed file's UUID must equal the staged,
-            // SHA-verified file's. No UUID either side =
-            // cannot prove provenance, reject.
-            // M2: rpaths patched pre-publish must still be
-            // present post-sign.
-            BOOL provenanceOK = NO;
-            BOOL rpathOK = NO;
-            if (machoOK && patchedData.length >= 32) {
-                NSData * (^uuidOf)(NSData *) =
-                    ^NSData *(NSData *data) {
-                    const unsigned char *h = data.bytes;
-                    uint32_t ncmds = 0, sizeofcmds = 0;
-                    memcpy(&ncmds, h + 16, 4);
-                    memcpy(&sizeofcmds, h + 20, 4);
-                    NSUInteger off = 32;
-                    NSUInteger end = 32 + sizeofcmds;
-                    for (uint32_t i = 0; i < ncmds &&
-                         off + 8 <= end &&
-                         off + 8 <= data.length; i++) {
-                        uint32_t cmd = 0, cmdsize = 0;
-                        memcpy(&cmd, h + off, 4);
-                        memcpy(&cmdsize, h + off + 4, 4);
-                        if (cmdsize < 8 ||
-                            off + cmdsize > end) break;
-                        if (cmd == 0x1b && cmdsize >= 24 &&
-                            off + 24 <= data.length) {
-                            return [NSData dataWithBytes:
-                                h + off + 8 length:16];
-                        }
-                        off += cmdsize;
-                    }
-                    return nil;
-                };
-                NSData *stagedUUID = uuidOf(patchedData);
-                NSData *signedUUID = uuidOf(onDisk);
-                provenanceOK = stagedUUID.length == 16 &&
-                    [stagedUUID isEqualToData:signedUUID];
-                {
-                    NSData *needle = [@"@loader_path"
-                        dataUsingEncoding:NSUTF8StringEncoding];
-                    NSUInteger headLen = MIN(
-                        patchedData.length, (NSUInteger)8192);
-                    rpathOK = [patchedData
-                        rangeOfData:needle options:0
-                        range:NSMakeRange(0, headLen)].location
-                        == NSNotFound;
-                }
-                const unsigned char *h = onDisk.bytes;
-                uint32_t ncmds = 0, sizeofcmds = 0;
-                memcpy(&ncmds, h + 16, 4);
-                memcpy(&sizeofcmds, h + 20, 4);
-                NSUInteger off = 32;
-                NSUInteger end = 32 + sizeofcmds;
-                for (uint32_t i = 0; i < ncmds &&
-                     off + 12 <= end &&
-                     off + 12 <= onDisk.length; i++) {
-                    uint32_t cmd = 0, cmdsize = 0, strOff = 0;
-                    memcpy(&cmd, h + off, 4);
-                    memcpy(&cmdsize, h + off + 4, 4);
-                    if (cmdsize < 12 || off + cmdsize > end) {
-                        break;
-                    }
-                    if (cmd == 0x8000001c) { // LC_RPATH
-                        memcpy(&strOff, h + off + 8, 4);
-                        if (strOff < cmdsize &&
-                            off + strOff < onDisk.length) {
-                            NSString *rpath = [NSString
-                                stringWithUTF8String:
-                                    (const char *)h + off +
-                                        strOff];
-                            if ([rpath containsString:
-                                    @"Tweaks"] ||
-                                [rpath isEqualToString:
-                                    @"@loader_path"]) {
-                                rpathOK = YES;
-                            }
-                        }
-                    }
-                    off += cmdsize;
-                }
-            }
+            // Provenance + content binding, slice by slice
+            // (thin and fat), all from the one Mach-O
+            // parser in LCUpdaterMachO: every arm64
+            // slice's LC_UUID must match the staged
+            // slice's, and the signed bytes up to the
+            // signature blob must equal the staged bytes
+            // except the changes signing itself makes
+            // (added LC_CODE_SIGNATURE, its fields,
+            // __LINKEDIT sizes covering the blob). A
+            // non-arm64 slice is byte-identical or, when
+            // the signer signed it too, bound the same
+            // way. UUID alone was copyable by any writer
+            // in the signing window; the old rpath scan
+            // also read strings unbounded and passed
+            // vacuously when the patch had not landed.
+            // Now both exact rpaths must be present in
+            // every arm64 slice, staged and signed.
+            BOOL provenanceOK = machoOK &&
+                LCUpdaterSignedProvenanceOK(patchedData, onDisk);
+            BOOL contentOK = machoOK &&
+                LCUpdaterMachOSignedContentMatchesStaged(
+                    patchedData, onDisk);
+            BOOL rpathOK = machoOK &&
+                LCUpdaterExactRPathsOK(patchedData, onDisk);
             struct stat validatedInfo;
             memset(&validatedInfo, 0, sizeof(validatedInfo));
-            BOOL stillBound = signatureOK &&
+            // stillBound also re-reads the validated inode:
+            // inode+size alone missed an in-place, same-size
+            // edit after validation, which sync/mirror/
+            // backup-deletion would then have blessed.
+            BOOL rereadOK = NO;
+            if (signatureOK && onDisk.length) {
+                // Streamed chunk comparison: a second
+                // full-size buffer beside onDisk and
+                // patchedData was a third <=32MB copy at
+                // the jetsam peak.
+                unsigned char chunkBuffer[65536];
+                const unsigned char *onDiskBytes = onDisk.bytes;
+                NSUInteger filled = 0;
+                rereadOK = YES;
+                while (filled < onDisk.length) {
+                    NSUInteger want = MIN(
+                        sizeof(chunkBuffer),
+                        onDisk.length - filled);
+                    ssize_t chunk = pread(
+                        signedFd, chunkBuffer, want,
+                        (off_t)filled);
+                    if (chunk < 0 && errno == EINTR) {
+                        continue;
+                    }
+                    if (chunk <= 0 ||
+                        memcmp(chunkBuffer,
+                               onDiskBytes + filled,
+                               (NSUInteger)chunk) != 0) {
+                        rereadOK = NO;
+                        break;
+                    }
+                    filled += (NSUInteger)chunk;
+                }
+            }
+            BOOL stillBound = signatureOK && rereadOK &&
                 fstatat(parentFd,
                         entryName.fileSystemRepresentation,
                         &validatedInfo, AT_SYMLINK_NOFOLLOW) == 0 &&
                 validatedInfo.st_dev == signedInfo.st_dev &&
                 validatedInfo.st_ino == signedInfo.st_ino &&
-                validatedInfo.st_size == signedInfo.st_size;
+                validatedInfo.st_size == signedInfo.st_size &&
+                validatedInfo.st_nlink == 1;
             BOOL accepted = success && stillBound &&
-                provenanceOK && rpathOK &&
+                provenanceOK && contentOK && rpathOK &&
                 LCUpdaterSignedFileAcceptable(
                     pathBound, regularFile,
                     (long long)signedInfo.st_nlink,
@@ -3301,12 +3663,13 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
             }
             LCUpdaterLog(@"Signing validation: %@ pathBound %d "
                          @"regular %d nlink %lld macho %d "
-                         @"signature %d provenance %d rpath %d stillBound %d "
+                         @"signature %d provenance %d content %d rpath %d stillBound %d "
                          @"inodeChanged %d size %lld->%lld "
                          @"ncmds %u sizeofcmds %u segmentEnd %llu",
                          entryName, pathBound, regularFile,
                          (long long)signedInfo.st_nlink, machoOK,
-                         signatureOK, provenanceOK, rpathOK,
+                         signatureOK, provenanceOK, contentOK,
+                         rpathOK,
                          stillBound,
                          signedInfo.st_ino != publishedInfo.st_ino,
                          (long long)publishedInfo.st_size,
@@ -3341,24 +3704,86 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
                 BOOL siblingSyncFailed = NO;
                 if ([destination.lastPathComponent
                         isEqualToString:@"LCAppUpdater.dylib"]) {
-                    NSString *parent = destination
-                        .stringByDeletingLastPathComponent;
+                    // Real tweaks root, never derived from the
+                    // destination's parent: a global/ or
+                    // per-app-folder copy has no sibling, and
+                    // inventing one reported a sync that never
+                    // reached the real UIAddOns copy. That
+                    // case is a degraded result with the
+                    // warning below, not silent success.
                     NSString *root =
-                        [parent.lastPathComponent
-                            isEqualToString:@"UIAddOns"]
-                        ? parent.stringByDeletingLastPathComponent
-                        : parent;
-                    NSString *sibling =
-                        LCUpdaterUIAddOnsSiblingPath(destination,
-                                                    root);
-                    if (sibling.length) {
+                        LCUpdaterSelfUpdateRootForDestination(
+                            destination);
+                    // The root in the spelling that lexically
+                    // contains the destination (/var vs
+                    // /private/var): RootForDestination
+                    // accepts both spellings, but the
+                    // sibling derivation and the
+                    // no-symlink-components check compare
+                    // components lexically, so judging a
+                    // resolved-spelling destination against
+                    // the unresolved root failed every
+                    // component and reported a degraded sync
+                    // that never happened.
+                    NSString *lexicalRoot = nil;
+                    if (root.length &&
+                        LCUpdaterSelfUpdatePathIsUnderRoot(
+                            destination, root)) {
+                        lexicalRoot = root;
+                    } else if (root.length &&
+                               LCUpdaterSelfUpdatePathIsUnderRoot(
+                                   destination,
+                                   root.stringByResolvingSymlinksInPath)) {
+                        lexicalRoot =
+                            root.stringByResolvingSymlinksInPath;
+                    }
+                    NSString *sibling = lexicalRoot.length
+                        ? LCUpdaterUIAddOnsSiblingPath(
+                              destination, lexicalRoot)
+                        : nil;
+                    if (!sibling.length) {
+                        siblingSyncFailed = YES;
+                        LCUpdaterLog(
+                            @"Self-update sibling sync FAILED: "
+                            @"destination is not in a Tweaks "
+                            @"root or its UIAddOns folder; the "
+                            @"other copy was not synced");
+                    } else if (!LCUpdaterPathHasNoSymlinkComponentsBelowRoot(
+                                   destination, lexicalRoot) ||
+                               // The UIAddOns directory may
+                               // legitimately not exist yet
+                               // (created below); when it does
+                               // exist it must be a real
+                               // directory, and the root itself
+                               // always must be.
+                               ([fm fileExistsAtPath:
+                                     sibling
+                                         .stringByDeletingLastPathComponent] &&
+                                !LCUpdaterPathHasNoSymlinkComponentsBelowRoot(
+                                    sibling, lexicalRoot)) ||
+                               !LCUpdaterPathHasNoSymlinkComponentsBelowRoot(
+                                   [lexicalRoot
+                                       stringByAppendingPathComponent:
+                                       @"LCAppUpdater.dylib"],
+                                   lexicalRoot)) {
+                        // A symlinked UIAddOns (or root)
+                        // directory would mirror the signed
+                        // copy outside the Tweaks root;
+                        // createDirectory through the link
+                        // must not run either.
+                        siblingSyncFailed = YES;
+                        LCUpdaterLog(
+                            @"Self-update sibling sync FAILED: "
+                            @"symlinked directory below the "
+                            @"Tweaks root");
+                    } else {
                         NSString *disabled = [sibling
                             stringByAppendingString:@".disabled"];
                         BOOL siblingExists =
                             [fm fileExistsAtPath:sibling];
                         BOOL siblingIsUIAddOns =
-                            LCUpdaterPathIsInUIAddOns(sibling,
-                                                      root);
+                            LCUpdaterPathIsInUIAddOns(
+                                sibling, lexicalRoot);
                         if ([fm fileExistsAtPath:disabled]) {
                             LCUpdaterLog(
                                 @"Self-update sibling sync "
@@ -3366,7 +3791,7 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
                         } else if (siblingIsUIAddOns &&
                                    !siblingExists &&
                                    LCUpdaterUIAddOnsTombstoneExists(
-                                       root)) {
+                                       lexicalRoot)) {
                             LCUpdaterLog(
                                 @"Self-update sibling sync "
                                 @"skipped: tombstone (user "
@@ -3374,24 +3799,47 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
                         } else if (siblingExists ||
                                    siblingIsUIAddOns) {
                             NSError *mkdirError = nil;
-                            BOOL mirrored =
+                            // Only the UIAddOns directory itself
+                            // may be created, directly under
+                            // the verified root — never an
+                            // intermediate chain.
+                            BOOL dirReady = !siblingIsUIAddOns ||
+                                [fm fileExistsAtPath:
+                                    sibling
+                                        .stringByDeletingLastPathComponent] ||
                                 [fm createDirectoryAtPath:
                                     sibling
                                         .stringByDeletingLastPathComponent
-                                    withIntermediateDirectories:YES
+                                    withIntermediateDirectories:NO
                                                      attributes:nil
-                                                          error:&mkdirError] &&
-                                LCUpdaterAtomicCopyFile(
-                                    destination, sibling);
+                                                          error:&mkdirError];
+                            // Write the validated bytes, never
+                            // copy from the destination path:
+                            // a destination swapped after
+                            // validation would otherwise land
+                            // in the sibling first and only
+                            // be caught by the SHA check
+                            // after — with the bad copy
+                            // already in place for an LC
+                            // downgrade to load.
+                            BOOL mirrored = dirReady &&
+                                LCUpdaterPathHasNoSymlinkComponentsBelowRoot(
+                                    sibling, lexicalRoot) &&
+                                LCUpdaterAtomicWriteData(
+                                    onDisk, sibling,
+                                    signedInfo.st_mode);
                             if (mirrored) {
-                                NSString *destinationSHA =
-                                    LCSHA256HexOfFileAtPath(
-                                        destination);
+                                // Bind the mirror to the
+                                // validated bytes, not to
+                                // whatever the destination
+                                // path holds by now.
+                                NSString *validatedSHA =
+                                    LCSHA256HexOfData(onDisk);
                                 NSString *siblingSHA =
                                     LCSHA256HexOfFileAtPath(
                                         sibling);
-                                mirrored = destinationSHA.length &&
-                                    [destinationSHA
+                                mirrored = validatedSHA.length &&
+                                    [validatedSHA
                                         isEqualToString:
                                             siblingSHA];
                             }
@@ -3407,6 +3855,28 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
                                     : @"");
                         }
                     }
+                }
+                // Final content recheck immediately before
+                // deleting the rollback: if the destination
+                // no longer holds the validated signed
+                // bytes (swapped/edited during sync or
+                // mirror), restore instead of blessing it
+                // and dropping the only way back.
+                NSString *finalSHA =
+                    LCSHA256HexOfFileAtPath(destination);
+                NSString *validatedSHA = LCSHA256HexOfData(onDisk);
+                if (!finalSHA.length || !validatedSHA.length ||
+                    [finalSHA caseInsensitiveCompare:
+                        validatedSHA] != NSOrderedSame) {
+                    LCUpdaterLog(
+                        @"Signing validation: destination "
+                        @"changed after validation for %@; "
+                        @"restoring rollback",
+                        destination.lastPathComponent);
+                    closeParentFd();
+                    restoreAndComplete(LCUpdateError(LCLocalized(
+                        @"Update Failed")));
+                    return;
                 }
                 [fm removeItemAtPath:backup error:nil];
                 closeParentFd();

@@ -10,7 +10,13 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, assign) int64_t fileSize;
 @end
 /// Synchronous, bounded (central directory + one entry, <=4MB plist).
-/// Call off main thread. Nil when not a readable IPA.
+/// Call off main thread. Nil when not a readable IPA, when the
+/// identity plist or its parent directories are symlinks or
+/// non-regular entries, when a case/normalization variant of
+/// an app Info.plist shares the archive (APFS would merge
+/// them at extraction), when the identity bytes overlap the
+/// central directory or another entry, or when the plist is
+/// nested/object-heavy beyond a real Info.plist's shape.
 LCUpdaterIPAInfo * _Nullable LCUpdaterReadIPAInfo(NSString *path);
 
 typedef NS_ENUM(NSInteger, LCUpdaterIPAIdentityVerdict) {
@@ -45,6 +51,11 @@ typedef NS_ENUM(NSInteger, LCUpdaterIPAIdentityVerdict) {
 /// Strict (strictVersion) blocks only a bundle mismatch, a
 /// missing bundle/version/build that cannot be verified, or a
 /// nil info (unreadable IPA); ordinary installs warn instead.
+/// With nothing declared, strict warns (version unverifiable)
+/// rather than reporting OK; a declared build matching the
+/// actual build while the declared "version" is that build
+/// still gets the strict direction check against the
+/// installed version.
 /// YES only when a valid declared size (positive integral) differs
 /// from the actual byte count. A size mismatch alone warns at the
 /// confirm sheet; it never rejects a download/archive by itself

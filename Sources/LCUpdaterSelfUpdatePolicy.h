@@ -42,10 +42,17 @@ NSString * _Nullable LCUpdaterAssetSHA256FromDigest(id _Nullable digest);
 ///   cross-host hop — even to https — lets a LAN
 ///   attacker swap the payload for one from a host the
 ///   user never configured;
-/// - an https://api.github.com original may only land
-///   on https GitHub asset hosts (github.com,
+/// - an https original on a GitHub host (github.com,
 ///   api.github.com, codeload.github.com,
-///   *.githubusercontent.com) on port 443;
+///   *.githubusercontent.com, *.github.com) may only
+///   land on https GitHub asset hosts (github.com,
+///   api.github.com, codeload.github.com,
+///   *.githubusercontent.com) on port 443: the
+///   self-update browser URL is a github.com URL, and
+///   letting it bounce to an arbitrary https host broke
+///   the "https GitHub hosts only" install boundary
+///   (the digest still gated the bytes, but the request
+///   itself became an SSRF-shaped GET);
 /// - an https original never downgrades to http;
 /// - userinfo in the target is always refused.
 /// Other https cross-host hops (CDNs) stay allowed; the
@@ -97,5 +104,38 @@ BOOL LCUpdaterSignedFileAcceptable(BOOL pathBound,
                                    long long linkCount,
                                    BOOL machoOK,
                                    BOOL signatureOK);
+
+/// Normalize a GitHub repo reference ("owner/repo" or an
+/// https://github.com/owner/repo[.git] URL) to
+/// "owner/repo", or nil. Every character of both parts
+/// must be [A-Za-z0-9._-]: a trailing newline (which an
+/// ICU "$" anchor happily matches before) or any other
+/// control/space character rejects the whole reference
+/// instead of flowing into a URL string that parses to
+/// nil and crashes request construction.
+NSString * _Nullable LCUpdaterNormalizedRepoFullName(
+    id _Nullable input);
+
+/// YES when a release tag/version spelling itself marks a
+/// prerelease ("v2.0.0-beta.3", "1.0rc1", "-nightly", …),
+/// independent of the JSON `prerelease` flag: a stable
+/// channel must not install a beta whose flag was
+/// mislabelled or tampered to NO.
+BOOL LCUpdaterTagLooksLikePrerelease(
+    NSString * _Nullable tagOrVersion);
+
+/// YES when `path` sits strictly under `root` and no
+/// component from `root` itself down to the path's parent
+/// is a symlink (each must be a real directory). The
+/// final component is not judged: callers check it
+/// themselves (regular file, not-yet-created sibling, or
+/// a final symlink confined by its resolved target).
+/// Checking only the final component let a symlinked
+/// intermediate directory (Tweaks/UIAddOns -> elsewhere)
+/// redirect a self-update write outside the Tweaks root
+/// while the leaf still looked like a regular file.
+BOOL LCUpdaterPathHasNoSymlinkComponentsBelowRoot(
+    NSString * _Nullable path,
+    NSString * _Nullable root);
 
 NS_ASSUME_NONNULL_END

@@ -494,6 +494,202 @@ int main(void) {
             CHECK(LCUpdaterDebExtractDylibs(deb, &error) == nil &&
                   error.code == LCUpdaterDebErrorCorruptArchive);
         }
+        // Parser differentials (route-A part3 m6): pax
+        // duplicate path, GNU longname + pax path, and
+        // duplicate longname are refused, not resolved by
+        // whichever reader wins.
+        {
+            // One pax record "<len> key=value\n".
+            NSString * (^paxRecord)(NSString *, NSString *) =
+                ^NSString *(NSString *key, NSString *value) {
+                NSString *body = [NSString stringWithFormat:
+                    @" %@=%@\n", key, value];
+                NSUInteger length = body.length + 2;
+                while ([NSString stringWithFormat:@"%lu%@",
+                        (unsigned long)length, body].length !=
+                       length) {
+                    length++;
+                }
+                return [NSString stringWithFormat:@"%lu%@",
+                        (unsigned long)length, body];
+            };
+            // Duplicate pax path in one 'x' header.
+            NSMutableData *tar = [NSMutableData data];
+            NSString *pax = [paxRecord(@"path", @"./Foo.dylib")
+                stringByAppendingString:
+                    paxRecord(@"path", @"./Bar.dylib")];
+            AppendTarEntry(tar, @"pax", 'x',
+                           [pax dataUsingEncoding:
+                               NSUTF8StringEncoding], nil);
+            AppendTarEntry(tar, @"./x.dylib", '0',
+                           [@"macho" dataUsingEncoding:
+                               NSUTF8StringEncoding], nil);
+            [tar appendData:[NSMutableData dataWithLength:1024]];
+            error = nil;
+            CHECK(LCUpdaterDebExtractDylibs(DebWithTar(tar),
+                                            &error) == nil);
+            // Pax path + GNU longname for the same entry.
+            tar = [NSMutableData data];
+            AppendTarEntry(tar, @"pax", 'x',
+                           [paxRecord(@"path", @"./Foo.dylib")
+                               dataUsingEncoding:
+                                   NSUTF8StringEncoding], nil);
+            AppendTarEntry(tar, @"././@LongLink", 'L',
+                           [@"./Bar.dylib" dataUsingEncoding:
+                               NSUTF8StringEncoding], nil);
+            AppendTarEntry(tar, @"./x.dylib", '0',
+                           [@"macho" dataUsingEncoding:
+                               NSUTF8StringEncoding], nil);
+            [tar appendData:[NSMutableData dataWithLength:1024]];
+            error = nil;
+            CHECK(LCUpdaterDebExtractDylibs(DebWithTar(tar),
+                                            &error) == nil);
+            // Duplicate GNU longname.
+            tar = [NSMutableData data];
+            AppendTarEntry(tar, @"././@LongLink", 'L',
+                           [@"./Foo.dylib" dataUsingEncoding:
+                               NSUTF8StringEncoding], nil);
+            AppendTarEntry(tar, @"././@LongLink", 'L',
+                           [@"./Bar.dylib" dataUsingEncoding:
+                               NSUTF8StringEncoding], nil);
+            AppendTarEntry(tar, @"./x.dylib", '0',
+                           [@"macho" dataUsingEncoding:
+                               NSUTF8StringEncoding], nil);
+            [tar appendData:[NSMutableData dataWithLength:1024]];
+            error = nil;
+            CHECK(LCUpdaterDebExtractDylibs(DebWithTar(tar),
+                                            &error) == nil);
+            // Single pax path still extracts under that name.
+            tar = [NSMutableData data];
+            AppendTarEntry(tar, @"pax", 'x',
+                           [paxRecord(@"path", @"./Foo.dylib")
+                               dataUsingEncoding:
+                                   NSUTF8StringEncoding], nil);
+            AppendTarEntry(tar, @"./x.dylib", '0',
+                           [@"macho" dataUsingEncoding:
+                               NSUTF8StringEncoding], nil);
+            [tar appendData:[NSMutableData dataWithLength:1024]];
+            CHECK(ExtractsOne(DebWithTar(tar), @"Foo.dylib"));
+        }
+        // Control identity: one paragraph only, canonical
+        // field-name case, tightened Version charset.
+        {
+            NSData * (^debWithControl)(NSString *) =
+                ^NSData *(NSString *control) {
+                NSMutableData *deb = [NSMutableData
+                    dataWithBytes:"!<arch>\n" length:8];
+                AppendArMember(deb, @"debian-binary/",
+                               [@"2.0\n" dataUsingEncoding:
+                                   NSUTF8StringEncoding], nil);
+                NSMutableData *controlTar = [NSMutableData data];
+                AppendTarEntry(controlTar, @"./control", '0',
+                               [control dataUsingEncoding:
+                                   NSUTF8StringEncoding], nil);
+                [controlTar appendData:
+                    [NSMutableData dataWithLength:1024]];
+                AppendArMember(deb, @"control.tar/",
+                               controlTar, nil);
+                AppendArMember(deb, @"data.tar/",
+                               TarWithDylib(@"Foo.dylib", '0'),
+                               nil);
+                return deb;
+            };
+            // Identity only in the second paragraph: refused.
+            error = nil;
+            CHECK(LCUpdaterDebReadIdentity(debWithControl(
+                @"Description: hi\n"
+                @"\n"
+                @"Package: com.example.foo\n"
+                @"Version: 1.2.3\n"
+                @"Architecture: iphoneos-arm64\n"), &error) == nil);
+            // Second paragraph cannot shadow the first.
+            LCUpdaterDebIdentity *identity =
+                LCUpdaterDebReadIdentity(debWithControl(
+                    @"Package: com.example.foo\n"
+                    @"Version: 1.2.3\n"
+                    @"Architecture: iphoneos-arm64\n"
+                    @"\n"
+                    @"Package: com.example.evil\n"
+                    @"Version: 9.9.9\n"
+                    @"Architecture: iphoneos-arm64\n"), &error);
+            CHECK(identity != nil &&
+                  [identity.package isEqualToString:
+                      @"com.example.foo"] &&
+                  [identity.version isEqualToString:@"1.2.3"]);
+            // Case-variant field name: refused.
+            error = nil;
+            CHECK(LCUpdaterDebReadIdentity(debWithControl(
+                @"package: com.example.foo\n"
+                @"Version: 1.2.3\n"
+                @"Architecture: iphoneos-arm64\n"), &error) == nil);
+            error = nil;
+            CHECK(LCUpdaterDebReadIdentity(debWithControl(
+                @"Package: com.example.foo\n"
+                @"package: com.example.evil\n"
+                @"Version: 1.2.3\n"
+                @"Architecture: iphoneos-arm64\n"), &error) == nil);
+            // Bidi/control/unicode version: refused.
+            error = nil;
+            CHECK(LCUpdaterDebReadIdentity(debWithControl(
+                @"Package: com.example.foo\n"
+                @"Version: 1.2.3\u202e\n"
+                @"Architecture: iphoneos-arm64\n"), &error) == nil);
+            error = nil;
+            CHECK(LCUpdaterDebReadIdentity(debWithControl(
+                @"Package: com.example.foo\n"
+                @"Version: 1.2.3;rm\n"
+                @"Architecture: iphoneos-arm64\n"), &error) == nil);
+            // Epoch with no version behind it: refused.
+            error = nil;
+            CHECK(LCUpdaterDebReadIdentity(debWithControl(
+                @"Package: com.example.foo\n"
+                @"Version: 1:\n"
+                @"Architecture: iphoneos-arm64\n"), &error) == nil);
+            // Epoch/tilde/underscore tweak version: accepted.
+            identity = LCUpdaterDebReadIdentity(debWithControl(
+                @"Package: com.example.foo\n"
+                @"Version: 1:2.0-1~beta_1\n"
+                @"Architecture: iphoneos-arm64\n"), &error);
+            CHECK(identity != nil &&
+                  [identity.version isEqualToString:
+                      @"1:2.0-1~beta_1"]);
+        }
+        // Gunzip ceilings (M8): control tar decompressing
+        // past its own cap is refused even though the data
+        // cap would allow it; a high-ratio data tar still
+        // extracts (preallocation trust is bounded, growth
+        // is not).
+        {
+            NSMutableData *deb =
+                [NSMutableData dataWithBytes:"!<arch>\n" length:8];
+            AppendArMember(deb, @"debian-binary/",
+                           [@"2.0\n" dataUsingEncoding:
+                               NSUTF8StringEncoding], nil);
+            NSMutableData *controlTar = [NSMutableData data];
+            AppendTarEntry(controlTar, @"./control", '0',
+                           [@"Package: com.example.foo\n"
+                            @"Version: 1.2.3\n"
+                            @"Architecture: iphoneos-arm64\n"
+                               dataUsingEncoding:
+                                   NSUTF8StringEncoding], nil);
+            [controlTar appendData:[NSMutableData
+                dataWithLength:17 * 1024 * 1024]];
+            AppendArMember(deb, @"control.tar.gz/",
+                           GzipMember(controlTar), nil);
+            AppendArMember(deb, @"data.tar/",
+                           TarWithDylib(@"Foo.dylib", '0'), nil);
+            error = nil;
+            CHECK(LCUpdaterDebReadIdentity(deb, &error) == nil);
+            // High-ratio data tar (~20MB of zero padding).
+            NSMutableData *tar = [NSMutableData data];
+            AppendTarEntry(tar, @"./Foo.dylib", '0',
+                           [@"macho" dataUsingEncoding:
+                               NSUTF8StringEncoding], nil);
+            [tar appendData:[NSMutableData
+                dataWithLength:20 * 1024 * 1024]];
+            CHECK(ExtractsOne(DebWithGzip(GzipMember(tar)),
+                              @"Foo.dylib"));
+        }
         if (failures) { NSLog(@"%d failures", failures); return 1; }
         NSLog(@"Deb tests passed");
     }
