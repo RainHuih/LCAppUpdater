@@ -9038,8 +9038,10 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
         // No invalidateDetents before first appear: resizing
         // mid-presentation is what made the sheet shrink in
         // from the top instead of rising from the bottom.
-        if (_didAppear && @available(iOS 16.0, *)) {
-            [self.sheetPresentationController invalidateDetents];
+        if (_didAppear) {
+            if (@available(iOS 16.0, *)) {
+                [self.sheetPresentationController invalidateDetents];
+            }
         }
     }
 }
