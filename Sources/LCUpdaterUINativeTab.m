@@ -2107,10 +2107,16 @@ static void *LCUpdaterPluginTabsKVOContext =
     NSString *officialBadgeAppliedValue;
 @property (nonatomic, assign) BOOL officialBadgeApplied;
 /// Last overlay scan that found no usable button set:
-/// equal-width fallback serves for a few seconds instead
-/// of rescanning the subtree every tick.
+/// the derived slot frame (title-label anchor / control
+/// cluster / equal-width) serves for a few seconds
+/// instead of rescanning the subtree every tick, and
+/// only while the tab bar frame it was derived from is
+/// unchanged (rotation / capsule resize rescans).
 @property (nonatomic, assign)
     NSTimeInterval hostTabBadgeScanFailedAt;
+@property (nonatomic, assign) CGRect hostTabBadgeCachedFrame;
+@property (nonatomic, assign)
+    CGRect hostTabBadgeCachedBarFrame;
 - (LCUpdaterNativeTabViewController *)makeNativeTabContainer;
 - (void)syncNativeTab;
 - (void)syncNativeDock;
@@ -5228,14 +5234,36 @@ static void *LCUpdaterPluginTabsKVOContext =
             vc = vc.presentedViewController;
         }
     }
+    // Guest app in its own key window (multitask): the
+    // badge label lives on the host window and would
+    // float over the guest's tab bar (Hui 2026-12-29,
+    // red 3 over a guest tab). A different visible key
+    // window at normal level or above means the host
+    // tab bar is not the front UI. Same-window guests
+    // are caught by the occlusion hit test below.
+    BOOL otherKeyWindow = NO;
+    if (window && !window.isKeyWindow) {
+        for (UIWindow *other in
+                 window.windowScene.windows) {
+            if (other != window && !other.hidden &&
+                other.alpha > 0.01 && other.isKeyWindow &&
+                other.windowLevel >=
+                    window.windowLevel) {
+                otherKeyWindow = YES;
+                break;
+            }
+        }
+    }
     if (!host || !window || tabBar.hidden ||
-        tabBar.alpha < 0.01 || sheetPresented) {
+        tabBar.alpha < 0.01 || sheetPresented ||
+        otherKeyWindow) {
         badgeLog([NSString stringWithFormat:
             @"hidden reason=%@ count=%lu path=overlay",
             !host ? @"no-host" : !window ? @"no-window"
             : tabBar.hidden ? @"tabbar-hidden"
             : tabBar.alpha < 0.01 ? @"tabbar-alpha"
-            : @"sheet-presented",
+            : sheetPresented ? @"sheet-presented"
+            : @"other-key-window",
             (unsigned long)_lastBadgeTotal]);
         _hostTabBadge.hidden = YES;
         return;
@@ -5281,16 +5309,16 @@ static void *LCUpdaterPluginTabsKVOContext =
                _hostTabBadgeScanFailedAt > 0 &&
                [NSDate timeIntervalSinceReferenceDate] -
                        _hostTabBadgeScanFailedAt <
-                   5.0) {
-        // Recent scan found no usable button set for this
-        // exact slot: equal-width frame without rescanning
-        // the subtree at tick rate.
-        CGRect barFrame =
-            [tabBar convertRect:tabBar.bounds toView:window];
-        CGFloat slot = barFrame.size.width / count;
-        itemFrame = CGRectMake(
-            barFrame.origin.x + slot * index,
-            barFrame.origin.y, slot, barFrame.size.height);
+                   5.0 &&
+               !CGRectIsEmpty(_hostTabBadgeCachedFrame) &&
+               CGRectEqualToRect(
+                   _hostTabBadgeCachedBarFrame,
+                   [tabBar convertRect:tabBar.bounds
+                                toView:window])) {
+        // Recent scan derived a slot frame for this exact
+        // slot and the bar has not moved/resized since:
+        // reuse it without rescanning at tick rate.
+        itemFrame = _hostTabBadgeCachedFrame;
     } else {
         _hostTabBadgeButton = nil;
         // Recursive scan: SwiftUI tab bars nest the buttons
@@ -5351,28 +5379,186 @@ static void *LCUpdaterPluginTabsKVOContext =
             itemFrame = [button convertRect:button.bounds
                                      toView:window];
         } else {
-            // Button shape unrecognized: tab items are
-            // equal width across the bar (iOS layout
-            // contract) and the index is identity-verified,
-            // so only the frame derivation falls back.
-            // The failed scan is stamped: equal-width
-            // serves for 5s before rescanning.
+            // Button count mismatch (device: 6 leaf
+            // controls for 3 tabs). Equal-width across
+            // the full bar frame is wrong for the inset
+            // capsule: the bar spans the window while the
+            // capsule is centered narrower, so the badge
+            // floated at the capsule's left edge instead
+            // of the icon's top-right (Hui 2026-12-29).
+            // Derive the real slot, in order:
+            // 1. Title-label anchor: the tab's own label
+            //    is centered under its icon, so its
+            //    center x is the icon center x.
+            // 2. Control clusters: split leaf controls
+            //    into `count` groups at the largest
+            //    center-x gaps; the index group's union
+            //    is the slot.
+            // 3. Equal-width, only when both fail.
             CGRect barFrame =
                 [tabBar convertRect:tabBar.bounds
                              toView:window];
-            CGFloat slot = barFrame.size.width / count;
-            itemFrame = CGRectMake(
-                barFrame.origin.x + slot * index,
-                barFrame.origin.y, slot,
-                barFrame.size.height);
+            NSString *derive = nil;
+            NSString *title = index < tabBar.items.count
+                ? tabBar.items[index].title : nil;
+            if (title.length) {
+                NSMutableArray<UIView *> *labelStack =
+                    [NSMutableArray arrayWithArray:
+                        tabBar.subviews];
+                NSMutableArray<NSValue *> *labelFrames =
+                    [NSMutableArray array];
+                while (labelStack.count) {
+                    UIView *sub = labelStack.lastObject;
+                    [labelStack removeLastObject];
+                    if ([sub isKindOfClass:
+                            [UILabel class]] &&
+                        !sub.hidden && sub.alpha > 0.01 &&
+                        [((UILabel *)sub).text
+                            isEqualToString:title]) {
+                        CGRect frame =
+                            [sub convertRect:sub.bounds
+                                      toView:window];
+                        if (CGRectIntersectsRect(
+                                frame, barFrame) &&
+                            frame.size.width >= 10 &&
+                            frame.size.height >= 8 &&
+                            frame.size.height <=
+                                barFrame.size.height) {
+                            [labelFrames addObject:
+                                [NSValue valueWithCGRect:
+                                    frame]];
+                        }
+                    }
+                    [labelStack
+                        addObjectsFromArray:sub.subviews];
+                }
+                // One label, or several at the same center
+                // (shadow copies): anchor. Distinct
+                // centers = ambiguous, fall through.
+                CGFloat anchorX = 0;
+                BOOL ambiguous = NO;
+                for (NSValue *value in labelFrames) {
+                    CGFloat cx = CGRectGetMidX(
+                        value.CGRectValue);
+                    if (anchorX == 0) {
+                        anchorX = cx;
+                    } else if (fabs(cx - anchorX) > 4) {
+                        ambiguous = YES;
+                    }
+                }
+                if (labelFrames.count && !ambiguous) {
+                    CGFloat slot = barFrame.size.width /
+                        count;
+                    itemFrame = CGRectMake(
+                        anchorX - slot / 2,
+                        barFrame.origin.y, slot,
+                        barFrame.size.height);
+                    derive = @"title-label";
+                }
+            }
+            if (CGRectIsEmpty(itemFrame) &&
+                leafButtons.count > count) {
+                NSMutableArray<NSValue *> *frames =
+                    [NSMutableArray array];
+                for (UIView *leaf in leafButtons) {
+                    [frames addObject:[NSValue
+                        valueWithCGRect:
+                            [leaf convertRect:leaf.bounds
+                                       toView:window]]];
+                }
+                [frames sortUsingComparator:
+                    ^NSComparisonResult(NSValue *a,
+                                       NSValue *b) {
+                        CGFloat ax = CGRectGetMidX(
+                            a.CGRectValue);
+                        CGFloat bx = CGRectGetMidX(
+                            b.CGRectValue);
+                        if (ax < bx)
+                            return NSOrderedAscending;
+                        if (ax > bx)
+                            return NSOrderedDescending;
+                        return NSOrderedSame;
+                    }];
+                // Split indices at the count-1 largest
+                // center-x gaps.
+                NSMutableArray<NSNumber *> *gaps =
+                    [NSMutableArray array];
+                for (NSUInteger i = 1; i < frames.count;
+                     i++) {
+                    CGFloat gap =
+                        CGRectGetMidX(
+                            frames[i].CGRectValue) -
+                        CGRectGetMidX(
+                            frames[i - 1].CGRectValue);
+                    [gaps addObject:@(gap)];
+                }
+                NSMutableIndexSet *splits =
+                    [NSMutableIndexSet indexSet];
+                for (NSUInteger n = 1; n < count; n++) {
+                    NSUInteger best = NSNotFound;
+                    CGFloat bestGap = 20;
+                    for (NSUInteger i = 0;
+                         i < gaps.count; i++) {
+                        if ([splits containsIndex:i]) {
+                            continue;
+                        }
+                        if (gaps[i].doubleValue >
+                            bestGap) {
+                            bestGap =
+                                gaps[i].doubleValue;
+                            best = i;
+                        }
+                    }
+                    if (best == NSNotFound) {
+                        break;
+                    }
+                    [splits addIndex:best];
+                }
+                if (splits.count == count - 1) {
+                    NSUInteger group = 0;
+                    CGRect unionFrame = CGRectNull;
+                    for (NSUInteger i = 0;
+                         i < frames.count; i++) {
+                        if (group == index) {
+                            unionFrame = CGRectUnion(
+                                unionFrame,
+                                frames[i].CGRectValue);
+                        }
+                        if ([splits containsIndex:i]) {
+                            group++;
+                        }
+                    }
+                    if (!CGRectIsNull(unionFrame) &&
+                        unionFrame.size.width >= 30) {
+                        itemFrame = CGRectMake(
+                            unionFrame.origin.x,
+                            barFrame.origin.y,
+                            unionFrame.size.width,
+                            barFrame.size.height);
+                        derive = @"control-cluster";
+                    }
+                }
+            }
+            if (CGRectIsEmpty(itemFrame)) {
+                CGFloat slot = barFrame.size.width /
+                    count;
+                itemFrame = CGRectMake(
+                    barFrame.origin.x + slot * index,
+                    barFrame.origin.y, slot,
+                    barFrame.size.height);
+                derive = @"equal-width";
+            }
             _hostTabBadgeButtonTabBar = tabBar;
             _hostTabBadgeButtonIndex = index;
             _hostTabBadgeButtonCount = count;
+            _hostTabBadgeCachedFrame = itemFrame;
+            _hostTabBadgeCachedBarFrame = barFrame;
             _hostTabBadgeScanFailedAt =
                 [NSDate timeIntervalSinceReferenceDate];
             badgeLog([NSString stringWithFormat:
-                @"fallback equal-width buttons=%lu "
+                @"fallback %@ buttons=%lu "
                 @"count=%lu index=%lu method=%@",
+                derive,
                 (unsigned long)leafButtons.count,
                 (unsigned long)count,
                 (unsigned long)index, method]);
@@ -5411,6 +5597,30 @@ static void *LCUpdaterPluginTabsKVOContext =
         _hostTabBadge.hidden = YES;
         _hostTabBadgeButton = nil;
         _hostTabBadgeButtonTabBar = nil;
+        return;
+    }
+    // Occlusion: a guest app covering the host in the
+    // same window leaves tabBar.hidden/alpha untouched
+    // and no presented chain, so every gate above passed
+    // and the window-level label floated over the guest
+    // tab bar (Hui 2026-12-29). Hit-test the slot
+    // center: front UI there must be the tab bar itself
+    // (or the transparent window around the capsule).
+    // Anything else owns the screen — hide until a tick
+    // finds the tab bar front again.
+    CGPoint slotCenter = CGPointMake(
+        CGRectGetMidX(itemFrame),
+        CGRectGetMidY(tabBarFrame));
+    UIView *hit = [window hitTest:slotCenter
+                        withEvent:nil];
+    if (hit && hit != window && hit != _hostTabBadge &&
+        ![hit isDescendantOfView:tabBar]) {
+        badgeLog([NSString stringWithFormat:
+            @"hidden reason=occluded hit=%@ "
+            @"count=%lu path=overlay",
+            NSStringFromClass(hit.class),
+            (unsigned long)_lastBadgeTotal]);
+        _hostTabBadge.hidden = YES;
         return;
     }
     if (!_hostTabBadge) {
