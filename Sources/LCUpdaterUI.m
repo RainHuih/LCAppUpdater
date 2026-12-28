@@ -223,6 +223,66 @@ CGFloat LCUpdaterStackFrameHeight(UIStackView *stack, CGFloat width) {
     }
     return LCUpdaterStackContentHeight(stack, width);
 }
+CGFloat LCUpdaterStackNaturalHeight(UIViewController *controller,
+                                    UIStackView *stack,
+                                    CGFloat width,
+                                    CGFloat chromeHeight,
+                                    BOOL *remeasuring) {
+    CGFloat frameHeight = CGRectGetHeight(stack.bounds);
+    if (frameHeight <= 0) {
+        return LCUpdaterStackContentHeight(stack, width);
+    }
+    CGFloat viewHeight = CGRectGetHeight(controller.view.bounds);
+    // Slack below the stack: the ceiling never engaged,
+    // so the frame height is the natural height. The
+    // stack top anchors at safe-top + 12, so safeTop is
+    // part of the ceiling arithmetic: leaving it out
+    // mistook up to safeTop of compression for slack
+    // and cached the squeezed height (batch5 MINOR-4).
+    CGFloat effectiveChrome = chromeHeight +
+        controller.view.safeAreaInsets.top;
+    if (effectiveChrome + frameHeight < viewHeight - 1 ||
+        !remeasuring || *remeasuring) {
+        return ceil(frameHeight);
+    }
+    // Filling the view: natural fit and compressed fit
+    // look identical. Grow the frame so the ceiling drops
+    // away, force layout, re-read, restore. Synchronous on
+    // the main thread, so nothing renders at the tall size.
+    // iOS 26 anchors the ceiling to the view bottom, so
+    // growing the height alone drops it. iOS <26 anchors
+    // to the safe-area guide: growing the height alone
+    // just grows safeAreaInsets.bottom by the same amount
+    // and the guide bottom never moves in view
+    // coordinates (batch5 MAJOR M-1) — the re-read stayed
+    // compressed and the cache locked it. Shifting the
+    // origin up by the same 4000 makes the view cover the
+    // whole window safe area, so the guide expands to the
+    // full safe height and the ceiling drops with it.
+    // (Not done on iOS 26: there the safe-top anchor would
+    // chase the origin up and eat the height gain.)
+    *remeasuring = YES;
+    CGRect savedFrame = controller.view.frame;
+    CGFloat tallHeight = CGRectGetHeight(savedFrame) + 4000;
+    CGFloat tallOriginY = CGRectGetMinY(savedFrame);
+    if (@available(iOS 26.0, *)) {
+    } else {
+        tallOriginY -= 4000;
+    }
+    CGFloat naturalHeight = ceil(frameHeight);
+    @try {
+        controller.view.frame = CGRectMake(
+            CGRectGetMinX(savedFrame), tallOriginY,
+            CGRectGetWidth(savedFrame), tallHeight);
+        [controller.view layoutIfNeeded];
+        naturalHeight = ceil(CGRectGetHeight(stack.bounds));
+    } @finally {
+        controller.view.frame = savedFrame;
+        *remeasuring = NO;
+    }
+    [controller.view layoutIfNeeded];
+    return MAX(naturalHeight, ceil(frameHeight));
+}
 
 /// Content key for the card fitting caches below: width
 /// + Dynamic Type category + every label/button text
@@ -519,28 +579,26 @@ static NSString *LCUpdaterFittingCacheKey(
     NSLayoutConstraint *buttonsPreferredWidth = [buttons.widthAnchor
         constraintEqualToAnchor:safe.widthAnchor constant:-32];
     buttonsPreferredWidth.priority = UILayoutPriorityDefaultHigh;
-    // Anchor to the keyboard guide (== safe bottom when
-    // hidden): manual keyboard-frame math left the button
-    // row behind the keyboard on text prompts.
-    // iOS 26 floating sheet: rest at the view bottom (the
-    // keyboard guide rests at the safe-area bottom, 34pt
-    // higher, leaving blank under the buttons); the keyboard
-    // constraint below takes over while the keyboard is up.
-    // Older sheets keep the keyboard guide as the rest anchor.
+    // Rest anchor + keyboard anchor, toggled by the
+    // keyboard handler so the clamp there applies on
+    // every OS (route-D m4). iOS 26 floating sheet rests
+    // at the view bottom (the keyboard guide rests at the
+    // safe-area bottom, 34pt higher, leaving blank under
+    // the buttons); older sheets rest at the safe-area
+    // bottom, where the keyboard guide also rests.
     if (@available(iOS 26.0, *)) {
         _buttonsBottom = [buttons.bottomAnchor
             constraintEqualToAnchor:self.view.bottomAnchor
                            constant:-12];
-        _buttonsKeyboardBottom = [buttons.bottomAnchor
-            constraintEqualToAnchor:
-                self.view.keyboardLayoutGuide.topAnchor
-                           constant:-12];
     } else {
         _buttonsBottom = [buttons.bottomAnchor
-            constraintEqualToAnchor:
-                self.view.keyboardLayoutGuide.topAnchor
+            constraintEqualToAnchor:safe.bottomAnchor
                            constant:-12];
     }
+    _buttonsKeyboardBottom = [buttons.bottomAnchor
+        constraintEqualToAnchor:
+            self.view.keyboardLayoutGuide.topAnchor
+                       constant:-12];
     [NSLayoutConstraint activateConstraints:@[
         [scroll.topAnchor constraintEqualToAnchor:safe.topAnchor constant:12],
         [scroll.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:16],
@@ -602,28 +660,35 @@ static NSString *LCUpdaterFittingCacheKey(
         ? MAX(0, CGRectGetMaxY(self.view.bounds) -
               keyboardInView.origin.y)
         : 0;
-    // _buttonsBottom anchors to the safe area, whose bottom
-    // already sits safeAreaInsets.bottom above the view
-    // bottom: only the overlap above the safe area moves
-    // the buttons. Subtracting the full overlap floated
-    // them an extra home-indicator height (~34pt) too high.
-    // Clamp: a keyboard frame taller than the card (split /
-    // floating frame reporting past the card top) would push
-    // the button row off the top and break its constraints.
-    // Keep the row's top at/inside the card top.
-    CGFloat maxOverlap = MAX(0, CGRectGetHeight(self.view.bounds) -
-        self.view.safeAreaInsets.bottom - 16 -
-        CGRectGetHeight(_buttonsStack.bounds));
-    CGFloat overlapAboveSafeArea = MIN(maxOverlap,
-        MAX(0, overlap - self.view.safeAreaInsets.bottom));
-    // Container layer: 16 above the keyboard / safe area.
-    (void)overlapAboveSafeArea;
-    if (_buttonsKeyboardBottom) {
-        BOOL keyboardUp =
-            overlap > self.view.safeAreaInsets.bottom;
-        _buttonsKeyboardBottom.active = keyboardUp;
-        _buttonsBottom.active = !keyboardUp;
+    // Clamp (route-D m4: this math used to be computed
+    // and discarded): a keyboard taller than the card
+    // would pull the button row above the card top and
+    // break the scroll constraints. The row's bottom may
+    // rise at most to safe-top + 12 (scroll top) + 12
+    // (gap) + row height, i.e. the scroll view shrinks
+    // to zero before the row leaves the card. Expressed
+    // as a constant delta on the keyboard constraint:
+    // -12 normally, higher when clamped.
+    CGFloat buttonsHeight = CGRectGetHeight(_buttonsStack.bounds);
+    if (buttonsHeight <= 0) {
+        CGFloat rowHeight = LCScaledValue(48);
+        buttonsHeight = _buttons.count <= 2 ? rowHeight
+            : _buttons.count * rowHeight +
+                  (_buttons.count - 1) * 8;
     }
+    CGFloat keyboardTopY = overlapsHorizontally
+        ? keyboardInView.origin.y
+        : CGRectGetHeight(self.view.bounds);
+    CGFloat desiredBottomY = keyboardTopY - 12;
+    CGFloat minBottomY = self.view.safeAreaInsets.top +
+        12 + 12 + buttonsHeight;
+    CGFloat clampDelta = MAX(0, minBottomY - desiredBottomY);
+    BOOL keyboardUp =
+        overlap > self.view.safeAreaInsets.bottom;
+    _buttonsKeyboardBottom.constant =
+        keyboardUp ? -12 + clampDelta : -12;
+    _buttonsKeyboardBottom.active = keyboardUp;
+    _buttonsBottom.active = !keyboardUp;
     [UIView animateWithDuration:0.25 animations:^{
         [self.view layoutIfNeeded];
     }];
@@ -1534,7 +1599,7 @@ void LCUpdaterPresentWaitingAlertAttempt(UIViewController *host,
     {
         CGFloat width = CGRectGetWidth(presenter.view.bounds);
         if (width > 0) {
-            alert.view.frame = CGRectMake(0, 0, width, LCScaledValue(240));
+            alert.view.frame = CGRectMake(0, 0, width, 2000); // tall: no compressed first measure (M1)
             [alert.view layoutIfNeeded];
         }
     }
@@ -1883,21 +1948,18 @@ static UIView *LCUpdaterExpandedButtonHitInAncestor(
         UIView *root, CGPoint point, UIView *requiredAncestor) {
     NSMutableArray<UIView *> *buttons = [NSMutableArray array];
     NSMutableArray<NSValue *> *frames = [NSMutableArray array];
-    // Frames arrive expanded + clipped; test them directly
-    // (the policy index would re-expand past the clip).
+    // Frames arrive expanded + clipped; the policy tests
+    // them as-is (no re-expansion past the clip) and
+    // returns candidates front-to-back: subview order is
+    // back-to-front, so the last collected match is the
+    // topmost button. First-match let a covered button
+    // steal touches from the one visibly on top where
+    // expanded frames overlap.
     LCUpdaterCollectExpandedButtonsAtPoint(root, root, root.bounds,
                                           point, buttons, frames);
-    // Front-to-back: subview order is back-to-front, so the
-    // last collected match is the topmost button. First-match
-    // let a covered button steal touches from the one
-    // visibly on top where expanded frames overlap.
-    for (NSInteger i = (NSInteger)frames.count - 1; i >= 0; i--) {
-        if (!CGRectContainsPoint(
-                LCUpdaterHitFrameFromValue(frames[(NSUInteger)i]),
-                point)) {
-            continue;
-        }
-        UIView *button = buttons[(NSUInteger)i];
+    for (NSNumber *candidate in
+         LCUpdaterExpandedHitCandidateIndexes(frames, point)) {
+        UIView *button = buttons[candidate.unsignedIntegerValue];
         if (requiredAncestor &&
             ![button isDescendantOfView:requiredAncestor]) {
             continue;
@@ -6639,6 +6701,7 @@ void LCDismissAndInstall(UIViewController *from, NSURL *url,
     UIStackView *_stack;
     NSString *_fittingCacheKey;
     CGFloat _fittingCacheTotal;
+    BOOL _remeasuringFitting;
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
@@ -6714,6 +6777,7 @@ void LCDismissAndInstall(UIViewController *from, NSURL *url,
 }
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
+    if (_remeasuringFitting) { return; } // M1 helper
     CGFloat width = CGRectGetWidth(self.view.bounds);
     if (width <= 0 || !_stack) { return; }
     // Safe-area bottom in the key and the total (like the
@@ -6730,8 +6794,10 @@ void LCDismissAndInstall(UIViewController *from, NSURL *url,
     if ([fittingKey isEqualToString:_fittingCacheKey]) {
         total = _fittingCacheTotal;
     } else {
-        contentHeight =
-            LCUpdaterStackFrameHeight(_stack, width - 32);
+        contentHeight = LCUpdaterStackNaturalHeight(
+            self, _stack, width - 32,
+            12 + 12 + LCUpdaterCardBottomInset(self.view),
+            &_remeasuringFitting);
         total = 12 + contentHeight + 12 +
             LCUpdaterCardBottomInset(self.view);
         _fittingCacheKey = fittingKey;
@@ -6780,6 +6846,7 @@ LCUpdaterConflictDescriptorForItem(LCUpdaterTweakItem *item) {
                               source.kind, source.repo, source.urlString)
                         : nil];
     descriptor.sourceAssetName = source.assetName;
+    descriptor.sourceMemberName = [[LCUpdaterTweakManager sharedManager] debMemberNameForRelativePath:item.relativePath];
     descriptor.sourceIsDebPackage =
         [source.kind.lowercaseString isEqualToString:@"deb"] ||
         [source.assetName.lowercaseString hasSuffix:@".deb"];
@@ -7074,6 +7141,7 @@ void LCUpdaterConfirmEnableDespiteConflicts(
     CGRect _ringLayoutBounds;
     NSString *_fittingCacheKey;
     CGFloat _fittingCacheTotal;
+    BOOL _remeasuringFitting;
     UILabel *_percentLabel;
     UILabel *_titleLabel;
     UILabel *_versionLabel;
@@ -7133,12 +7201,12 @@ void LCUpdaterConfirmEnableDespiteConflicts(
     _ringLayer.fillColor = [UIColor clearColor].CGColor;
     _ringLayer.strokeColor = [UIColor systemBlueColor].CGColor;
     _ringLayer.lineWidth = 4;
-    _ringLayer.lineCap = kCALineCapRound;
+    _ringLayer.lineCap = kCALineCapButt;
     // CAShapeLayer defaults strokeEnd to 1: setting 0 bare would
     // implicitly animate a full ring shrinking to nothing on
     // presentation. Land empty with actions disabled, and stay
-    // hidden at 0 — a round cap at strokeEnd 0 still paints a
-    // dot at the start point, so 0% would not read as empty.
+    // hidden at 0 so 0% reads as empty (the end dot is
+    // hidden at 0 for the same reason).
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     _ringLayer.strokeEnd = 0;
@@ -7189,6 +7257,13 @@ void LCUpdaterConfirmEnableDespiteConflicts(
     _versionLabel.adjustsFontForContentSizeCategory = YES;
     NSString *fullVersion = self.download.version.length
         ? self.download.version : self.manualVersion;
+    if (LCUpdaterIsDirectLinkSourceKey(self.download.sourceKey)) {
+        // The bare "direct" placeholder is an archive-slot
+        // filler, not a version: hide it on the progress
+        // card (a file-name-derived version may still show).
+        fullVersion = LCUpdaterDirectLinkDisplayVersion(
+            nil, fullVersion);
+    }
     // Dev builds carry "-dev.<timestamp>.<sha>": show the base
     // version only, full string stays in accessibility.
     NSRange devRange = [fullVersion rangeOfString:@"-dev."];
@@ -7221,7 +7296,7 @@ void LCUpdaterConfirmEnableDespiteConflicts(
     UIStackView *header = [[UIStackView alloc]
         initWithArrangedSubviews:@[ring, textStack]];
     header.axis = UILayoutConstraintAxisHorizontal;
-    header.spacing = 14;
+    header.spacing = 16;
     header.alignment = UIStackViewAlignmentCenter;
     header.translatesAutoresizingMaskIntoConstraints = NO;
 
@@ -7256,7 +7331,7 @@ void LCUpdaterConfirmEnableDespiteConflicts(
     UIStackView *buttons = [[UIStackView alloc]
         initWithArrangedSubviews:@[pause, cancel]];
     buttons.axis = UILayoutConstraintAxisHorizontal;
-    buttons.spacing = 10;
+    buttons.spacing = 8;
     buttons.distribution = UIStackViewDistributionFillEqually;
     buttons.translatesAutoresizingMaskIntoConstraints = NO;
     // >=, not equal: a long title wraps and the row (and the
@@ -7436,7 +7511,14 @@ void LCUpdaterConfirmEnableDespiteConflicts(
     // re-setting the dot path with actions disabled would
     // snap the dot to its end point mid-animation while the
     // arc is still sweeping to meet it.
-    if (!CGRectEqualToRect(ring.bounds, _ringLayoutBounds)) {
+    // Not during the M1 tall-frame remeasure: the ring
+    // bounds there are the stretched geometry, and
+    // rebuilding layers/paths for it only snapped the
+    // end dot mid-animation (batch5 MINOR-4). The
+    // restore layout rebuilds if the final bounds differ
+    // from the stored ones.
+    if (!_remeasuringFitting &&
+        !CGRectEqualToRect(ring.bounds, _ringLayoutBounds)) {
         _ringLayoutBounds = ring.bounds;
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
@@ -7450,7 +7532,7 @@ void LCUpdaterConfirmEnableDespiteConflicts(
         [CATransaction commit];
     }
     CGFloat width = CGRectGetWidth(self.view.bounds);
-    if (width > 0 && _stack) {
+    if (width > 0 && _stack && !_remeasuringFitting) {
         // Measure the content stack directly: fitting the whole
         // view let the sheet detent grow far past the content
         // (huge empty card, Hui 2026-12-25). 20 top + stack +
@@ -7485,8 +7567,10 @@ void LCUpdaterConfirmEnableDespiteConflicts(
         if ([fittingKey isEqualToString:_fittingCacheKey]) {
             total = _fittingCacheTotal;
         } else {
-            contentHeight =
-                LCUpdaterStackFrameHeight(_stack, width - 32);
+            contentHeight = LCUpdaterStackNaturalHeight(
+                self, _stack, width - 32,
+                12 + 12 + LCUpdaterCardBottomInset(self.view),
+                &_remeasuringFitting);
             total = MIN(12 + contentHeight + 12 +
                             LCUpdaterCardBottomInset(self.view),
                         LCScaledValue(260) +
@@ -7517,7 +7601,10 @@ void LCUpdaterConfirmEnableDespiteConflicts(
     }
     CGPoint end = LCUpdaterRingEndPoint(center, radius, _ringFraction);
     CGFloat dotRadius = _ringLayer.lineWidth / 2.0;
-    _ringEndDotLayer.hidden = YES; // dot removed: arc with round cap only
+    // Butt cap + leading-end dot (RingPolicy): the dot
+    // gives the round leading end without the tail
+    // poking past 12 o'clock (route-D m2).
+    _ringEndDotLayer.hidden = NO;
     _ringEndDotLayer.path = [UIBezierPath
         bezierPathWithArcCenter:end
                          radius:dotRadius
@@ -7623,7 +7710,7 @@ void LCUpdaterConfirmEnableDespiteConflicts(
         [CATransaction begin];
         if (firstValue || value <= 0 || _ringFraction <= 0) {
             // First value lands exactly (no sweep from full/0);
-            // 0% is an empty ring immediately, round-cap dot
+            // 0% is an empty ring immediately, end dot
             // included in the hiding. Leaving 0 also snaps:
             // the dot was hidden with no path, so it cannot
             // animate in step with the arc and would sit
@@ -7848,7 +7935,7 @@ static void LCUpdaterPresentDownloadProgressAttemptImpl(
     card.modalPresentationStyle = UIModalPresentationPageSheet;
     CGFloat width = CGRectGetWidth(presenter.view.bounds);
     if (width > 0) {
-        card.view.frame = CGRectMake(0, 0, width, LCScaledValue(240));
+        card.view.frame = CGRectMake(0, 0, width, 2000); // tall: no compressed first measure (M1)
         [card.view layoutIfNeeded];
     }
     if (card.sheetPresentationController) {
@@ -8263,6 +8350,18 @@ static LCUpdaterFallbackCandidate *LCUpdaterNextFallbackCandidate(
 @property (nonatomic, assign) BOOL isRollbackDownload;
 /// Background task held across lookup/download/verify/identity.
 @property (nonatomic, assign) BOOL backgroundWorkHeld;
+/// Direct-link flow (batch 7): no source listing, so
+/// attemptVersion carries only the placeholder identity
+/// (derived app name/version + the pasted URL) for the
+/// archive slot. Actual identity lands here after the
+/// download and drives confirm/handoff/notification; the
+/// placeholder never reaches them, and no alias records.
+@property (nonatomic, assign) BOOL directLink;
+@property (nonatomic, strong, nullable) NSURL *directURL;
+@property (nonatomic, copy, nullable) NSString *actualAppName;
+@property (nonatomic, copy, nullable) NSString *actualBundleIdentifier;
+@property (nonatomic, copy, nullable) NSString *actualVersion;
+@property (nonatomic, copy, nullable) NSString *actualBuildVersion;
 @end
 
 @implementation LCUpdaterDownloadFallbackState
@@ -8387,14 +8486,17 @@ static void LCUpdaterReleaseFlowBackup(
 
 /// The backup was prepared before the download; if it was deleted
 /// or superseded meanwhile, the confirm sheet must not still claim
-/// it is kept. Re-check the flag right before presenting.
+/// it is kept. Re-check the flag right before presenting, against
+/// a fresh archive list the caller awaited via
+/// refreshArchivedIPAsCacheWithCompletion: (batch3b residual:
+/// no synchronous archivedIPAs scan in the confirm flow).
 static void LCUpdaterRefreshFlowBackupStatus(
-    LCUpdaterDownloadFallbackState *state) {
+    LCUpdaterDownloadFallbackState *state,
+    NSArray<LCUpdaterArchivedIPA *> *archives) {
     if (!state.backupPath.length) {
         return;
     }
-    for (LCUpdaterArchivedIPA *item in
-         [[LCUpdaterAppDownloadManager sharedManager] archivedIPAs]) {
+    for (LCUpdaterArchivedIPA *item in archives ?: @[]) {
         if (item.preUpdateBackup &&
             [item.filePath isEqualToString:state.backupPath]) {
             return;
@@ -8421,7 +8523,8 @@ static void LCUpdaterRefreshFlowBackupStatus(
 static void LCUpdaterApplyPostDownloadBackup(
     LCUpdaterDownloadFallbackState *state,
     LCUpdaterIPAInfo *info, NSString *bundleIdentifier,
-    NSString *excludingPath) {
+    NSString *excludingPath,
+    NSArray<LCUpdaterArchivedIPA *> *archives) {
     BOOL sameBundle = info.bundleIdentifier.length &&
         bundleIdentifier.length &&
         [info.bundleIdentifier
@@ -8447,8 +8550,7 @@ static void LCUpdaterApplyPostDownloadBackup(
         case LCUpdaterPostDownloadBackupKeepSpeculative: {
             state.backupSpeculative = NO;
             LCUpdaterArchivedIPA *backup = nil;
-            for (LCUpdaterArchivedIPA *item in
-                 [manager archivedIPAs]) {
+            for (LCUpdaterArchivedIPA *item in archives ?: @[]) {
                 if (item.preUpdateBackup &&
                     [item.filePath
                         isEqualToString:state.backupPath]) {
@@ -8547,9 +8649,10 @@ static void LCUpdaterRefreshFlowInstalledState(
     LCUpdaterDownloadFallbackState *state,
     NSString *bundleIdentifier,
     NSString *actualVersion, NSString *actualBuild,
-    NSString *excludingPath) {
+    NSString *excludingPath,
+    NSArray<LCUpdaterArchivedIPA *> *archives) {
     if (!bundleIdentifier.length) {
-        LCUpdaterRefreshFlowBackupStatus(state);
+        LCUpdaterRefreshFlowBackupStatus(state, archives);
         return;
     }
     LCInstalledApp *installed =
@@ -8560,7 +8663,7 @@ static void LCUpdaterRefreshFlowInstalledState(
         // Installed but version unreadable: cannot re-judge,
         // keep the captured facts rather than treating the
         // app as uninstalled and dropping strictness/backup.
-        LCUpdaterRefreshFlowBackupStatus(state);
+        LCUpdaterRefreshFlowBackupStatus(state, archives);
         return;
     }
     NSString *currentBuild = installed.buildVersion.length
@@ -8573,7 +8676,7 @@ static void LCUpdaterRefreshFlowInstalledState(
         [currentBuild isEqualToString:
             state.fromBuildVersion ?: @""];
     if (sameVersion && sameBuild) {
-        LCUpdaterRefreshFlowBackupStatus(state);
+        LCUpdaterRefreshFlowBackupStatus(state, archives);
         return;
     }
     LCUpdaterLog(@"Installed version changed before confirm "
@@ -8634,6 +8737,59 @@ static void LCUpdaterRefreshFlowInstalledState(
             backup, backupProtected, currentVersion, &warning);
         state.backupStatusWarning = warning;
     }
+}
+
+/// Direct-link actual identity, applied off-main once the
+/// IPA is read: actual name/bundle/version for the confirm
+/// card and handoff, plus the currently installed copy of
+/// that bundle (unknown until now) for the from -> to line
+/// and the post-download backup designation. An unreadable
+/// identity leaves the actual fields empty; the caller
+/// refuses the install instead of confirming a placeholder.
+static void LCUpdaterApplyDirectActualIdentity(
+    LCUpdaterDownloadFallbackState *state, LCUpdaterIPAInfo *info) {
+    if (!LCUpdaterDirectIPAActualIdentityReadable(
+            info.bundleIdentifier, info.version)) {
+        return;
+    }
+    state.actualBundleIdentifier = info.bundleIdentifier;
+    state.bundleIdentifier = info.bundleIdentifier;
+    state.actualVersion = info.version;
+    state.actualBuildVersion = info.buildVersion.length
+        ? info.buildVersion : nil;
+    state.actualAppName = info.displayName.length
+        ? info.displayName : state.appName;
+    LCInstalledApp *installed =
+        LCUpdaterCurrentInstalledApp(info.bundleIdentifier);
+    state.fromVersion =
+        LCUpdaterCurrentInstalledVersion(installed);
+    state.fromBuildVersion = installed.buildVersion.length
+        ? installed.buildVersion : nil;
+    state.isRollbackDownload = state.fromVersion.length &&
+        LCUpdaterArchiveVersionBuildIsRollback(
+            info.version, info.buildVersion,
+            state.fromVersion, state.fromBuildVersion);
+}
+
+/// Confirm-card subtitle identity for a direct link:
+/// "Direct Link · host", built fresh so it follows the UI
+/// language at presentation time.
+static LCUpdaterSourceDisplayIdentity *
+LCUpdaterDirectLinkDisplayIdentity(NSURL *url) {
+    LCUpdaterSourceDisplayIdentity *identity =
+        [[LCUpdaterSourceDisplayIdentity alloc] init];
+    NSString *host = url.host.length ? url.host : @"";
+    NSString *label = host.length
+        ? [NSString stringWithFormat:@"%@ · %@",
+              LCLocalized(@"Direct Link"), host]
+        : LCLocalized(@"Direct Link");
+    identity.stableKey = LCUpdaterDirectIPASourceKey;
+    identity.humanName = LCLocalized(@"Direct Link");
+    identity.spokenOrigin = host;
+    identity.wideDisplayName = label;
+    identity.gridDisplayName = label;
+    identity.accessibleLabel = label;
+    return identity;
 }
 
 /// Pending background-download outcomes, keyed by notification
@@ -8717,27 +8873,37 @@ static void LCUpdaterSweepExpiredPendingOutcomes(void) {
 }
 /// Reconstruct an outcome after process death from its record.
 static void LCUpdaterPresentPersistedPendingOutcomeSync(
-    NSDictionary *record);
-/// Archive/installed re-checks scan on the manager queue
-/// (dispatch_sync) and disk: off-main with exact semantics,
-/// UI hops back to main inside. The caller's transfer pin
-/// stays held until the sync body has queued the confirm
-/// (which takes its own pin) or the failure card.
+    NSDictionary *record,
+    NSArray<LCUpdaterArchivedIPA *> *archives);
+/// The fresh archive list is awaited via
+/// refreshArchivedIPAsCacheWithCompletion: (batch3b
+/// residual: no synchronous archivedIPAs scan), then the
+/// installed/backup re-checks run off-main with exact
+/// semantics, UI hops back to main inside. The caller's
+/// transfer pin stays held across the await until the
+/// sync body has queued the confirm (which takes its own
+/// pin) or the failure card.
 static void LCUpdaterPresentPersistedPendingOutcome(
     NSDictionary *record) {
     NSString *archivePath = record[@"archivePath"];
-    dispatch_async(dispatch_get_global_queue(
-                       QOS_CLASS_USER_INITIATED, 0), ^{
-        LCUpdaterPresentPersistedPendingOutcomeSync(record);
-        if ([archivePath isKindOfClass:[NSString class]] &&
-            archivePath.length) {
-            [[LCUpdaterAppDownloadManager sharedManager]
-                endConfirmPresentingForArchiveAtPath:archivePath];
-        }
-    });
+    [[LCUpdaterAppDownloadManager sharedManager]
+        refreshArchivedIPAsCacheWithCompletion:^(
+            NSArray<LCUpdaterArchivedIPA *> *archives) {
+        dispatch_async(dispatch_get_global_queue(
+                           QOS_CLASS_USER_INITIATED, 0), ^{
+            LCUpdaterPresentPersistedPendingOutcomeSync(
+                record, archives);
+            if ([archivePath isKindOfClass:[NSString class]] &&
+                archivePath.length) {
+                [[LCUpdaterAppDownloadManager sharedManager]
+                    endConfirmPresentingForArchiveAtPath:archivePath];
+            }
+        });
+    }];
 }
 static void LCUpdaterPresentPersistedPendingOutcomeSync(
-    NSDictionary *record) {
+    NSDictionary *record,
+    NSArray<LCUpdaterArchivedIPA *> *archives) {
     NSString *appName = record[@"appName"];
     // Display version (absoluteVersion/asset suffix) for the
     // card only; the handoff's declared version is the true
@@ -8781,33 +8947,60 @@ static void LCUpdaterPresentPersistedPendingOutcomeSync(
             LCUpdaterPendingOutcomeActualVersion(record)
                 ? LCUpdaterPendingOutcomeActualBuild(record)
                 : LCSafeString(archiveEntry[@"actualBuild"]);
-        // Legacy records lacking alias facts fill from the
-        // archive index instead of failing alias recording
-        // forever. Display version is never declared version.
-        if (!declaredVersion.length) {
-            declaredVersion =
-                LCSafeString(archiveEntry[@"declaredVersion"]);
-        }
-        NSString *declaredBuild =
-            LCUpdaterPendingOutcomeDeclaredBuild(record) ?:
-                LCSafeString(archiveEntry[@"declaredBuild"]);
-        NSString *sourceKey =
-            LCUpdaterPendingOutcomeSourceKey(record);
-        if (!sourceKey.length) {
-            sourceKey = LCSafeString(archiveEntry[@"sourceKey"]);
-        }
-        if (!sourceKey.length) {
-            sourceKey = LCUpdaterSourceKeyFromCanonicalSourceURL(
-                LCSafeString(archiveEntry[@"canonicalSourceURL"]));
-        }
-        NSString *assetKey =
-            LCUpdaterPendingOutcomeAssetKey(record);
-        if (!assetKey.length) {
-            assetKey = LCSafeString(archiveEntry[@"assetKey"]);
-        }
-        if (!assetKey.length) {
-            assetKey = LCSafeString(
-                archiveEntry[@"canonicalDownloadURL"]);
+        // Direct-link record (marker rides the sourceKey
+        // field, the one fact slot the persisted-record
+        // whitelist keeps): the archive index holds only the
+        // placeholder version, so filling alias facts from it
+        // would record a placeholder alias and bind the app
+        // to the link. Hand off the actual version with no
+        // source/asset key instead, exactly like the
+        // in-memory direct flow.
+        BOOL directLink =
+            LCUpdaterIsDirectLinkSourceKey(
+                LCUpdaterPendingOutcomeSourceKey(record)) ||
+            LCUpdaterIsDirectLinkSourceKey(
+                LCSafeString(archiveEntry[@"sourceKey"]));
+        NSString *declaredBuild = nil;
+        NSString *sourceKey = nil;
+        NSString *assetKey = nil;
+        if (directLink) {
+            // Actual version/build, empty source/asset: no
+            // placeholder alias (shared marker decision).
+            LCUpdaterDirectLinkArchiveFacts(
+                LCUpdaterDirectIPASourceKey,
+                actualVersion, actualBuild,
+                &declaredVersion, &declaredBuild,
+                &sourceKey, &assetKey);
+        } else {
+            // Legacy records lacking alias facts fill from the
+            // archive index instead of failing alias recording
+            // forever. Display version is never declared version.
+            if (!declaredVersion.length) {
+                declaredVersion =
+                    LCSafeString(archiveEntry[@"declaredVersion"]);
+            }
+            declaredBuild =
+                LCUpdaterPendingOutcomeDeclaredBuild(record) ?:
+                    LCSafeString(archiveEntry[@"declaredBuild"]);
+            sourceKey = LCUpdaterPendingOutcomeSourceKey(record);
+            if (!sourceKey.length) {
+                sourceKey =
+                    LCSafeString(archiveEntry[@"sourceKey"]);
+            }
+            if (!sourceKey.length) {
+                sourceKey =
+                    LCUpdaterSourceKeyFromCanonicalSourceURL(
+                        LCSafeString(
+                            archiveEntry[@"canonicalSourceURL"]));
+            }
+            assetKey = LCUpdaterPendingOutcomeAssetKey(record);
+            if (!assetKey.length) {
+                assetKey = LCSafeString(archiveEntry[@"assetKey"]);
+            }
+            if (!assetKey.length) {
+                assetKey = LCSafeString(
+                    archiveEntry[@"canonicalDownloadURL"]);
+            }
         }
         BOOL installedKnown = NO;
         if ([bundleIdentifier isKindOfClass:[NSString class]] &&
@@ -8844,9 +9037,7 @@ static void LCUpdaterPresentPersistedPendingOutcomeSync(
             // claim the backup while its flag still stands —
             // and only while it still copies the version
             // installed now.
-            for (LCUpdaterArchivedIPA *item in
-                 [[LCUpdaterAppDownloadManager sharedManager]
-                     archivedIPAs]) {
+            for (LCUpdaterArchivedIPA *item in archives ?: @[]) {
                 if (item.preUpdateBackup &&
                     [item.filePath
                         isEqualToString:recordBackupPath]) {
@@ -8920,6 +9111,13 @@ static void LCUpdaterPresentPersistedPendingOutcomeSync(
                      fromVersion, fromBuild) ||
                  effectiveBackupPath.length > 0);
         }
+        if (directLink) {
+            // Nothing was declared, so there is no listing
+            // identity to be strict against; the card shows
+            // the actual bundle/version and from -> to, and
+            // the user confirms (same as in-memory direct).
+            strictIdentity = NO;
+        }
         // Badge poll waits for the IPA's actual version, not
         // the declared tag/display string (#32).
         NSString *pollVersion = nil;
@@ -8936,10 +9134,22 @@ static void LCUpdaterPresentPersistedPendingOutcomeSync(
             host = LCUpdaterHostTopViewController();
             LCUpdaterConfirmInstallQueued(host, YES, appName,
             fromVersion,
-            version, nil, nil,
+            // Direct link: headline is the actual version,
+            // never the placeholder the record carried.
+            directLink
+                ? (LCUpdaterDirectLinkDisplayVersion(
+                       actualVersion, version) ?: version)
+                : version, nil,
+            directLink ? LCUpdaterDirectLinkDisplayIdentity(
+                [NSURL URLWithString:LCSafeString(
+                    archiveEntry[@"canonicalSourceURL"]) ?: @""])
+                       : nil,
             LCLocalized(@"Install"), nil, nil, archivePath,
-            bundleIdentifier, backupStatus, backupWarning,
-            declaredVersion.length ? declaredVersion : version,
+            directLink ? nil : bundleIdentifier,
+            backupStatus, backupWarning,
+            directLink ? declaredVersion
+                       : (declaredVersion.length
+                              ? declaredVersion : version),
             declaredBuild, nil,
             strictIdentity,
             fromBuild, nil,
@@ -9225,6 +9435,11 @@ static void LCUpdaterDownloadThenInstallAttempt(
         }
     };
     BOOL (^tryFallback)(void) = ^BOOL {
+        if (state.directLink) {
+            // No source listing to fall back to: the pasted
+            // link is the only origin, failure is terminal.
+            return NO;
+        }
         // Host gone (backgrounded, page rebuilt) must not skip
         // fallback: the attempt runs host-less in background.
         UIViewController *controller =
@@ -9285,8 +9500,20 @@ static void LCUpdaterDownloadThenInstallAttempt(
         // auto-popped on return. Foreground: immediate, as
         // before. Built inside the block so a tapped card is
         // fresh against the then-current host.
-        LCUpdaterGateDownloadOutcome(state.backgrounded, appName,
-            state.attemptToVersion, bundleIdentifier, NO, shown, nil, ^{
+        LCUpdaterGateDownloadOutcome(state.backgrounded,
+            state.directLink && state.actualAppName.length
+                ? state.actualAppName : appName,
+            // Direct link failure before the IPA is read:
+            // no placeholder sentinel in the notification /
+            // persisted record (nil version renders clean).
+            state.directLink
+                ? LCUpdaterDirectLinkDisplayVersion(
+                      state.actualVersion,
+                      state.attemptToVersion)
+                : state.attemptToVersion,
+            state.directLink && state.actualBundleIdentifier.length
+                ? state.actualBundleIdentifier : bundleIdentifier,
+            NO, shown, nil, ^{
             UIAlertController *failed = [UIAlertController
                 alertControllerWithTitle:title
                                  message:shown
@@ -9358,32 +9585,100 @@ static void LCUpdaterDownloadThenInstallAttempt(
         }
         return YES;
     };
-    LCUpdaterDownloadURLPolicyResult *policy = version.downloadURL
-        ? LCUpdaterEvaluateArchiveDownloadURL(version.downloadURL, version.sourceURL, version.isGitHub)
-        : nil;
-    // Record this attempt's source/download before anything can
-    // fail, so fallback selection never repeats either.
-    NSString *triedSourceKey = LCUpdaterFallbackSourceKeyForVersion(version);
-    if (triedSourceKey.length) {
-        [state.triedSourceKeys addObject:triedSourceKey];
+    LCUpdaterDownloadURLPolicyResult *policy = state.directLink
+        ? LCUpdaterEvaluateDirectIPADownloadURL(state.directURL)
+        : (version.downloadURL
+            ? LCUpdaterEvaluateArchiveDownloadURL(version.downloadURL, version.sourceURL, version.isGitHub)
+            : nil);
+    if (!state.directLink) {
+        // Record this attempt's source/download before anything can
+        // fail, so fallback selection never repeats either.
+        NSString *triedSourceKey = LCUpdaterFallbackSourceKeyForVersion(version);
+        if (triedSourceKey.length) {
+            [state.triedSourceKeys addObject:triedSourceKey];
+        }
+        NSString *triedDownloadKey =
+            LCUpdaterFallbackDownloadKeyForVersion(version, policy);
+        if (triedDownloadKey.length) {
+            [state.triedDownloadKeys addObject:triedDownloadKey];
+        }
     }
-    NSString *triedDownloadKey =
-        LCUpdaterFallbackDownloadKeyForVersion(version, policy);
-    if (triedDownloadKey.length) {
-        [state.triedDownloadKeys addObject:triedDownloadKey];
+    LCUpdaterAppDownloadRequest *request = nil;
+    if (policy.allowed && state.directLink) {
+        // Placeholder identity only: derived name/version +
+        // the pasted link as its own source context. No
+        // bundle declared (@"": declared none), no size/SHA
+        // to verify against. The non-bindable source key
+        // stops the manager deriving the link itself as a
+        // source identity in the archive index. Source
+        // context is the policy-RESOLVED URL (public http
+        // already upgraded), so the http and https spellings
+        // of one link share a single archive slot; LAN http
+        // resolves to itself and is unaffected.
+        request = [LCUpdaterAppDownloadRequest
+            requestWithAppName:appName
+              bundleIdentifier:nil
+                       version:version.version
+                     remoteURL:policy.resolvedURL
+                     sourceURL:policy.resolvedURL
+                sourceIsGitHub:NO
+                  expectedSize:nil
+                expectedSHA256:nil];
+        request.sourceName = state.directURL.host;
+        request.sourceKey = LCUpdaterDirectIPASourceKey;
+        request.declaredBundleIdentifier = @"";
+    } else if (policy.allowed) {
+        request = LCUpdaterDownloadRequestForVersion(
+            appName, bundleIdentifier, version);
     }
-    LCUpdaterAppDownloadRequest *request = policy.allowed
-        ? LCUpdaterDownloadRequestForVersion(appName, bundleIdentifier, version)
-        : nil;
     if (!policy.allowed || !request) {
         LCUpdaterLog(@"Install rejected by download policy: %@ %@ (%@, %@)",
                      appName ?: @"", toVersion ?: @"",
                      policy.reason ?: @"missing",
                      LCUpdaterDiagnosticSourceOrigin(version.downloadURL));
         failWithTitle(LCLocalized(@"Download unavailable"),
-                      LCLocalized(@"This download link is not supported, so the download did not start. Check the source and try again."));
+                      state.directLink
+                          ? LCLocalized(@"This link is not a supported IPA download link.")
+                          : LCLocalized(@"This download link is not supported, so the download did not start. Check the source and try again."));
         return;
     }
+    // Persisted background-outcome facts. Direct link: actual
+    // identity + the direct-link marker in the sourceKey slot
+    // (the record whitelist keeps no other marker field), no
+    // declared/asset facts — reconstruction must not fill
+    // alias facts from the placeholder archive index.
+    NSDictionary *(^outcomeRecord)(NSString *) =
+        ^NSDictionary *(NSString *path) {
+        if (state.directLink) {
+            return @{@"archivePath": path ?: @"",
+                     @"backupPath": state.backupPath ?: @"",
+                     @"backupDesignation":
+                         state.backupDesignation ?: @"",
+                     @"sourceKey": LCUpdaterDirectIPASourceKey,
+                     @"actualVersion": state.actualVersion ?: @"",
+                     @"actualBuild":
+                         state.actualBuildVersion ?: @"",
+                     @"fromVersion": state.fromVersion ?: @"",
+                     @"fromBuild": state.fromBuildVersion ?: @"",
+                     @"strictIdentity": @NO};
+        }
+        return @{@"archivePath": path ?: @"",
+                 @"backupPath": state.backupPath ?: @"",
+                 @"backupDesignation":
+                     state.backupDesignation ?: @"",
+                 @"sourceKey":
+                     LCUpdaterFallbackSourceKeyForVersion(version),
+                 @"declaredVersion": version.version ?: @"",
+                 @"declaredBuild": version.buildVersion ?: @"",
+                 @"actualVersion": state.actualVersion ?: @"",
+                 @"actualBuild": state.actualBuildVersion ?: @"",
+                 @"assetKey":
+                     LCUpdaterAliasAssetKeyForVersion(version, policy)
+                         ?: @"",
+                 @"fromVersion": fromVersion ?: @"",
+                 @"fromBuild": state.fromBuildVersion ?: @"",
+                 @"strictIdentity": @(strictIdentity())};
+    };
     // The download-then-install flow, shared by the fresh-download path
     // and the archived-verify-failure path (S1: a corrupt archive is
     // deleted and re-downloaded instead of installed).
@@ -9482,7 +9777,9 @@ static void LCUpdaterDownloadThenInstallAttempt(
                     // file, so this is a fallback-eligible failure.
                     LCUpdaterDismissWaitingAlert(alert, ^{
                         failWithTitle(LCLocalized(@"Download Failed"),
-                                      LCLocalized(@"The downloaded content does not match its source. It was not handed to LiveContainer."));
+                                      state.directLink
+                                          ? LCLocalized(@"The downloaded file is not a readable IPA. It was not handed to LiveContainer.")
+                                          : LCLocalized(@"The downloaded content does not match its source. It was not handed to LiveContainer."));
                     });
                     return;
                 }
@@ -9518,23 +9815,48 @@ static void LCUpdaterDownloadThenInstallAttempt(
                     NSString *handoffBundle =
                         actualBundleIdentifier.length
                             ? actualBundleIdentifier
-                            : (LCSafeString(finished.bundleIdentifier)
-                                   ?: bundleIdentifier);
+                            : (state.directLink
+                                   ? state.actualBundleIdentifier
+                                   : (LCSafeString(
+                                          finished.bundleIdentifier)
+                                          ?: bundleIdentifier));
                     state.backupHandedOff = YES;
+                    // Direct link hands off the ACTUAL version
+                    // with no source/asset key: no alias, and
+                    // the placeholder stays in the slot only.
                     [manager beginInstallHandoffForPath:fileURL.path
                                        bundleIdentifier:handoffBundle
-                                          targetVersion:version.version
-                                            targetBuild:version.buildVersion
-                                              sourceKey:LCUpdaterFallbackSourceKeyForVersion(version)
-                                               assetKey:LCUpdaterAliasAssetKeyForVersion(version, policy)
+                                          targetVersion:state.directLink
+                                              ? state.actualVersion
+                                              : version.version
+                                            targetBuild:state.directLink
+                                              ? state.actualBuildVersion
+                                              : version.buildVersion
+                                              sourceKey:state.directLink
+                                                  ? nil
+                                                  : LCUpdaterFallbackSourceKeyForVersion(version)
+                                               assetKey:state.directLink
+                                                  ? nil
+                                                  : LCUpdaterAliasAssetKeyForVersion(version, policy)
                                              backupPath:state.backupPath
                                       backupDesignation:state.backupDesignation];
-                    LCUpdaterLog(@"Install handoff (downloaded): %@ %@ -> %@", finished.appName, finished.version, fileURL.lastPathComponent);
+                    LCUpdaterLog(@"Install handoff (downloaded): %@ %@ -> %@",
+                                 state.directLink
+                                     ? (state.actualAppName ?: appName)
+                                     : finished.appName,
+                                 state.directLink
+                                     ? state.actualVersion
+                                     : finished.version,
+                                 fileURL.lastPathComponent);
                     NSString *pollVersion = nil;
                     NSString *pollBuild = nil;
                     LCUpdaterBadgePollTargetIdentity(
                         actualVersion, actualBuild,
-                        version.version, version.buildVersion,
+                        state.directLink ? state.actualVersion
+                                         : version.version,
+                        state.directLink
+                            ? state.actualBuildVersion
+                            : version.buildVersion,
                         &pollVersion, &pollBuild);
                     // Fresh host at confirm time: the page that
                     // started the download may be gone after
@@ -9551,25 +9873,41 @@ static void LCUpdaterDownloadThenInstallAttempt(
                     // the top host) instead of being dropped.
                     // Re-read the installed version now: this
                     // presentation may be up to 24h after the
-                    // flow captured fromVersion (#32). The
-                    // re-check scans archives on the manager
-                    // queue (dispatch_sync): off-main, exact
-                    // result, then present on main.
+                    // flow captured fromVersion (#32). Await
+                    // a fresh archive list (no synchronous
+                    // scan), re-check off-main, present on
+                    // main.
+                    [manager refreshArchivedIPAsCacheWithCompletion:^(
+                        NSArray<LCUpdaterArchivedIPA *> *archives) {
                     dispatch_async(dispatch_get_global_queue(
                                        QOS_CLASS_USER_INITIATED, 0), ^{
                         LCUpdaterRefreshFlowInstalledState(
-                            state, bundleIdentifier,
+                            state, state.bundleIdentifier,
                             actualVersion, actualBuild,
-                            fileURL.path);
+                            fileURL.path, archives);
                         dispatch_async(
                             dispatch_get_main_queue(), ^{
                     LCUpdaterConfirmInstallQueued(
                         LCUpdaterHostTopViewController() ?: weakHost,
-                        YES, appName, state.fromVersion,
-                                            toVersion, version, sourceIdentity,
-                                            confirmTitle, iconURL, iconImage, fileURL.path, bundleIdentifier,
-                                            state.backupStatus, state.backupStatusWarning,
-                                            version.version, version.buildVersion, version.size, strictIdentity(),
+                        YES,
+                        state.directLink
+                            ? (state.actualAppName ?: appName)
+                            : appName,
+                        state.fromVersion,
+                        state.directLink ? state.actualVersion
+                                         : toVersion,
+                        state.directLink ? nil : version,
+                        state.directLink
+                            ? LCUpdaterDirectLinkDisplayIdentity(
+                                  state.directURL)
+                            : sourceIdentity,
+                        confirmTitle, iconURL, iconImage, fileURL.path,
+                        state.directLink ? nil : bundleIdentifier,
+                        state.backupStatus, state.backupStatusWarning,
+                        state.directLink ? nil : version.version,
+                        state.directLink ? nil : version.buildVersion,
+                        state.directLink ? nil : version.size,
+                        state.directLink ? NO : strictIdentity(),
                                     state.fromBuildVersion, nil,
                                             ^(NSString *actualBundleIdentifier) {
                                                 handoff(actualBundleIdentifier);
@@ -9578,35 +9916,68 @@ static void LCUpdaterDownloadThenInstallAttempt(
                     });
                         });
                     });
+                    }];
                 };
                 LCUpdaterDismissWaitingAlert(alert, ^{
                     dispatch_async(dispatch_get_global_queue(
                                        QOS_CLASS_USER_INITIATED, 0), ^{
                         LCUpdaterIPAInfo *info =
                             LCUpdaterReadIPAInfo(fileURL.path);
-                        // Backup re-check scans archives
-                        // (dispatch_sync manager queue): run
-                        // it here off-main, exact semantics,
-                        // main only reads the settled state.
+                        // Await a fresh archive list, then
+                        // apply backup designation off-main
+                        // (prepare still blocks on the manager
+                        // queue; never on main), exact
+                        // semantics, main reads settled state.
+                        [manager refreshArchivedIPAsCacheWithCompletion:^(
+                            NSArray<LCUpdaterArchivedIPA *> *archives) {
+                        dispatch_async(dispatch_get_global_queue(
+                                           QOS_CLASS_USER_INITIATED, 0), ^{
+                        if (state.directLink) {
+                            LCUpdaterApplyDirectActualIdentity(
+                                state, info);
+                        }
                         LCUpdaterApplyPostDownloadBackup(
-                            state, info, bundleIdentifier,
-                            fileURL.path);
+                            state, info, state.bundleIdentifier,
+                            fileURL.path, archives);
                         dispatch_async(dispatch_get_main_queue(), ^{
                             actualVersion = info.version;
                             actualBuild = info.buildVersion;
+                            state.actualVersion = info.version;
+                            state.actualBuildVersion =
+                                info.buildVersion;
+                            if (state.directLink &&
+                                !LCUpdaterDirectIPAActualIdentityReadable(
+                                    info.bundleIdentifier,
+                                    info.version)) {
+                                // Nothing was declared, so an
+                                // unreadable IPA proves
+                                // nothing: refuse, never
+                                // confirm a placeholder. The
+                                // archive stays in Downloads.
+                                failWithTitle(
+                                    LCLocalized(@"Download Failed"),
+                                    LCLocalized(@"The downloaded file is not a readable IPA. It was not handed to LiveContainer."));
+                                return;
+                            }
                             if (handleBundleMismatch(fileURL.path,
                                                      info)) {
                                 return;
                             }
                             LCUpdaterIPAIdentityVerdict verdict =
-                                LCUpdaterIPAIdentityCheckWithInstalled(
-                                    info, bundleIdentifier,
-                                    version.version,
-                                    version.buildVersion,
-                                    strictIdentity(),
-                                    fromVersion,
-                                    state.fromBuildVersion);
-                            BOOL sizeMismatch = info &&
+                                state.directLink
+                                    ? LCUpdaterIPAIdentityCheckWithInstalled(
+                                          info, nil, nil, nil, NO,
+                                          state.fromVersion,
+                                          state.fromBuildVersion)
+                                    : LCUpdaterIPAIdentityCheckWithInstalled(
+                                          info, bundleIdentifier,
+                                          version.version,
+                                          version.buildVersion,
+                                          strictIdentity(),
+                                          fromVersion,
+                                          state.fromBuildVersion);
+                            BOOL sizeMismatch = !state.directLink &&
+                                info &&
                                 LCUpdaterDeclaredSizeMismatch(
                                     LCUpdaterNormalizedDeclaredSize(version.size),
                                     info.fileSize);
@@ -9651,33 +10022,24 @@ static void LCUpdaterDownloadThenInstallAttempt(
                             BOOL blocked =
                                 verdict == LCUpdaterIPAIdentityBlocked;
                             LCUpdaterGateDownloadOutcome(
-                                state.backgrounded, appName, toVersion,
-                                bundleIdentifier, !blocked,
+                                state.backgrounded,
+                                state.directLink
+                                    ? (state.actualAppName ?: appName)
+                                    : appName,
+                                state.directLink
+                                    ? state.actualVersion : toVersion,
+                                state.directLink
+                                    ? state.actualBundleIdentifier
+                                    : bundleIdentifier,
+                                !blocked,
                                 blocked ? LCLocalized(@"Install is blocked because this IPA does not match the listing.") : nil,
-                                @{@"archivePath": fileURL.path ?: @"",
-                                  @"backupPath": state.backupPath ?: @"",
-                                  @"backupDesignation":
-                                      state.backupDesignation ?: @"",
-                                  @"sourceKey":
-                                      LCUpdaterFallbackSourceKeyForVersion(version),
-                                  @"declaredVersion":
-                                      version.version ?: @"",
-                                  @"declaredBuild":
-                                      version.buildVersion ?: @"",
-                                  @"actualVersion":
-                                      actualVersion ?: @"",
-                                  @"actualBuild":
-                                      actualBuild ?: @"",
-                                  @"assetKey":
-                                      LCUpdaterAliasAssetKeyForVersion(version, policy) ?: @"",
-                                  @"fromVersion": fromVersion ?: @"",
-                                  @"fromBuild":
-                                      state.fromBuildVersion ?: @"",
-                                  @"strictIdentity": @(strictIdentity())},
+                                outcomeRecord(fileURL.path),
                                 presentConfirm, ^{
                                 LCUpdaterReleaseFlowBackup(state);
                             });
                         });
+                        });
+                        }];
                     });
                 });
             }];
@@ -9694,22 +10056,42 @@ static void LCUpdaterDownloadThenInstallAttempt(
             state.confirmAnswered = YES;
             NSString *handoffBundle =
                 actualBundleIdentifier.length
-                    ? actualBundleIdentifier : bundleIdentifier;
+                    ? actualBundleIdentifier
+                    : (state.directLink
+                           ? state.actualBundleIdentifier
+                           : bundleIdentifier);
             state.backupHandedOff = YES;
             [manager beginInstallHandoffForPath:archived.path
                                bundleIdentifier:handoffBundle
-                                  targetVersion:version.version
-                                    targetBuild:version.buildVersion
-                                      sourceKey:LCUpdaterFallbackSourceKeyForVersion(version)
-                                       assetKey:LCUpdaterAliasAssetKeyForVersion(version, policy)
+                                  targetVersion:state.directLink
+                                      ? state.actualVersion
+                                      : version.version
+                                    targetBuild:state.directLink
+                                      ? state.actualBuildVersion
+                                      : version.buildVersion
+                                      sourceKey:state.directLink
+                                          ? nil
+                                          : LCUpdaterFallbackSourceKeyForVersion(version)
+                                       assetKey:state.directLink
+                                          ? nil
+                                          : LCUpdaterAliasAssetKeyForVersion(version, policy)
                                      backupPath:state.backupPath
                               backupDesignation:state.backupDesignation];
-            LCUpdaterLog(@"Install handoff (archived): %@ %@ -> %@", appName, toVersion, archived.lastPathComponent);
+            LCUpdaterLog(@"Install handoff (archived): %@ %@ -> %@",
+                         state.directLink
+                             ? (state.actualAppName ?: appName)
+                             : appName,
+                         state.directLink ? state.actualVersion
+                                          : toVersion,
+                         archived.lastPathComponent);
             NSString *pollVersion = nil;
             NSString *pollBuild = nil;
             LCUpdaterBadgePollTargetIdentity(
                 actualVersion, actualBuild,
-                version.version, version.buildVersion,
+                state.directLink ? state.actualVersion
+                                 : version.version,
+                state.directLink ? state.actualBuildVersion
+                                 : version.buildVersion,
                 &pollVersion, &pollBuild);
             // Like every other handoff path: a gone weak host
             // must not strand the recorded handoff with no
@@ -9723,20 +10105,36 @@ static void LCUpdaterDownloadThenInstallAttempt(
         void (^presentArchivedConfirm)(void) = ^{
             // Re-read the installed version at presentation
             // (background outcome may be up to 24h old, #32).
-            // Archive scan off-main (exact), present on main.
+            // Await fresh archives, re-check off-main,
+            // present on main.
+            [manager refreshArchivedIPAsCacheWithCompletion:^(
+                NSArray<LCUpdaterArchivedIPA *> *archives) {
             dispatch_async(dispatch_get_global_queue(
                                QOS_CLASS_USER_INITIATED, 0), ^{
                 LCUpdaterRefreshFlowInstalledState(
-                    state, bundleIdentifier,
-                    actualVersion, actualBuild, archived.path);
+                    state, state.bundleIdentifier,
+                    actualVersion, actualBuild, archived.path,
+                    archives);
                 dispatch_async(dispatch_get_main_queue(), ^{
             LCUpdaterConfirmInstallQueued(
                 LCUpdaterHostTopViewController() ?: weakHost,
-                YES, appName, state.fromVersion,
-                                    toVersion, version, sourceIdentity,
-                                    confirmTitle, iconURL, iconImage, archived.path, bundleIdentifier,
-                                    state.backupStatus, state.backupStatusWarning,
-                                    version.version, version.buildVersion, version.size, strictIdentity(),
+                YES,
+                state.directLink ? (state.actualAppName ?: appName)
+                                 : appName,
+                state.fromVersion,
+                state.directLink ? state.actualVersion : toVersion,
+                state.directLink ? nil : version,
+                state.directLink
+                    ? LCUpdaterDirectLinkDisplayIdentity(
+                          state.directURL)
+                    : sourceIdentity,
+                confirmTitle, iconURL, iconImage, archived.path,
+                state.directLink ? nil : bundleIdentifier,
+                state.backupStatus, state.backupStatusWarning,
+                state.directLink ? nil : version.version,
+                state.directLink ? nil : version.buildVersion,
+                state.directLink ? nil : version.size,
+                state.directLink ? NO : strictIdentity(),
                                     state.fromBuildVersion, nil,
                                     ^(NSString *actualBundleIdentifier) {
                                         installArchived(actualBundleIdentifier);
@@ -9745,6 +10143,7 @@ static void LCUpdaterDownloadThenInstallAttempt(
             });
                 });
             });
+            }];
         };
         void (^proceed)(void) = ^{
             if (!archived) {
@@ -9761,16 +10160,35 @@ static void LCUpdaterDownloadThenInstallAttempt(
                                        QOS_CLASS_USER_INITIATED, 0), ^{
                         LCUpdaterIPAInfo *info =
                             LCUpdaterReadIPAInfo(archived.path);
-                        // Backup re-check scans archives
-                        // (dispatch_sync manager queue): run
-                        // it here off-main, exact semantics,
-                        // main only reads the settled state.
+                        // Await fresh archives, apply backup
+                        // designation off-main, main reads
+                        // settled state (as downloaded path).
+                        [manager refreshArchivedIPAsCacheWithCompletion:^(
+                            NSArray<LCUpdaterArchivedIPA *> *archives) {
+                        dispatch_async(dispatch_get_global_queue(
+                                           QOS_CLASS_USER_INITIATED, 0), ^{
+                        if (state.directLink) {
+                            LCUpdaterApplyDirectActualIdentity(
+                                state, info);
+                        }
                         LCUpdaterApplyPostDownloadBackup(
-                            state, info, bundleIdentifier,
-                            archived.path);
+                            state, info, state.bundleIdentifier,
+                            archived.path, archives);
                         dispatch_async(dispatch_get_main_queue(), ^{
                             actualVersion = info.version;
                             actualBuild = info.buildVersion;
+                            state.actualVersion = info.version;
+                            state.actualBuildVersion =
+                                info.buildVersion;
+                            if (state.directLink &&
+                                !LCUpdaterDirectIPAActualIdentityReadable(
+                                    info.bundleIdentifier,
+                                    info.version)) {
+                                failWithTitle(
+                                    LCLocalized(@"Download Failed"),
+                                    LCLocalized(@"The downloaded file is not a readable IPA. It was not handed to LiveContainer."));
+                                return;
+                            }
                             if (handleBundleMismatch(archived.path,
                                                      info)) {
                                 return;
@@ -9786,46 +10204,39 @@ static void LCUpdaterDownloadThenInstallAttempt(
                                 // Backgrounded fallback reuse must
                                 // not bypass the notification gate.
                                 LCUpdaterGateDownloadOutcome(
-                                    state.backgrounded, appName,
-                                    toVersion, bundleIdentifier, YES,
-                                    nil,
-                                    @{@"archivePath":
-                                          archived.path ?: @"",
-                                      @"backupPath":
-                                          state.backupPath ?: @"",
-                                      @"backupDesignation":
-                                          state.backupDesignation
-                                              ?: @"",
-                                      @"sourceKey":
-                                          LCUpdaterFallbackSourceKeyForVersion(version),
-                                      @"declaredVersion":
-                                          version.version ?: @"",
-                                      @"declaredBuild":
-                                          version.buildVersion ?: @"",
-                                      @"actualVersion":
-                                          actualVersion ?: @"",
-                                      @"actualBuild":
-                                          actualBuild ?: @"",
-                                      @"assetKey":
-                                          LCUpdaterAliasAssetKeyForVersion(version, policy) ?: @"",
-                                      @"fromVersion": fromVersion ?: @"",
-                                      @"fromBuild":
-                                          state.fromBuildVersion ?: @"",
-                                      @"strictIdentity": @(strictIdentity())},
+                                    state.backgrounded,
+                                    state.directLink
+                                        ? (state.actualAppName
+                                               ?: appName)
+                                        : appName,
+                                    state.directLink
+                                        ? state.actualVersion
+                                        : toVersion,
+                                    state.directLink
+                                        ? state.actualBundleIdentifier
+                                        : bundleIdentifier,
+                                    YES, nil,
+                                    outcomeRecord(archived.path),
                                     presentArchivedConfirm, ^{
                                     LCUpdaterReleaseFlowBackup(state);
                                 });
                                 return;
                             }
                             LCUpdaterIPAIdentityVerdict verdict =
-                                LCUpdaterIPAIdentityCheckWithInstalled(
-                                    info, bundleIdentifier,
-                                    version.version,
-                                    version.buildVersion,
-                                    strictIdentity(),
-                                    fromVersion,
-                                    state.fromBuildVersion);
-                            BOOL sizeMismatch = info &&
+                                state.directLink
+                                    ? LCUpdaterIPAIdentityCheckWithInstalled(
+                                          info, nil, nil, nil, NO,
+                                          state.fromVersion,
+                                          state.fromBuildVersion)
+                                    : LCUpdaterIPAIdentityCheckWithInstalled(
+                                          info, bundleIdentifier,
+                                          version.version,
+                                          version.buildVersion,
+                                          strictIdentity(),
+                                          fromVersion,
+                                          state.fromBuildVersion);
+                            BOOL sizeMismatch = !state.directLink &&
+                                info &&
                                 LCUpdaterDeclaredSizeMismatch(
                                     LCUpdaterNormalizedDeclaredSize(version.size),
                                     info.fileSize);
@@ -9837,32 +10248,23 @@ static void LCUpdaterDownloadThenInstallAttempt(
                             LCUpdaterLog(@"Install identity/size mismatch for %@, presenting confirm",
                                          bundleIdentifier ?: @"");
                             LCUpdaterGateDownloadOutcome(
-                                state.backgrounded, appName, toVersion,
-                                bundleIdentifier, YES, nil,
-                                @{@"archivePath": archived.path ?: @"",
-                                  @"backupPath": state.backupPath ?: @"",
-                                  @"backupDesignation":
-                                      state.backupDesignation ?: @"",
-                                  @"sourceKey":
-                                      LCUpdaterFallbackSourceKeyForVersion(version),
-                                  @"declaredVersion":
-                                      version.version ?: @"",
-                                  @"declaredBuild":
-                                      version.buildVersion ?: @"",
-                                  @"actualVersion":
-                                      actualVersion ?: @"",
-                                  @"actualBuild":
-                                      actualBuild ?: @"",
-                                  @"assetKey":
-                                      LCUpdaterAliasAssetKeyForVersion(version, policy) ?: @"",
-                                  @"fromVersion": fromVersion ?: @"",
-                                  @"fromBuild":
-                                      state.fromBuildVersion ?: @"",
-                                  @"strictIdentity": @(strictIdentity())},
+                                state.backgrounded,
+                                state.directLink
+                                    ? (state.actualAppName ?: appName)
+                                    : appName,
+                                state.directLink
+                                    ? state.actualVersion : toVersion,
+                                state.directLink
+                                    ? state.actualBundleIdentifier
+                                    : bundleIdentifier,
+                                YES, nil,
+                                outcomeRecord(archived.path),
                                 presentArchivedConfirm, ^{
                                 LCUpdaterReleaseFlowBackup(state);
                             });
                         });
+                        });
+                        }];
                     });
                     return;
                 }
@@ -9889,6 +10291,157 @@ static void LCUpdaterDownloadThenInstallAttempt(
 
 
 
+
+/// Direct IPA link entry: download a pasted .ipa/.tipa (or
+/// any http(s) link the archive gates accept) through the
+/// shared download-then-install flow. The synthesized
+/// version carries placeholder identity only (derived name/
+/// version, link as its own source context); confirm,
+/// handoff and notifications use the actual IPA identity,
+/// and the handoff records no source alias.
+void LCUpdaterPresentDirectIPADownload(UIViewController *host,
+                                      NSURL *url) {
+    if (!host || !url) {
+        return;
+    }
+    LCUpdaterDownloadURLPolicyResult *policy =
+        LCUpdaterEvaluateDirectIPADownloadURL(url);
+    if (!policy.allowed || !policy.resolvedURL) {
+        LCUpdaterLog(@"Direct IPA link rejected (%@, %@)",
+                     policy.reason ?: @"missing",
+                     LCUpdaterDiagnosticSourceOrigin(url));
+        LCUpdaterShowToastGlobal(
+            LCLocalized(@"This link is not a supported IPA download link."),
+            LCUpdaterToastStyleWarning);
+        return;
+    }
+    NSString *appName = LCUpdaterDirectIPAAppNameForURL(url);
+    NSString *placeholder =
+        LCUpdaterDirectIPAPlaceholderVersionForURL(url);
+    LCSourceVersion *version = [[LCSourceVersion alloc] init];
+    version.version = placeholder;
+    version.downloadURL = url;
+    version.sourceURL = url;
+    version.sourceName = url.host;
+    version.sourceKey = LCUpdaterDirectIPASourceKey;
+    version.declaredBundleIdentifier = @"";
+    LCUpdaterDownloadFallbackState *state =
+        [[LCUpdaterDownloadFallbackState alloc] init];
+    state.directLink = YES;
+    state.directURL = url;
+    state.appName = appName;
+    state.confirmTitle = LCLocalized(@"Install");
+    state.requiresConfirmation = YES;
+    state.originalVersion = placeholder;
+    state.attemptVersion = version;
+    state.attemptToVersion = placeholder;
+    state.triedSourceKeys = [NSMutableSet set];
+    state.triedDownloadKeys = [NSMutableSet set];
+    // Duplicate guard keyed by the canonical resolved link
+    // (credential query hashed, public http/https spellings
+    // of one file dedupe); distinct links never collide on
+    // an empty bundle/version pair.
+    NSString *canonical =
+        LCUpdaterCanonicalArchiveURLString(policy.resolvedURL)
+            ?: policy.resolvedURL.absoluteString ?: @"";
+    state.flowKey = [@"direct\n" stringByAppendingString:canonical];
+    state.flowToken = [NSUUID UUID].UUIDString;
+    NSMutableDictionary<NSString *, NSString *> *inFlight =
+        LCUpdaterDownloadInstallInFlight();
+    if (inFlight[state.flowKey]) {
+        LCUpdaterLog(@"Direct IPA download already in flight: %@",
+                     LCUpdaterDiagnosticSourceOrigin(url));
+        LCUpdaterShowToastGlobal(
+            LCLocalizedFormat(@"Downloading… %@", appName),
+            LCUpdaterToastStyleInfo);
+        return;
+    }
+    inFlight[state.flowKey] = state.flowToken;
+    LCUpdaterDownloadThenInstallAttempt(host, state);
+}
+
+/// Paste-link card for the direct entry (Browse menu,
+/// Installed +). Unified card dialog, URL keyboard, clipboard
+/// prefill only when it already holds an IPA-looking link
+/// (a copied source JSON / web page link is not prefilled;
+/// short links without an extension still work pasted by
+/// hand).
+void LCUpdaterPresentDirectIPADownloadPrompt(
+    UIViewController *host) {
+    if (!host) {
+        return;
+    }
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:
+            LCLocalized(@"Download IPA from URL")
+                         message:LCLocalized(
+                             @"Paste a direct download link for an .ipa file.")
+                  preferredStyle:UIAlertControllerStyleAlert];
+    NSString *clipboard = [[UIPasteboard generalPasteboard].string
+        stringByTrimmingCharactersInSet:
+            [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSURL *clipboardURL = clipboard.length &&
+            [clipboard rangeOfCharacterFromSet:
+                [NSCharacterSet whitespaceAndNewlineCharacterSet]]
+                    .location == NSNotFound
+        ? LCSafeURL(clipboard, nil) : nil;
+    NSString *prefill =
+        LCUpdaterDirectIPAURLLooksLikeIPA(clipboardURL) &&
+                LCUpdaterEvaluateDirectIPADownloadURL(clipboardURL)
+                    .allowed
+            ? clipboard : nil;
+    [alert addTextFieldWithConfigurationHandler:^(
+        UITextField *textField) {
+        textField.placeholder = @"https://…/App.ipa";
+        textField.text = prefill;
+        textField.keyboardType = UIKeyboardTypeURL;
+        textField.autocapitalizationType =
+            UITextAutocapitalizationTypeNone;
+        textField.autocorrectionType = UITextAutocorrectionTypeNo;
+        textField.clearButtonMode =
+            UITextFieldViewModeWhileEditing;
+    }];
+    [alert addAction:[UIAlertAction
+        actionWithTitle:LCLocalized(@"Cancel")
+                  style:UIAlertActionStyleCancel handler:nil]];
+    __weak UIViewController *weakHost = host;
+    [alert addAction:[UIAlertAction
+        actionWithTitle:LCLocalized(@"Download")
+                  style:UIAlertActionStyleDefault
+                handler:^(__unused UIAlertAction *action) {
+        NSString *text = [alert.textFields.firstObject.text
+            stringByTrimmingCharactersInSet:
+                [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        NSURL *url = LCSafeURL(text, nil);
+        // Host may have been released while the card was up
+        // (page rebuilt / tab recycled): fall back to the
+        // current top host instead of silently dropping the
+        // tap, and say so when there is no host at all.
+        UIViewController *controller =
+            weakHost ?: LCUpdaterHostTopViewController();
+        if (!controller) {
+            LCUpdaterShowToastGlobal(
+                LCLocalized(@"The page closed before the download could start. Paste the link again."),
+                LCUpdaterToastStyleWarning);
+            return;
+        }
+        if (!url) {
+            LCUpdaterShowToastOnController(
+                controller, LCLocalized(@"That is not a valid URL."),
+                LCUpdaterToastStyleWarning);
+            return;
+        }
+        if (!LCUpdaterEvaluateDirectIPADownloadURL(url).allowed) {
+            LCUpdaterShowToastOnController(
+                controller,
+                LCLocalized(@"This link is not a supported IPA download link."),
+                LCUpdaterToastStyleWarning);
+            return;
+        }
+        LCUpdaterPresentDirectIPADownload(controller, url);
+    }]];
+    LCUpdaterPresentFromHost(host, alert);
+}
 
 /// Translation target follows the UI language: Chinese UI gets
 /// Simplified Chinese, English UI gets English.
@@ -12834,6 +13387,7 @@ static CGRect LCUpdaterToastRecheckLastHostBounds;
 static CGFloat LCUpdaterToastRecheckLastHostSafeBottom;
 static CGFloat LCUpdaterToastRecheckLastToastHeight;
 static BOOL LCUpdaterToastRecheckLastDismissing;
+static NSString *LCUpdaterToastRecheckLastCategory;
 static NSUInteger LCUpdaterToastRecheckLastGeneration;
 static void LCUpdaterToastScheduleCoverRecheck(
         NSUInteger generation) {
@@ -12868,7 +13422,14 @@ static void LCUpdaterToastScheduleCoverRecheck(
                 sheetFrame = [top.view
                     convertRect:top.view.bounds
                          toView:toast.superview];
+                // Category joins the gate: the sheet
+                // clearance scales with Dynamic Type (M2),
+                // so a category change must recompute Y
+                // even when the sheet frame has not moved.
                 gated = LCUpdaterToastRecheckLastGeneration == generation &&
+                    [LCUpdaterToastRecheckLastCategory isEqualToString:
+                        UIApplication.sharedApplication
+                            .preferredContentSizeCategory ?: @""] &&
                     LCUpdaterToastRecheckLastTop == top &&
                     LCUpdaterToastRecheckLastDismissing == top.isBeingDismissed &&
                     CGRectEqualToRect(sheetFrame, LCUpdaterToastRecheckLastSheetFrame) &&
@@ -12885,6 +13446,9 @@ static void LCUpdaterToastScheduleCoverRecheck(
                 LCUpdaterToastRecheckLastGeneration = generation;
                 LCUpdaterToastRecheckLastTop = top;
                 LCUpdaterToastRecheckLastDismissing = top.isBeingDismissed;
+                LCUpdaterToastRecheckLastCategory =
+                    UIApplication.sharedApplication
+                        .preferredContentSizeCategory ?: @"";
                 LCUpdaterToastRecheckLastSheetFrame = sheetFrame;
                 LCUpdaterToastRecheckLastHostBounds = toast.superview.bounds;
                 LCUpdaterToastRecheckLastHostSafeBottom =
@@ -12983,8 +13547,11 @@ static UIView *LCUpdaterToastHostView(UIView *hostView) {
 
 /// Toast bottom constant (against the window safe-area
 /// bottom) clearing a generic sheet's bottom-button row:
-/// container 16 + button row 48 + gap 16 above the
-/// sheet's safe-area bottom. The capsule-anchored Y is
+/// container 16 + button row (scaled 48, matching the
+/// cards' >= LCScaledValue(48) row height) + gap 16 above
+/// the sheet's safe-area bottom. A fixed 48 under-cleared
+/// at large Dynamic Type and the toast ate button taps
+/// (route-D M2). The capsule-anchored Y is
 /// computed for the page behind the sheet and landed the
 /// toast over the sheet's own bottom buttons, intercepting
 /// their taps. The manager sheet (LCUpdaterRoot) keeps
@@ -12994,7 +13561,7 @@ static CGFloat LCUpdaterToastSheetBottomConstant(UIView *sheetView,
     CGRect sheetInWindow =
         [sheetView convertRect:sheetView.bounds toView:window];
     CGFloat clearance = sheetView.safeAreaInsets.bottom +
-        16 + 48 + 16;
+        16 + LCScaledValue(48) + 16;
     CGFloat toastBottomY =
         CGRectGetMaxY(sheetInWindow) - clearance;
     CGFloat safeBottomY = CGRectGetHeight(window.bounds) -
@@ -14790,7 +15357,7 @@ UIView *LCMakeAppSummaryHeader(CGFloat width,
     // full-width bars.
     UIStackView *text = [[UIStackView alloc] initWithArrangedSubviews:@[title, tagline, metaLine, status]];
     text.axis = UILayoutConstraintAxisVertical;
-    text.spacing = 3;
+    text.spacing = 4;
     text.translatesAutoresizingMaskIntoConstraints = NO;
     [card addSubview:icon];
     [card addSubview:text];

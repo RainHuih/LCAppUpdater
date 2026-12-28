@@ -583,5 +583,201 @@ int main(void) {
             [NSURL URLWithString:@"file:///tmp/app.ipa"]),
         @"same origin requires scheme host and port");
 
+    // Direct IPA link entry:type / derivation / gate / identity.
+    failures += LCCheck(
+        LCUpdaterDirectIPAURLLooksLikeIPA([NSURL URLWithString:
+            @"https://downloads.example/App_1.2.3.ipa"]) &&
+        LCUpdaterDirectIPAURLLooksLikeIPA([NSURL URLWithString:
+            @"https://downloads.example/App.TIPA?token=abc#x"]) &&
+        LCUpdaterDirectIPAURLLooksLikeIPA([NSURL URLWithString:
+            @"http://192.168.1.10:8080/App.ipa"]) &&
+        !LCUpdaterDirectIPAURLLooksLikeIPA([NSURL URLWithString:
+            @"https://downloads.example/Tweak.dylib"]) &&
+        !LCUpdaterDirectIPAURLLooksLikeIPA([NSURL URLWithString:
+            @"https://downloads.example/Tweak.deb"]) &&
+        !LCUpdaterDirectIPAURLLooksLikeIPA([NSURL URLWithString:
+            @"https://github.com/owner/repo"]) &&
+        !LCUpdaterDirectIPAURLLooksLikeIPA([NSURL URLWithString:
+            @"https://downloads.example/download?id=app.ipa"]) &&
+        !LCUpdaterDirectIPAURLLooksLikeIPA(nil),
+        @"direct IPA type check by path extension only");
+    failures += LCCheck(
+        [LCUpdaterDirectIPAAppNameForURL([NSURL URLWithString:
+            @"https://downloads.example/My_App_1.2.3.ipa"])
+            isEqualToString:@"My App"] &&
+        [LCUpdaterDirectIPAPlaceholderVersionForURL(
+            [NSURL URLWithString:
+                @"https://downloads.example/My_App_1.2.3.ipa"])
+            isEqualToString:@"1.2.3"] &&
+        [LCUpdaterDirectIPAPlaceholderVersionForURL(
+            [NSURL URLWithString:
+                @"https://downloads.example/App_v1.2_45.tipa"])
+            isEqualToString:@"1.2 (45)"] &&
+        [LCUpdaterDirectIPAAppNameForURL([NSURL URLWithString:
+            @"https://downloads.example/My%20App%20(2).tipa"])
+            isEqualToString:@"My App (2)"] &&
+        [LCUpdaterDirectIPAPlaceholderVersionForURL(
+            [NSURL URLWithString:
+                @"https://downloads.example/My%20App%20(2).tipa"])
+            isEqualToString:@"direct"] &&
+        [LCUpdaterDirectIPAAppNameForURL([NSURL URLWithString:
+            @"https://downloads.example/App-2-Factor_1.0.ipa"])
+            isEqualToString:@"App-2-Factor"] &&
+        [LCUpdaterDirectIPAPlaceholderVersionForURL(
+            [NSURL URLWithString:
+                @"https://downloads.example/App_1.2.3-beta.1.ipa"])
+            isEqualToString:@"1.2.3-beta.1"],
+        @"direct IPA name/version derivation");
+    failures += LCCheck(
+        [LCUpdaterDirectIPAAppNameForURL([NSURL URLWithString:
+            @"https://downloads.example/123.ipa"])
+            isEqualToString:@"downloads.example"] &&
+        [LCUpdaterDirectIPAPlaceholderVersionForURL(
+            [NSURL URLWithString:
+                @"https://downloads.example/123.ipa"])
+            isEqualToString:@"direct"] &&
+        [LCUpdaterDirectIPAAppNameForURL([NSURL URLWithString:
+            @"https://downloads.example/1.2.3.ipa"])
+            isEqualToString:@"downloads.example"] &&
+        [LCUpdaterDirectIPAPlaceholderVersionForURL(
+            [NSURL URLWithString:
+                @"https://downloads.example/1.2.3.ipa"])
+            isEqualToString:@"1.2.3"] &&
+        [LCUpdaterDirectIPAAppNameForURL([NSURL URLWithString:
+            @"https://downloads.example/download"])
+            isEqualToString:@"download"] &&
+        [LCUpdaterDirectIPAAppNameForURL(nil)
+            isEqualToString:@"IPA"] &&
+        [LCUpdaterDirectIPAPlaceholderVersionForURL(nil)
+            isEqualToString:@"direct"],
+        @"direct IPA derivation fallbacks");
+    {
+        NSMutableString *longName = [NSMutableString string];
+        for (int i = 0; i < 300; i++) { [longName appendString:@"A"]; }
+        NSURL *longURL = [NSURL URLWithString:[NSString
+            stringWithFormat:@"https://downloads.example/%@_1.0.ipa",
+                             longName]];
+        failures += LCCheck(
+            LCUpdaterDirectIPAAppNameForURL(longURL).length <= 129 &&
+            [LCUpdaterDirectIPAPlaceholderVersionForURL(longURL)
+                isEqualToString:@"1.0"],
+            @"direct IPA long name truncated, version kept");
+    }
+    {
+        LCUpdaterDownloadURLPolicyResult *upgraded =
+            LCUpdaterEvaluateDirectIPADownloadURL(
+                [NSURL URLWithString:
+                    @"http://downloads.example/App.ipa"]);
+        LCUpdaterDownloadURLPolicyResult *lan =
+            LCUpdaterEvaluateDirectIPADownloadURL(
+                [NSURL URLWithString:
+                    @"http://192.168.1.10:8080/App.ipa"]);
+        LCUpdaterDownloadURLPolicyResult *localhost =
+            LCUpdaterEvaluateDirectIPADownloadURL(
+                [NSURL URLWithString:
+                    @"http://localhost:8080/App.ipa"]);
+        LCUpdaterDownloadURLPolicyResult *https =
+            LCUpdaterEvaluateDirectIPADownloadURL(
+                [NSURL URLWithString:
+                    @"https://downloads.example/App.ipa"]);
+        failures += LCCheck(
+            upgraded.allowed &&
+            [upgraded.resolvedURL.absoluteString
+                isEqualToString:
+                    @"https://downloads.example/App.ipa"] &&
+            lan.allowed &&
+            [lan.resolvedURL.absoluteString
+                isEqualToString:
+                    @"http://192.168.1.10:8080/App.ipa"] &&
+            localhost.allowed && https.allowed &&
+            !LCUpdaterEvaluateDirectIPADownloadURL(
+                [NSURL URLWithString:@"file:///tmp/App.ipa"])
+                .allowed &&
+            !LCUpdaterEvaluateDirectIPADownloadURL(
+                [NSURL URLWithString:
+                    @"altstore://downloads.example/App.ipa"])
+                .allowed &&
+            !LCUpdaterEvaluateDirectIPADownloadURL(nil).allowed,
+            @"direct IPA gate: public http upgrades, LAN http "
+            @"passes, file/other schemes refuse");
+    }
+    failures += LCCheck(
+        LCUpdaterDirectIPAActualIdentityReadable(
+            @"com.example.app", @"1.2.3") &&
+        !LCUpdaterDirectIPAActualIdentityReadable(nil, @"1.2.3") &&
+        !LCUpdaterDirectIPAActualIdentityReadable(
+            @"com.example.app", nil) &&
+        !LCUpdaterDirectIPAActualIdentityReadable(@"  ", @"1.2.3") &&
+        !LCUpdaterDirectIPAActualIdentityReadable(
+            @"com.example.app", @""),
+        @"direct IPA actual identity must be readable");
+    failures += LCCheck(
+        [LCUpdaterDirectIPASourceKey isEqualToString:@"direct-link"],
+        @"direct IPA source key is not a bindable source");
+    // Marker recognition is exact: only the stamped key
+    // routes an archive/record down the direct-link path.
+    failures += LCCheck(
+        LCUpdaterIsDirectLinkSourceKey(@"direct-link") &&
+        !LCUpdaterIsDirectLinkSourceKey(nil) &&
+        !LCUpdaterIsDirectLinkSourceKey(@"") &&
+        !LCUpdaterIsDirectLinkSourceKey(@"Direct-Link") &&
+        !LCUpdaterIsDirectLinkSourceKey(@" direct-link ") &&
+        !LCUpdaterIsDirectLinkSourceKey(
+            @"https://source.example/apps.json") &&
+        !LCUpdaterIsDirectLinkSourceKey(@"gh:owner/repo") &&
+        !LCUpdaterIsDirectLinkSourceKey(
+            @"https://source.example/direct-link.json"),
+        @"direct-link marker recognition is exact");
+    // Downloads reinstall / reconstructed outcome handoff:
+    // actual version/build, no source/asset key (no alias);
+    // a real source keeps its declared facts (NO, outs nil).
+    {
+        NSString *targetVersion = @"sentinel";
+        NSString *targetBuild = @"sentinel";
+        NSString *handoffSource = @"sentinel";
+        NSString *handoffAsset = @"sentinel";
+        BOOL direct = LCUpdaterDirectLinkArchiveFacts(
+            @"direct-link", @"2.0.1", @"77",
+            &targetVersion, &targetBuild,
+            &handoffSource, &handoffAsset);
+        failures += LCCheck(
+            direct &&
+            [targetVersion isEqualToString:@"2.0.1"] &&
+            [targetBuild isEqualToString:@"77"] &&
+            handoffSource == nil && handoffAsset == nil,
+            @"direct-link archive handoff: actual version, "
+            @"empty source/asset, no alias");
+        targetVersion = @"sentinel";
+        targetBuild = @"sentinel";
+        handoffSource = @"sentinel";
+        handoffAsset = @"sentinel";
+        BOOL source = LCUpdaterDirectLinkArchiveFacts(
+            @"https://source.example/apps.json", @"2.0.1", @"77",
+            &targetVersion, &targetBuild,
+            &handoffSource, &handoffAsset);
+        failures += LCCheck(
+            !source && targetVersion == nil &&
+            targetBuild == nil && handoffSource == nil &&
+            handoffAsset == nil &&
+            LCUpdaterDirectLinkArchiveFacts(
+                @"direct-link", nil, nil,
+                &targetVersion, &targetBuild,
+                &handoffSource, &handoffAsset) &&
+            targetVersion == nil && targetBuild == nil,
+            @"non-direct archive keeps declared handoff facts");
+    }
+    // Placeholder display: actual wins, the bare sentinel
+    // never shows, a file-name version may.
+    failures += LCCheck(
+        [LCUpdaterDirectLinkDisplayVersion(@"2.0.1", @"direct")
+            isEqualToString:@"2.0.1"] &&
+        LCUpdaterDirectLinkDisplayVersion(nil, @"direct") == nil &&
+        LCUpdaterDirectLinkDisplayVersion(@"", @"direct") == nil &&
+        [LCUpdaterDirectLinkDisplayVersion(nil, @"1.2 (45)")
+            isEqualToString:@"1.2 (45)"] &&
+        LCUpdaterDirectLinkDisplayVersion(nil, nil) == nil &&
+        LCUpdaterDirectLinkDisplayVersion(nil, @"") == nil,
+        @"direct-link display version hides the sentinel");
+
     return failures == 0 ? 0 : 1;
 }

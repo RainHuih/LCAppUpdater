@@ -268,6 +268,31 @@ CGFloat LCScaledValue(CGFloat value);
 /// download card). Rows are measured individually instead.
 CGFloat LCUpdaterStackContentHeight(UIStackView *stack, CGFloat width);
 CGFloat LCUpdaterStackFrameHeight(UIStackView *stack, CGFloat width);
+/// Natural (uncompressed) stack height for card detent
+/// fitting. A frame read alone cannot tell natural from
+/// compressed: when chromeHeight + frame height fills the
+/// view, the stack may be squeezed by its bottom ceiling
+/// (pre-measure frame too short, rotation into a taller
+/// width at the old detent, Dynamic Type growth), and
+/// caching that read locked the detent short (route-D
+/// M1). In that case only, the view frame is temporarily
+/// grown (on iOS <26 the origin also shifts up by the
+/// same amount: the ceiling anchors to the safe-area
+/// guide there, and height alone only inflates
+/// safeAreaInsets.bottom without moving the guide),
+/// layout forced, the stack re-read, and the frame
+/// restored before returning — no display frame sees the
+/// tall geometry. chromeHeight excludes safe-area top;
+/// the helper adds it (the stack top anchors there).
+/// *remeasuring guards the recursive
+/// viewDidLayoutSubviews the forced layout triggers; the
+/// caller owns the flag and must early-return its fitting
+/// section while it is set.
+CGFloat LCUpdaterStackNaturalHeight(UIViewController *controller,
+                                    UIStackView *stack,
+                                    CGFloat width,
+                                    CGFloat chromeHeight,
+                                    BOOL *remeasuring);
 void LCUpdaterLogDetentResolve(NSString *name, CGFloat height, CGFloat maximum);
 /// Bottom inset a card sheet must reserve below its buttons.
 /// iOS 26 page sheets float above the home indicator, yet the
@@ -1011,6 +1036,14 @@ void LCUpdaterDownloadThenInstallWithSourceIdentity(
     NSString * _Nonnull confirmTitle,
     LCUpdaterSourceDisplayIdentity * _Nullable sourceIdentity,
     NSURL * _Nullable iconURL, UIImage * _Nullable iconImage);
+/// Direct IPA link entry (batch 7): paste-link card, then the
+/// shared download-then-install flow with placeholder identity
+/// only in the archive slot; confirm/handoff use the actual
+/// IPA identity and record no source alias.
+void LCUpdaterPresentDirectIPADownloadPrompt(
+    UIViewController * _Nonnull host);
+void LCUpdaterPresentDirectIPADownload(
+    UIViewController * _Nonnull host, NSURL * _Nonnull url);
 @interface LCUpdaterExpandedHitButton : UIButton
 @end
 

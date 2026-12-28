@@ -174,6 +174,331 @@ LCUpdaterEvaluateRawArchiveDownloadURL(id rawValue,
     return LCUpdaterEvaluateArchiveDownloadURL(url, sourceURL, sourceIsGitHub);
 }
 
+NSString * const LCUpdaterDirectIPASourceKey = @"direct-link";
+
+BOOL LCUpdaterDirectIPAURLLooksLikeIPA(NSURL *url) {
+    if (![url isKindOfClass:[NSURL class]]) {
+        return NO;
+    }
+    // Path only: query/fragment never change the file type,
+    // and a signed link keeps its .ipa/.tipa path. Scheme is
+    // judged by the download policy, not here, so a
+    // file://…/app.ipa pasted into Tweaks routes to the
+    // direct flow and gets its refusal, not a tweak error.
+    NSString *path = url.path.lowercaseString ?: @"";
+    return [path hasSuffix:@".ipa"] || [path hasSuffix:@".tipa"];
+}
+
+LCUpdaterDownloadURLPolicyResult *
+LCUpdaterEvaluateDirectIPADownloadURL(NSURL *url) {
+    // Scheme gate first: with the link as its own source
+    // context, a file:// link would otherwise satisfy the
+    // local-file-source rule and read the device filesystem.
+    // A pasted direct link is http/https only.
+    NSString *scheme = [url isKindOfClass:[NSURL class]]
+        ? url.scheme.lowercaseString : nil;
+    if (scheme.length &&
+        ![scheme isEqualToString:@"http"] &&
+        ![scheme isEqualToString:@"https"]) {
+        return LCUpdaterDownloadPolicyResult(
+            [scheme isEqualToString:@"file"]
+                ? LCUpdaterDownloadURLDecisionLocalFileNotAllowed
+                : LCUpdaterDownloadURLDecisionUnsupportedScheme,
+            url.absoluteURL, @"direct-link-scheme-not-allowed");
+    }
+    // The pasted link is its own source context: public http
+    // upgrades to https, LAN http passes the same-origin
+    // exemption — exactly the source-download rules, no
+    // second stricter gate.
+    return LCUpdaterEvaluateArchiveDownloadURL(url, url, NO);
+}
+
+/// Truncate without splitting a composed character sequence.
+static NSString *LCUpdaterDirectIPATruncated(NSString *text,
+                                             NSUInteger limit) {
+    if (text.length <= limit) {
+        return text;
+    }
+    NSRange range = [text rangeOfComposedCharacterSequencesForRange:
+        NSMakeRange(0, limit)];
+    return [text substringWithRange:range];
+}
+
+/// One version token: v?digits(.digits){1,3} with optional
+/// -/+/. alphanumeric tail segments ("1.2.3-beta.1"), plus an
+/// optional trailing _build / (build) digit group, returned
+/// in archive form "1.2.3 (45)". Nil when not version-like.
+/// A bare number ("App_2") is a name, not a version.
+static NSString *LCUpdaterDirectIPAVersionToken(NSString *token) {
+    NSString *text = [token stringByTrimmingCharactersInSet:
+        [NSCharacterSet whitespaceCharacterSet]];
+    if (text.length > 1 &&
+        ([text hasPrefix:@"v"] || [text hasPrefix:@"V"]) &&
+        [text characterAtIndex:1] >= '0' &&
+        [text characterAtIndex:1] <= '9') {
+        text = [text substringFromIndex:1];
+    }
+    NSString *build = nil;
+    if ([text hasSuffix:@")"]) {
+        NSRange open = [text rangeOfString:@"("
+                                   options:NSBackwardsSearch];
+        if (open.location == NSNotFound || open.location == 0) {
+            return nil;
+        }
+        build = [text substringWithRange:NSMakeRange(
+            open.location + 1,
+            text.length - open.location - 2)];
+        text = [[text substringToIndex:open.location]
+            stringByTrimmingCharactersInSet:
+                [NSCharacterSet whitespaceCharacterSet]];
+    } else {
+        NSRange underscore = [text rangeOfString:@"_"
+                                         options:NSBackwardsSearch];
+        if (underscore.location != NSNotFound &&
+            underscore.location > 0) {
+            NSString *tail =
+                [text substringFromIndex:underscore.location + 1];
+            NSCharacterSet *digits =
+                [NSCharacterSet decimalDigitCharacterSet];
+            if (tail.length &&
+                [tail rangeOfCharacterFromSet:digits.invertedSet]
+                        .location == NSNotFound) {
+                build = tail;
+                text = [text substringToIndex:underscore.location];
+            }
+        }
+    }
+    if (build.length) {
+        NSCharacterSet *digits =
+            [NSCharacterSet decimalDigitCharacterSet];
+        if ([build rangeOfCharacterFromSet:digits.invertedSet]
+                .location != NSNotFound) {
+            return nil;
+        }
+    }
+    // Core: 2-4 dot-separated numeric groups.
+    NSUInteger i = 0;
+    NSUInteger groups = 0;
+    while (i < text.length) {
+        NSUInteger start = i;
+        while (i < text.length &&
+               [text characterAtIndex:i] >= '0' &&
+               [text characterAtIndex:i] <= '9') {
+            i++;
+        }
+        if (i == start) {
+            return nil;
+        }
+        groups++;
+        if (i < text.length && [text characterAtIndex:i] == '.') {
+            // A dot only continues the core when a digit
+            // follows; "1.2.beta" leaves ".beta" to the tail.
+            if (i + 1 < text.length &&
+                [text characterAtIndex:i + 1] >= '0' &&
+                [text characterAtIndex:i + 1] <= '9' &&
+                groups < 4) {
+                i++;
+                continue;
+            }
+        }
+        break;
+    }
+    if (groups < 2) {
+        return nil;
+    }
+    NSString *core = [text substringToIndex:i];
+    NSString *tail = [text substringFromIndex:i];
+    if (tail.length) {
+        // Tail segments: [-+.][0-9A-Za-z]+ repeated.
+        NSUInteger j = 0;
+        while (j < tail.length) {
+            unichar sep = [tail characterAtIndex:j];
+            if (sep != '-' && sep != '+' && sep != '.') {
+                return nil;
+            }
+            j++;
+            NSUInteger start = j;
+            while (j < tail.length) {
+                unichar c = [tail characterAtIndex:j];
+                BOOL alnum = (c >= '0' && c <= '9') ||
+                    (c >= 'a' && c <= 'z') ||
+                    (c >= 'A' && c <= 'Z');
+                if (!alnum) { break; }
+                j++;
+            }
+            if (j == start) {
+                return nil;
+            }
+        }
+    }
+    NSString *version = [core stringByAppendingString:tail];
+    if (build.length) {
+        version = [NSString stringWithFormat:@"%@ (%@)",
+                   version, build];
+    }
+    // Over-long digit soup is a name, not a version; never
+    // truncate into a different-looking placeholder.
+    return version.length <= 64 ? version : nil;
+}
+
+/// Split a direct-link file name into (app name, placeholder
+/// version). The version is the first separator-led suffix
+/// that parses as a version token, so "App-2-Factor_1.0"
+/// keeps its name and takes 1.0. Either side may be nil.
+static void LCUpdaterDirectIPASplitFileName(NSURL *url,
+                                           NSString **outAppName,
+                                           NSString **outVersion) {
+    NSString *base = @"";
+    if ([url isKindOfClass:[NSURL class]]) {
+        // lastPathComponent is percent-decoded; query and
+        // fragment are not part of it.
+        base = url.lastPathComponent ?: @"";
+        NSString *lower = base.lowercaseString;
+        if ([lower hasSuffix:@".ipa"] ||
+            [lower hasSuffix:@".tipa"]) {
+            base = [base stringByDeletingPathExtension];
+        }
+    }
+    base = [base stringByTrimmingCharactersInSet:
+        [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSString *appName = nil;
+    NSString *version = nil;
+    if (base.length) {
+        // Whole name is a version ("1.2.3.ipa"): no app name.
+        version = LCUpdaterDirectIPAVersionToken(base);
+        if (!version) {
+            NSCharacterSet *separators =
+                [NSCharacterSet characterSetWithCharactersInString:
+                    @"_ -"];
+            for (NSUInteger i = 1; i + 1 < base.length; i++) {
+                if (![separators characterIsMember:
+                        [base characterAtIndex:i]]) {
+                    continue;
+                }
+                NSString *candidate =
+                    [base substringFromIndex:i + 1];
+                NSString *parsed =
+                    LCUpdaterDirectIPAVersionToken(candidate);
+                if (parsed) {
+                    appName = [base substringToIndex:i];
+                    version = parsed;
+                    break;
+                }
+            }
+            if (!appName) {
+                appName = base;
+            }
+        }
+    }
+    if (appName.length) {
+        // "My_App" reads as "My App"; collapse the spacing
+        // the separators left behind.
+        appName = [appName stringByReplacingOccurrencesOfString:@"_"
+                                                     withString:@" "];
+        NSArray<NSString *> *words = [appName
+            componentsSeparatedByCharactersInSet:
+                [NSCharacterSet whitespaceCharacterSet]];
+        NSMutableArray<NSString *> *kept = [NSMutableArray array];
+        for (NSString *word in words) {
+            if (word.length) { [kept addObject:word]; }
+        }
+        appName = [kept componentsJoinedByString:@" "];
+        appName = [appName stringByTrimmingCharactersInSet:
+            [NSCharacterSet characterSetWithCharactersInString:
+                @" .-"]];
+        // A purely numeric/punctuated name ("123", "(2)")
+        // names nothing; fall back to host/IPA upstream.
+        NSCharacterSet *letters =
+            [NSCharacterSet letterCharacterSet];
+        if ([appName rangeOfCharacterFromSet:letters].location ==
+            NSNotFound) {
+            appName = nil;
+        }
+    }
+    if (outAppName) {
+        *outAppName = appName.length
+            ? LCUpdaterDirectIPATruncated(appName, 128) : nil;
+    }
+    if (outVersion) {
+        *outVersion = version;
+    }
+}
+
+NSString *LCUpdaterDirectIPAAppNameForURL(NSURL *url) {
+    NSString *appName = nil;
+    LCUpdaterDirectIPASplitFileName(url, &appName, NULL);
+    if (appName.length) {
+        return appName;
+    }
+    NSString *host = [url isKindOfClass:[NSURL class]]
+        ? url.host : nil;
+    return host.length ? host : @"IPA";
+}
+
+NSString *LCUpdaterDirectIPAPlaceholderVersionForURL(NSURL *url) {
+    NSString *version = nil;
+    LCUpdaterDirectIPASplitFileName(url, NULL, &version);
+    return version.length ? version : @"direct";
+}
+
+BOOL LCUpdaterDirectIPAActualIdentityReadable(
+    NSString *bundleIdentifier, NSString *version) {
+    NSCharacterSet *space =
+        [NSCharacterSet whitespaceAndNewlineCharacterSet];
+    return [bundleIdentifier isKindOfClass:[NSString class]] &&
+        [bundleIdentifier stringByTrimmingCharactersInSet:space]
+            .length > 0 &&
+        [version isKindOfClass:[NSString class]] &&
+        [version stringByTrimmingCharactersInSet:space].length > 0;
+}
+
+BOOL LCUpdaterIsDirectLinkSourceKey(NSString *sourceKey) {
+    return [sourceKey isKindOfClass:[NSString class]] &&
+        [sourceKey isEqualToString:LCUpdaterDirectIPASourceKey];
+}
+
+BOOL LCUpdaterDirectLinkArchiveFacts(
+    NSString *sourceKey, NSString *actualVersion,
+    NSString *actualBuild, NSString **outTargetVersion,
+    NSString **outTargetBuild, NSString **outSourceKey,
+    NSString **outAssetKey) {
+    if (outTargetVersion) { *outTargetVersion = nil; }
+    if (outTargetBuild) { *outTargetBuild = nil; }
+    if (outSourceKey) { *outSourceKey = nil; }
+    if (outAssetKey) { *outAssetKey = nil; }
+    if (!LCUpdaterIsDirectLinkSourceKey(sourceKey)) {
+        return NO;
+    }
+    if (outTargetVersion) {
+        *outTargetVersion =
+            [actualVersion isKindOfClass:[NSString class]] &&
+                    actualVersion.length
+                ? actualVersion : nil;
+    }
+    if (outTargetBuild) {
+        *outTargetBuild =
+            [actualBuild isKindOfClass:[NSString class]] &&
+                    actualBuild.length
+                ? actualBuild : nil;
+    }
+    // Source/asset stay nil: no alias for a direct link.
+    return YES;
+}
+
+NSString *LCUpdaterDirectLinkDisplayVersion(
+    NSString *actualVersion, NSString *placeholderVersion) {
+    if ([actualVersion isKindOfClass:[NSString class]] &&
+        actualVersion.length) {
+        return actualVersion;
+    }
+    if (![placeholderVersion isKindOfClass:[NSString class]] ||
+        !placeholderVersion.length ||
+        [placeholderVersion isEqualToString:@"direct"]) {
+        return nil;
+    }
+    return placeholderVersion;
+}
+
 /// Lowercase alphanumeric-only form of a query item name, so
 /// access_token / accessToken / X-Amz-Signature compare alike.
 static NSString *LCUpdaterCredentialNameNormalized(NSString *name) {
@@ -853,10 +1178,15 @@ static BOOL LCUpdaterURLHostResolvesOnlyPublicUncached(NSURL *url) {
 /// behind it. Resolve on a global queue with a 3 s budget —
 /// timeout fails closed; the abandoned resolver thread is
 /// bounded by the system resolver and its result discarded.
-/// Verdicts cache per host for 60 s (cap 128 hosts), so
-/// chunk/redirect re-checks of one host resolve once. The
-/// cache never widens the verdict: it stores the exact
-/// fail-closed result of the uncached check.
+/// Verdicts cache per host (cap 128 hosts) so chunk/redirect
+/// re-checks of one host resolve once, but only briefly:
+/// the check and the connection are separate resolutions
+/// (TOCTOU), and a long-lived positive verdict widens the
+/// rebinding window (route-A part2 m1). Positive verdicts
+/// hold 15 s, negative 5 s (a transient resolver failure
+/// must not park downloads). The cache never widens the
+/// verdict: it stores the exact fail-closed result of the
+/// uncached check.
 BOOL LCUpdaterURLHostResolvesOnlyPublic(NSURL *url) {
     // Synchronous 3 s budget below: callers are redirect
     // delegates (delegateQueue:nil) and the download
@@ -886,10 +1216,13 @@ BOOL LCUpdaterURLHostResolvesOnlyPublic(NSURL *url) {
     NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
     [cacheLock lock];
     NSArray *hit = cache[cacheKey];
-    if (hit && now - [hit[1] doubleValue] < 60) {
+    if (hit) {
         BOOL verdict = [hit[0] boolValue];
-        [cacheLock unlock];
-        return verdict;
+        NSTimeInterval ttl = verdict ? 15 : 5;
+        if (now - [hit[1] doubleValue] < ttl) {
+            [cacheLock unlock];
+            return verdict;
+        }
     }
     [cacheLock unlock];
     // Locked heap box, not __block: on timeout the caller

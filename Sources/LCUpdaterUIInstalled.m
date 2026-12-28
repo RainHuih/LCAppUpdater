@@ -5,6 +5,31 @@
 
 #pragma mark - Installed tab
 
+/// Description collapse is by rendered lines, not
+/// characters (Versions parity): >500 characters that fit
+/// in 6 lines showed a Show More that changed nothing,
+/// and <=500 characters of short lines displayed in
+/// full. Plain-text measure at the cell font; markdown
+/// styling shifts it by a line at most. Width <= 0 (not
+/// laid out yet) keeps the old character fallback.
+static BOOL LCDescriptionExceedsCollapsedLines(
+    NSString *text, CGFloat width) {
+    if (!text.length) {
+        return NO;
+    }
+    if (width < 1.0) {
+        return text.length > 500;
+    }
+    UIFont *font = LCScaledFont(14, UIFontWeightRegular);
+    CGRect rect = [text boundingRectWithSize:
+        CGSizeMake(width, CGFLOAT_MAX)
+        options:NSStringDrawingUsesLineFragmentOrigin |
+                NSStringDrawingUsesFontLeading
+        attributes:@{NSFontAttributeName: font}
+        context:nil];
+    return ceil(CGRectGetHeight(rect) / font.lineHeight) > 6;
+}
+
 static BOOL LCUpdaterStringContainsQuery(NSString *value, NSString *query) {
     if (query.length == 0) {
         return YES;
@@ -197,7 +222,7 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
             (match.hasUpdate ? 4 : 0) |
             (match.ignored ? 8 : 0) |
             (match.bound ? 16 : 0) |
-            (installed.icon != nil ? 32 : 0) |
+            (installed.hasIcon ? 32 : 0) |
             (source.latestVersion.prerelease ? 64 : 0));
         hash = LCUpdaterMixString(hash, source.name);
         hash = LCUpdaterMixString(hash,
@@ -256,6 +281,7 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
     NSUInteger _warningToastGeneration;
     NSUInteger _warningToastOffWindowRetries;
     UIButton *_filterMenuButton;
+    UIButton *_directDownloadButton;
     LCUpdaterSortLayoutControl *_sortLayoutControl;
     UITableView *_tableView;
     UICollectionView *_collectionView;
@@ -324,6 +350,12 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
     // instead of per cell (string format + defaults read).
     NSString *_cachedRowModelStamp;
     BOOL _rowModelStampDirty;
+    /// Language the chrome was last rendered in (Browse
+    /// parity): a backup-restore/Gist change while covered
+    /// must repaint title/menus/search and visible rows,
+    /// not just dirty the row-model stamp (visible cells
+    /// kept the old language, scrolled-in rows the new).
+    NSString *_chromeLanguageToken;
 }
 - (void)loadView {
     self.view = [[LCUpdaterExpandedHitRootView alloc] initWithFrame:UIScreen.mainScreen.bounds];
@@ -390,10 +422,16 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
     if (nativeEmbedded) {
         // No navigation bar in native mode (blank title row);
         // search + filter/sort controls share the header row.
+        UIButton *addButton = LCUpdaterMakeGroupedPlusButton(
+            LCLocalized(@"Download IPA from URL"));
+        _directDownloadButton = addButton;
+        [addButton addTarget:self
+                      action:@selector(directDownloadTapped)
+            forControlEvents:UIControlEventTouchUpInside];
         searchRow = [[UIStackView alloc]
             initWithArrangedSubviews:@[_searchBar,
                 LCUpdaterGroupedIconCapsule(@[_filterMenuButton,
-                    _sortLayoutControl])]];
+                    _sortLayoutControl, addButton])]];
         searchRow.axis = UILayoutConstraintAxisHorizontal;
         searchRow.alignment = UIStackViewAlignmentCenter;
         searchRow.spacing = 8;
@@ -426,7 +464,7 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
     UIStackView *topStack = [[UIStackView alloc]
         initWithArrangedSubviews:topRows];
     topStack.axis = UILayoutConstraintAxisVertical;
-    topStack.spacing = 3;
+    topStack.spacing = 4;
     topStack.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:topStack];
     _topCollapser = [[LCUpdaterTopBarCollapser alloc] initWithStack:topStack hostView:self.view
@@ -542,19 +580,101 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
                     }];
             }];
     }
+    _chromeLanguageToken = [self installedLanguageToken];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(snapshotArrived:) name:LCUpdaterSnapshotDidRefreshNotification object:nil];
     [[NSNotificationCenter defaultCenter] addObserver:self
                                              selector:@selector(contentSizeCategoryDidChange:)
                                                  name:UIContentSizeCategoryDidChangeNotification
                                                object:nil];
+    // Language changed while this page is visible
+    // (background Gist sync): viewWillAppear never runs,
+    // so chrome stayed stale until the next appear
+    // (batch5 MINOR-5, Browse sibling).
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(defaultsDidChange:)
+                                                 name:NSUserDefaultsDidChangeNotification
+                                               object:[NSUserDefaults standardUserDefaults]];
+}
+/// Defaults writes are frequent and may land off the
+/// main thread; hop to main, then only a visible page
+/// with a moved language token re-renders (covered
+/// pages keep the viewWillAppear path). Token updates
+/// before the refresh so a defaults write inside it
+/// cannot loop.
+- (void)defaultsDidChange:(__unused NSNotification *)note {
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf || !strongSelf.isViewLoaded ||
+            !strongSelf.view.window) {
+            return;
+        }
+        NSString *languageToken =
+            [strongSelf installedLanguageToken];
+        if (!strongSelf->_chromeLanguageToken ||
+            [languageToken isEqualToString:
+                strongSelf->_chromeLanguageToken]) {
+            return;
+        }
+        strongSelf->_chromeLanguageToken = languageToken;
+        [strongSelf refreshLocalizedChrome];
+    });
+}
+- (NSString *)installedLanguageToken {
+    return [NSString stringWithFormat:@"%@|%@",
+        [[NSUserDefaults standardUserDefaults]
+            stringForKey:LCUpdaterLanguageDefaultsKey] ?: @"",
+        LCUpdaterUILocale().localeIdentifier ?: @""];
+}
+/// Re-render localized chrome after a language change
+/// that did not rebuild the page (backup restore / Gist
+/// sync while covered). Visible rows repaint through
+/// reloadContent: the content metrics key carries the
+/// language, so the content hash moves and the visible
+/// surface reloads instead of mixing old visible cells
+/// with new-language scrolled-in rows.
+- (void)refreshLocalizedChrome {
+    BOOL nativeEmbedded = LCUpdaterIsNativeEmbedded(self);
+    self.title = nativeEmbedded
+        ? nil : LCLocalized(@"Installed");
+    if (!nativeEmbedded) {
+        self.navigationItem.leftBarButtonItem =
+            LCSymbolBarItem(@"xmark", LCLocalized(@"Close"),
+                            self, @selector(close));
+    }
+    [self refreshNavigationButtons];
+    _filterMenuButton.accessibilityLabel =
+        LCLocalized(@"Filter and Sort");
+    _filterMenuButton.accessibilityHint =
+        LCLocalized(@"Opens filter and sort options");
+    _directDownloadButton.accessibilityLabel =
+        LCLocalized(@"Download IPA from URL");
+    _searchBar.placeholder =
+        LCLocalized(@"Search apps, bundle IDs, or sources");
+    @try {
+        [_searchBar setValue:LCLocalized(@"Cancel")
+                      forKey:@"cancelButtonText"];
+    } @catch (__unused NSException *exception) {
+    }
+    [self refreshFilterMenu];
+    [self refreshControlMenus];
+    [self refreshWarningHeader];
+    [self reloadContent];
 }
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     _rowModelStampDirty = YES;
     LCUpdaterSyncRootNavigationBar(self, YES, animated);
     [_topCollapser expandAnimated:NO];
+    NSString *languageToken = [self installedLanguageToken];
+    BOOL languageChanged = _chromeLanguageToken &&
+        ![languageToken isEqualToString:_chromeLanguageToken];
+    if (languageChanged) {
+        _chromeLanguageToken = languageToken;
+    }
     LCUpdaterBrowseLayout layout = LCUpdaterLoadBrowseLayout(_preferenceStorage);
-    if (layout != _layout) {
+    BOOL layoutChanged = layout != _layout;
+    if (layoutChanged) {
         // Layout changed on Browse while this page was
         // covered. reloadContent swaps the surface
         // synchronously (no async compute here, unlike
@@ -582,6 +702,9 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
                 [_collectionView layoutIfNeeded];
             }
         }];
+    }
+    if (languageChanged) {
+        [self refreshLocalizedChrome];
     }
     [self ensureContentLoaded];
 }
@@ -1330,7 +1453,10 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
         if (checked >= 32) {
             break;
         }
-        if (checked > 0 && (checked & 7) == 0 &&
+        // Per item, not every 8th: warming a row/grid model
+        // (resolution + strings) costs far more than the
+        // icon check this loop used to do alone.
+        if (checked > 0 &&
             [NSDate timeIntervalSinceReferenceDate] >= deadline) {
             break;
         }
@@ -1339,9 +1465,28 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
             : (indexPath.item >= 0 &&
                indexPath.item < (NSInteger)_items.count
                    ? _items[(NSUInteger)indexPath.item] : nil);
-        NSURL *iconURL = [item isKindOfClass:[LCAppUpdateMatch class]]
-            ? ((LCAppUpdateMatch *)item).sourceApp.iconURL : nil;
-        if (iconURL &&
+        if (!item) {
+            continue;
+        }
+        // Warm the model cellForRow/cellForItem would build
+        // in the display frame (Browse prefetch parity):
+        // first-pass fast scroll built every row model on
+        // the frame it appeared.
+        LCInstalledApp *installed = [self installedOfItem:item];
+        LCAppUpdateMatch *match =
+            [item isKindOfClass:[LCAppUpdateMatch class]]
+                ? item : nil;
+        if (isTable) {
+            [self rowModelForItem:item
+                        installed:installed
+                            match:match];
+        } else {
+            [self gridModelForItem:item
+                         installed:installed
+                             match:match];
+        }
+        NSURL *iconURL = match.sourceApp.iconURL;
+        if (iconURL && !installed.hasIcon &&
             ![[LCUpdaterIconLoader sharedLoader]
                 cachedIconForURL:iconURL]) {
             [[LCUpdaterIconLoader sharedLoader]
@@ -1811,6 +1956,12 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
         [items addObject:
             LCSymbolBarItem(@"arrow.clockwise", LCLocalized(@"Refresh"), self,
                             @selector(manualRefresh))];
+        // Direct IPA link entry, straight to the paste card
+        // (no menu: Add Source belongs on Browse).
+        [items addObject:
+            LCSymbolBarItem(@"plus",
+                            LCLocalized(@"Download IPA from URL"),
+                            self, @selector(directDownloadTapped))];
     }
     if (_filter == LCUpdaterInstalledFilterUnmatched) {
         UIBarButtonItem *autoLink = [[UIBarButtonItem alloc]
@@ -1822,6 +1973,9 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
         [items addObject:autoLink];
     }
     self.navigationItem.rightBarButtonItems = items;
+}
+- (void)directDownloadTapped {
+    LCUpdaterPresentDirectIPADownloadPrompt(self);
 }
 
 /// Batch auto-link, effective for unmatched apps: the matcher
@@ -2693,7 +2847,13 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
                                   : LCLocalized(@"Manage"),
         @"actionStyle": @(canUpdate ? LCPillStylePrimary
                                     : LCPillStyleNeutral),
-        @"beta": @(match.sourceApp.latestVersion.prerelease),
+        // Same Beta rule as Browse: the resolution target
+        // or the latest version being a prerelease. Latest-
+        // only hid the badge when the target was beta but
+        // a newer stable existed (and vice versa Browse
+        // showed it).
+        @"beta": @(targetVersion.prerelease ||
+                   match.sourceApp.latestVersion.prerelease),
         @"canUpdate": @(canUpdate),
         @"accessibilityLabel":
             [accessibleParts componentsJoinedByString:@", "],
@@ -3171,6 +3331,18 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
     NSString *_descriptionCacheCategory;
     NSAttributedString *_descriptionCacheAttributed;
     NSString *_descriptionCacheBounded;
+    /// Description collapse (Versions parity): long
+    /// descriptions fold to 6 lines + Show More/Less
+    /// instead of pushing Info/Danger sections a full
+    /// 20k-character cell away. Long verdict cached by
+    /// text identity + width + category (numberOfRows
+    /// asks repeatedly; measuring 20k chars per ask was
+    /// the cost the cache exists to avoid).
+    BOOL _descriptionExpanded;
+    NSString *_descriptionLongCacheText;
+    CGFloat _descriptionLongCacheWidth;
+    NSString *_descriptionLongCacheCategory;
+    BOOL _descriptionLongCacheValue;
 }
 
 - (instancetype)initWithApp:(LCInstalledApp *)app match:(LCAppUpdateMatch *)match {
@@ -3228,6 +3400,11 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    // Title was set once in viewDidLoad; a language change
+    // while covered (restore/sync) left it stale. The
+    // apply signature already carries the language, so
+    // rows/header repaint through the normal apply.
+    self.title = LCLocalized(@"Manage");
     _viewAppeared = NO;
     [self logManageTiming:@"viewWillAppear"];
     if (!_hasAppearedOnce && _hasPainted) {
@@ -3609,8 +3786,9 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
             case LCUpdaterManageSectionSource:
                 rows = (NSInteger)[self sourceRows].count; break;
             case LCUpdaterManageSectionDescription:
-                rows = 1 + (_descriptionTranslator.showsToggle
-                                ? 1 : 0); break;
+                rows = 1 + ([self descriptionIsLong] ? 1 : 0)
+                    + (_descriptionTranslator.showsToggle
+                           ? 1 : 0); break;
             case LCUpdaterManageSectionInfo:
             case LCUpdaterManageSectionDanger:
             default:
@@ -3853,6 +4031,26 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
         _sections[(NSUInteger)section].integerValue;
 }
 
+- (BOOL)descriptionIsLong {
+    NSString *text = _descriptionTranslator.displayDescription;
+    // Card inset 20/side + cell text margin 16/side.
+    CGFloat width = self.tableView.bounds.size.width - 72;
+    NSString *category = UIApplication.sharedApplication
+        .preferredContentSizeCategory ?: @"";
+    if (_descriptionLongCacheText == text &&
+        fabs(_descriptionLongCacheWidth - width) < 0.5 &&
+        [_descriptionLongCacheCategory
+            isEqualToString:category]) {
+        return _descriptionLongCacheValue;
+    }
+    _descriptionLongCacheText = text;
+    _descriptionLongCacheWidth = width;
+    _descriptionLongCacheCategory = category;
+    _descriptionLongCacheValue =
+        LCDescriptionExceedsCollapsedLines(text, width);
+    return _descriptionLongCacheValue;
+}
+
 - (LCSourceVersion *)updateVersion {
     if (!_match) {
         return nil;
@@ -4025,7 +4223,8 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
         case LCUpdaterManageSectionSource:
             return (NSInteger)[self sourceRows].count;
         case LCUpdaterManageSectionDescription:
-            return 1 + (_descriptionTranslator.showsToggle ? 1 : 0);
+            return 1 + ([self descriptionIsLong] ? 1 : 0)
+                + (_descriptionTranslator.showsToggle ? 1 : 0);
         case LCUpdaterManageSectionInfo:
         case LCUpdaterManageSectionDanger:
             return 1;
@@ -4347,6 +4546,26 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
                                             row:(LCUpdaterManageSourceRow)rows[(NSUInteger)indexPath.row].integerValue];
         }
         case LCUpdaterManageSectionDescription: {
+            if (indexPath.row == 1 && [self descriptionIsLong]) {
+                // Show More/Less under the collapsed
+                // description (Versions parity).
+                UITableViewCell *toggle = [tableView dequeueReusableCellWithIdentifier:@"manage-description-expand"];
+                if (!toggle) {
+                    toggle = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault
+                                                    reuseIdentifier:@"manage-description-expand"];
+                }
+                toggle.selectionStyle = UITableViewCellSelectionStyleDefault;
+                toggle.textLabel.numberOfLines = 1;
+                toggle.textLabel.font = LCScaledFont(15, UIFontWeightRegular);
+                toggle.textLabel.textColor = [UIColor systemBlueColor];
+                toggle.textLabel.adjustsFontForContentSizeCategory = YES;
+                toggle.textLabel.text = LCLocalized(
+                    _descriptionExpanded ? @"Show Less" : @"Show More");
+                toggle.detailTextLabel.text = nil;
+                toggle.imageView.image = nil;
+                toggle.accessoryType = UITableViewCellAccessoryNone;
+                return toggle;
+            }
             if (indexPath.row > 0) {
                 UITableViewCell *toggle = [tableView dequeueReusableCellWithIdentifier:@"manage-description-translate"];
                 if (!toggle) {
@@ -4370,7 +4589,11 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
                                               reuseIdentifier:@"manage-description"];
             }
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
-            cell.textLabel.numberOfLines = 0;
+            cell.textLabel.numberOfLines =
+                (!_descriptionExpanded && [self descriptionIsLong])
+                    ? 6 : 0;
+            cell.textLabel.lineBreakMode =
+                NSLineBreakByTruncatingTail;
             cell.textLabel.font = LCScaledFont(14, UIFontWeightRegular);
             cell.textLabel.textColor = [UIColor labelColor];
             cell.textLabel.adjustsFontForContentSizeCategory = YES;
@@ -4559,6 +4782,12 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
             return;
         }
         case LCUpdaterManageSectionDescription:
+            if (indexPath.row == 1 && [self descriptionIsLong]) {
+                _descriptionExpanded = !_descriptionExpanded;
+                [self scheduleCoalescedReloadData:YES
+                                         header:NO];
+                return;
+            }
             if (indexPath.row > 0) {
                 __weak typeof(self) weakSelf = self;
                 [_descriptionTranslator toggleFromHost:self reload:^{
@@ -5214,6 +5443,10 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
     }
 }
 - (void)reloadEntries {
+    // Title set once in viewDidLoad goes stale on a
+    // covered language change; rows/right button already
+    // re-derive below under the language gate.
+    self.title = LCLocalized(@"Ignored Apps");
     NSDictionary<NSString *, NSDictionary *> *entries =
         [[LCUpdaterService sharedService] ignoredApps];
     NSString *language = [NSString stringWithFormat:@"%@|%@",
@@ -5367,6 +5600,7 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
     }
 }
 - (void)reloadEntries {
+    self.title = LCLocalized(@"Followed Apps");
     NSDictionary<NSString *, NSDictionary *> *entries =
         [[LCUpdaterService sharedService] followedApps];
     NSString *language = [NSString stringWithFormat:@"%@|%@",

@@ -185,5 +185,86 @@ FOUNDATION_EXPORT BOOL LCUpdaterURLsShareOrigin(
 FOUNDATION_EXPORT BOOL LCUpdaterGitHubAssetURLAllowed(
     NSURL * _Nullable url);
 
+/// Direct IPA link entry (user-pasted URL, no source listing):
+/// the archive identity needs a non-empty app name + version
+/// before the download starts, but the IPA's actual identity
+/// is only known afterwards. These pure helpers derive the
+/// placeholder pair from the file name; the placeholder
+/// version lives in the archive identity/slot only — confirm,
+/// handoff and notifications use the actual IPA identity, and
+/// the handoff carries no source key, so no release alias is
+/// recorded for a direct link.
+FOUNDATION_EXPORT BOOL LCUpdaterDirectIPAURLLooksLikeIPA(
+    NSURL * _Nullable url);
+
+/// Archive-download policy for a direct link: the URL is its
+/// own source context, so a public http link upgrades to
+/// https (same as source downloads, never a cleartext
+/// fallback) and a LAN/localhost http link is allowed by the
+/// same-origin exemption. file/other schemes are refused.
+FOUNDATION_EXPORT LCUpdaterDownloadURLPolicyResult *
+LCUpdaterEvaluateDirectIPADownloadURL(NSURL * _Nullable url);
+
+/// Display/identity app name from the file name
+/// ("My_App_1.2.3.ipa" -> "My App"); host, then "IPA", when
+/// the name carries nothing usable. Bounded length.
+FOUNDATION_EXPORT NSString *LCUpdaterDirectIPAAppNameForURL(
+    NSURL * _Nullable url);
+
+/// Placeholder identity version from the file name
+/// ("App_1.2.3_45.ipa" -> "1.2.3 (45)"), or "direct" when the
+/// name carries no version. Never a declared version.
+FOUNDATION_EXPORT NSString *
+LCUpdaterDirectIPAPlaceholderVersionForURL(NSURL * _Nullable url);
+
+/// A direct link declares nothing, so the downloaded IPA must
+/// prove itself: both actual bundle ID and version readable,
+/// or the install is refused (stricter than a source listing,
+/// where an unreadable IPA only warns).
+FOUNDATION_EXPORT BOOL LCUpdaterDirectIPAActualIdentityReadable(
+    NSString * _Nullable bundleIdentifier,
+    NSString * _Nullable version);
+
+/// Archive-index source key stamped on direct-link downloads.
+/// Deliberately not a bindable source identity (not http(s),
+/// not gh:): the manager would otherwise derive the download
+/// URL itself as the source key, and self-heal could bind the
+/// installed app to the IPA link as if it were a JSON source
+/// (recording a placeholder-version alias with it).
+FOUNDATION_EXPORT NSString * const LCUpdaterDirectIPASourceKey;
+
+/// YES when a stored source key is exactly the direct-link
+/// marker (archive index / persisted outcome record). Exact
+/// match only: a real source key that merely contains the
+/// marker text is still a source.
+FOUNDATION_EXPORT BOOL LCUpdaterIsDirectLinkSourceKey(
+    NSString * _Nullable sourceKey);
+
+/// Handoff facts for a direct-link archive (Downloads
+/// reinstall, reconstructed outcome): YES when `sourceKey`
+/// is the marker, with target version/build set to the
+/// IPA's ACTUAL identity and source/asset keys cleared —
+/// the placeholder declared version must never ride the
+/// handoff, and with no source/asset key no release alias
+/// is recorded. NO for a real source (outs cleared, caller
+/// keeps its declared facts).
+FOUNDATION_EXPORT BOOL LCUpdaterDirectLinkArchiveFacts(
+    NSString * _Nullable sourceKey,
+    NSString * _Nullable actualVersion,
+    NSString * _Nullable actualBuild,
+    NSString * _Nullable * _Nullable outTargetVersion,
+    NSString * _Nullable * _Nullable outTargetBuild,
+    NSString * _Nullable * _Nullable outSourceKey,
+    NSString * _Nullable * _Nullable outAssetKey);
+
+/// Version text safe to show for a direct link before the
+/// actual identity is known: the actual version when read,
+/// else a file-name-derived placeholder, else nil — the
+/// bare "direct" sentinel is an identity slot filler, never
+/// a version to display on a progress card or notification.
+FOUNDATION_EXPORT NSString * _Nullable
+LCUpdaterDirectLinkDisplayVersion(
+    NSString * _Nullable actualVersion,
+    NSString * _Nullable placeholderVersion);
 
 NS_ASSUME_NONNULL_END

@@ -4,6 +4,108 @@
 #import "LCUpdaterUIInternal.h"
 #import "LCUpdaterTweakMovePolicy.h"
 
+/// Manager import entry points (prepare/install deb,
+/// import local/dylib, replace) do their file IO —
+/// extraction, whole-file reads, copies, hashing —
+/// synchronously on the caller's queue and only bounce
+/// the completion to main (Tweaks.h thread contract).
+/// Every UI call site therefore starts them off-main;
+/// calling one from a main-queue completion froze the
+/// UI for the whole import (route-C M11).
+static void LCUpdaterDispatchImportWork(void (^work)(void)) {
+    dispatch_async(
+        dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+        work);
+}
+
+/// Interactive-dismiss resolution for a presented card /
+/// sheet whose caller holds state until an action runs:
+/// an iPad popover outside-tap (or a swipe-dismissed
+/// card) runs no UIAlertAction handler, so without this
+/// the caller's completion never fired and its queue /
+/// in-flight flag wedged for the page's life (route-C
+/// M10). Programmatic dismissal after an action does
+/// not call this; the caller's exactly-once guard
+/// covers any overlap.
+@interface LCUpdaterDismissResolver
+    : NSObject <UIAdaptivePresentationControllerDelegate,
+                UIPopoverPresentationControllerDelegate>
+@property (nonatomic, copy) void (^onDismiss)(void);
+/// Delegate replaced on the presentation controller:
+/// forwarded to, never silently dropped (the source
+/// editor sets itself as delegate in viewDidAppear).
+@property (nonatomic, weak) id<UIAdaptivePresentationControllerDelegate>
+    previousPresentationDelegate;
+@property (nonatomic, weak) id<UIPopoverPresentationControllerDelegate>
+    previousPopoverDelegate;
+@end
+@implementation LCUpdaterDismissResolver
+- (void)presentationControllerWillDismiss:
+    (UIPresentationController *)presentationController {
+    if ([self.previousPresentationDelegate respondsToSelector:
+            @selector(presentationControllerWillDismiss:)]) {
+        [self.previousPresentationDelegate
+            presentationControllerWillDismiss:presentationController];
+    }
+}
+- (void)presentationControllerDidDismiss:
+    (UIPresentationController *)presentationController {
+    if ([self.previousPresentationDelegate respondsToSelector:
+            @selector(presentationControllerDidDismiss:)]) {
+        [self.previousPresentationDelegate
+            presentationControllerDidDismiss:presentationController];
+    }
+    if (self.onDismiss) { self.onDismiss(); }
+}
+- (void)popoverPresentationControllerWillDismissPopover:
+    (UIPopoverPresentationController *)popoverController {
+    if ([self.previousPopoverDelegate respondsToSelector:
+            @selector(popoverPresentationControllerWillDismissPopover:)]) {
+        [self.previousPopoverDelegate
+            popoverPresentationControllerWillDismissPopover:
+                popoverController];
+    }
+}
+- (void)popoverPresentationControllerDidDismissPopover:
+    (UIPopoverPresentationController *)popoverController {
+    if ([self.previousPopoverDelegate respondsToSelector:
+            @selector(popoverPresentationControllerDidDismissPopover:)]) {
+        [self.previousPopoverDelegate
+            popoverPresentationControllerDidDismissPopover:
+                popoverController];
+    }
+    if (self.onDismiss) { self.onDismiss(); }
+}
+@end
+static void LCUpdaterResolveOnInteractiveDismiss(
+        UIViewController *controller, void (^onDismiss)(void)) {
+    if (!controller || !onDismiss) {
+        return;
+    }
+    LCUpdaterDismissResolver *resolver =
+        [[LCUpdaterDismissResolver alloc] init];
+    resolver.onDismiss = onDismiss;
+    static const void *kResolverKey = &kResolverKey;
+    objc_setAssociatedObject(controller, kResolverKey, resolver,
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    resolver.previousPresentationDelegate =
+        controller.presentationController.delegate;
+    controller.presentationController.delegate = resolver;
+    // An action sheet on iPad presents as a popover even
+    // though modalPresentationStyle stays Automatic, so
+    // test the presentation controller's class, not the
+    // style, before wiring the popover delegate.
+    if ([controller.presentationController
+            isKindOfClass:[UIPopoverPresentationController class]] ||
+        controller.modalPresentationStyle ==
+            UIModalPresentationPopover) {
+        resolver.previousPopoverDelegate =
+            controller.popoverPresentationController.delegate;
+        controller.popoverPresentationController.delegate =
+            resolver;
+    }
+}
+
 /// Our own copy inside UIAddOns (new LC load location).
 /// Only this copy may be disabled/deleted from here,
 /// after a confirmation: the Update tab disappears on
@@ -305,7 +407,7 @@ static void LCUpdaterSetLabelColor(UILabel *label, UIColor *color) {
         [text setContentHuggingPriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
         UIStackView *right = [[UIStackView alloc] initWithArrangedSubviews:@[_actionButton, _enableSwitch]];
         right.axis = UILayoutConstraintAxisHorizontal;
-        right.spacing = 10.0;
+        right.spacing = 8.0;
         right.alignment = UIStackViewAlignmentCenter;
         right.translatesAutoresizingMaskIntoConstraints = NO;
         [self.contentView addSubview:text];
@@ -409,6 +511,8 @@ static void LCUpdaterSetLabelColor(UILabel *label, UIColor *color) {
     self.accessoryType = UITableViewCellAccessoryNone;
     self.accessibilityLabel = nil;
     self.accessibilityValue = nil;
+    self.actionButton.accessibilityLabel = nil;
+    self.actionButton.accessibilityHint = nil;
     self.enableSwitch.accessibilityLabel = nil;
 }
 @end
@@ -455,24 +559,33 @@ LCUpdaterRecommendedTweaks(void) {
     ];
 }
 
-/// Lowercase owner/repo set of recommended tweaks already
-/// installed. Identity is the saved GitHub binding, or —
-/// for copies installed outside the import flow, which
-/// carry no binding ("No update source") — an exact
-/// cleaned-name match with the repo name, unless the copy
-/// is bound to a different GitHub repo (another author's
-/// same-named file). Enabled state does not matter — a
-/// disabled copy is still installed (Hui 2026-12-27).
-static NSSet<NSString *> *LCUpdaterInstalledRecommendedRepos(
+/// Recommended install state, three ways (Hui device-
+/// confirmed same-name claim, restored): a GitHub-bound
+/// copy is Installed and locked; a same-named copy with
+/// no binding at all (manual install / self-build) also
+/// reads Installed — that is what Hui verified on device
+/// — but its pill stays tappable as the bind/replace
+/// entry, reaching the duplicate card that names the
+/// actual copy. Dropping the claim entirely (route-C
+/// m23) hid a present tweak; locking it (pre-m23) left
+/// no way through. Bound wins over claimed. Enabled
+/// state does not matter — a disabled copy is still
+/// installed (Hui 2026-12-27).
+/// Returns @{@"bound": NSSet, @"claimed": NSSet} of
+/// lowercase owner/repo.
+static NSDictionary<NSString *, NSSet<NSString *> *> *
+LCUpdaterRecommendedRepoStates(
     NSArray<LCUpdaterTweakItem *> *items) {
-    NSMutableSet<NSString *> *installed = [NSMutableSet set];
+    NSMutableSet<NSString *> *bound = [NSMutableSet set];
+    NSMutableSet<NSString *> *claimed = [NSMutableSet set];
     LCUpdaterTweakManager *manager = [LCUpdaterTweakManager sharedManager];
     for (NSDictionary<NSString *, NSString *> *entry in
          LCUpdaterRecommendedTweaks()) {
         NSString *repo = entry[@"repo"];
+        NSString *repoName = [repo lastPathComponent];
         for (LCUpdaterTweakItem *item in items) {
-            if (item.isFolder || item.isTweakLoader ||
-                item.isSelfPlugin) {
+            if (item.isFolder || item.isFramework ||
+                item.isTweakLoader || item.isSelfPlugin) {
                 continue;
             }
             LCUpdaterTweakSource *source =
@@ -482,23 +595,26 @@ static NSSet<NSString *> *LCUpdaterInstalledRecommendedRepos(
             BOOL githubBound =
                 [source.kind isEqualToString:@"github"] &&
                 source.repo.length;
-            BOOL bound = githubBound &&
-                [source.repo caseInsensitiveCompare:repo] == NSOrderedSame;
-            if (!bound && !source) { // any bound source blocks name guess
+            if (githubBound &&
+                [source.repo caseInsensitiveCompare:repo] ==
+                    NSOrderedSame) {
+                [bound addObject:repo.lowercaseString];
+                break;
+            }
+            if (!source) {
                 NSString *cleanedName = nil;
                 LCUpdaterTweakDisplayParts(item.displayName,
                                            &cleanedName, nil);
-                bound = cleanedName.length &&
-                    [cleanedName caseInsensitiveCompare:
-                        [repo lastPathComponent]] == NSOrderedSame;
-            }
-            if (bound) {
-                [installed addObject:repo.lowercaseString];
-                break;
+                if (cleanedName.length &&
+                    [cleanedName caseInsensitiveCompare:repoName] ==
+                        NSOrderedSame) {
+                    [claimed addObject:repo.lowercaseString];
+                }
             }
         }
     }
-    return installed;
+    [claimed minusSet:bound];
+    return @{@"bound": bound, @"claimed": claimed};
 }
 
 /// Long-press copy for a tweak's update source address (Hui
@@ -572,6 +688,28 @@ static void LCUpdaterPerformTweakMove(UIViewController *host,
         NSString *staleMessage = nil;
         NSString *root = manager.tweaksRootPath;
         NSFileManager *fm = [NSFileManager defaultManager];
+        // UIAddOns row is always offered, but the manager
+        // refuses a move into a missing folder and
+        // createFolderWithName: rejects the reserved name,
+        // so the row was a guaranteed "folder not found"
+        // on a fresh install (route-C m22; the install
+        // picker already creates it via the import).
+        // Create it here, only when absent: an existing
+        // file/symlink at that path still fails the stale
+        // check below instead of being followed.
+        if (root.length &&
+            [folder.lowercaseString isEqualToString:@"uiaddons"]) {
+            NSString *addOnsDir =
+                [root stringByAppendingPathComponent:@"UIAddOns"];
+            struct stat addOnsStat;
+            if (lstat(addOnsDir.fileSystemRepresentation,
+                      &addOnsStat) != 0) {
+                [fm createDirectoryAtPath:addOnsDir
+              withIntermediateDirectories:NO
+                               attributes:nil
+                                    error:nil];
+            }
+        }
         if (!root.length) {
             staleMessage = LCLocalized(@"Tweaks folder not found.");
         } else if (item.relativePath.length &&
@@ -678,19 +816,53 @@ static void LCUpdaterConfirmTweakMove(UIViewController *host,
     LCUpdaterPresentFromHost(host, alert);
 }
 
+/// Folder list + per-folder counts for the pickers,
+/// scanned off-main: scanRootItems + a scanFolderItems
+/// per folder ran synchronously on main at tap time
+/// (route-C M11 residual). Completion on main.
+static void LCUpdaterScanFoldersWithCounts(
+    void (^completion)(NSArray<LCUpdaterTweakItem *> *folders,
+                       NSDictionary<NSString *, NSNumber *> *counts)) {
+    dispatch_async(dispatch_get_global_queue(
+                       QOS_CLASS_USER_INITIATED, 0), ^{
+        LCUpdaterTweakManager *manager =
+            [LCUpdaterTweakManager sharedManager];
+        NSMutableArray<LCUpdaterTweakItem *> *folders =
+            [NSMutableArray array];
+        NSMutableDictionary<NSString *, NSNumber *> *counts =
+            [NSMutableDictionary dictionary];
+        for (LCUpdaterTweakItem *candidate in
+             [manager scanRootItems]) {
+            if (candidate.isFolder) {
+                [folders addObject:candidate];
+                counts[candidate.relativePath] = @(
+                    [manager scanFolderItems:
+                        candidate.relativePath].count);
+            }
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (completion) {
+                completion(folders, counts);
+            }
+        });
+    });
+}
+
 static void LCUpdaterPresentTweakMovePicker(UIViewController *host,
                                             LCUpdaterTweakItem *item,
                                             void (^onDone)(LCUpdaterTweakItem *)) {
     if (!host || !item || item.isFolder || item.isTweakLoader) {
         return;
     }
-    LCUpdaterTweakManager *manager = [LCUpdaterTweakManager sharedManager];
-    NSMutableArray<LCUpdaterTweakItem *> *folders = [NSMutableArray array];
-    for (LCUpdaterTweakItem *candidate in [manager scanRootItems]) {
-        if (candidate.isFolder) {
-            [folders addObject:candidate];
-        }
+    __weak UIViewController *weakHost = host;
+    LCUpdaterScanFoldersWithCounts(
+        ^(NSArray<LCUpdaterTweakItem *> *folders,
+          NSDictionary<NSString *, NSNumber *> *counts) {
+    UIViewController *presenter = weakHost;
+    if (!presenter) {
+        return;
     }
+    LCUpdaterTweakManager *manager = [LCUpdaterTweakManager sharedManager];
     NSString *parent = [item.relativePath stringByDeletingLastPathComponent];
     UIAlertController *sheet = [UIAlertController
         alertControllerWithTitle:LCLocalized(@"Move to Folder")
@@ -704,7 +876,7 @@ static void LCUpdaterPresentTweakMovePicker(UIViewController *host,
                 ? [NSString stringWithFormat:@"✓ %@", title] : title
             style:UIAlertActionStyleDefault
             handler:^(__unused UIAlertAction *a) {
-                LCUpdaterConfirmTweakMove(host, item, folder, onDone);
+                LCUpdaterConfirmTweakMove(presenter, item, folder, onDone);
             }];
         action.enabled = !current;
         [sheet addAction:action];
@@ -720,20 +892,25 @@ static void LCUpdaterPresentTweakMovePicker(UIViewController *host,
     for (LCUpdaterTweakItem *folderItem in folders) {
         if ([folderItem.relativePath.lowercaseString
                 isEqualToString:@"uiaddons"] ||
-            LCUpdaterIsGlobalTweakFolderName(
-                folderItem.relativePath)) {
-            // UIAddOns is added separately below; global
-            // is the Global Tweaks row above, never a
-            // duplicate folder row.
+            (LCUpdaterHostTabAPIPresent() &&
+             LCUpdaterIsGlobalTweakFolderName(
+                folderItem.relativePath))) {
+            // UIAddOns is added separately below; on new
+            // LC global is the Global Tweaks row above,
+            // never a duplicate folder row. On old LC a
+            // plain "global" folder is an ordinary folder
+            // and must stay reachable (route-C m22; the
+            // install picker already lists it there).
             continue;
         }
         NSUInteger count =
-            [manager scanFolderItems:folderItem.relativePath].count;
+            counts[folderItem.relativePath].unsignedIntegerValue;
         addChoice(LCLocalizedFormat(@"%@ (Tweaks: %lu)",
                       folderItem.displayName, (unsigned long)count),
                   folderItem.relativePath);
     }
-    // UIAddOns separate, with warning marker.
+    // UIAddOns separate, with warning marker. The folder
+    // is created by the move when missing.
     addChoice([NSString stringWithFormat:@"⚠ UIAddOns"], @"UIAddOns");
     [sheet addAction:[UIAlertAction
         actionWithTitle:LCLocalized(@"New Folder…")
@@ -767,21 +944,22 @@ static void LCUpdaterPresentTweakMovePicker(UIViewController *host,
                         [fail addAction:[UIAlertAction
                             actionWithTitle:LCLocalized(@"OK")
                             style:UIAlertActionStyleDefault handler:nil]];
-                        LCUpdaterPresentFromHost(host, fail);
+                        LCUpdaterPresentFromHost(presenter, fail);
                         return;
                     }
-                    LCUpdaterConfirmTweakMove(host, item,
+                    LCUpdaterConfirmTweakMove(presenter, item,
                                               created.relativePath, onDone);
                 }]];
-            LCUpdaterPresentFromHost(host, alert);
+            LCUpdaterPresentFromHost(presenter, alert);
         }]];
     [sheet addAction:[UIAlertAction actionWithTitle:LCLocalized(@"Cancel")
         style:UIAlertActionStyleCancel handler:nil]];
-    sheet.popoverPresentationController.sourceView = host.view;
+    sheet.popoverPresentationController.sourceView = presenter.view;
     sheet.popoverPresentationController.sourceRect =
-        CGRectMake(CGRectGetMidX(host.view.bounds),
-                   CGRectGetMidY(host.view.bounds), 1, 1);
-    LCUpdaterPresentFromHost(host, sheet);
+        CGRectMake(CGRectGetMidX(presenter.view.bounds),
+                   CGRectGetMidY(presenter.view.bounds), 1, 1);
+    LCUpdaterPresentFromHost(presenter, sheet);
+    });
 }
 
 /// Install-to-folder picker (Hui 2026-12-28): every new
@@ -793,6 +971,11 @@ static void LCUpdaterPresentTweakMovePicker(UIViewController *host,
 /// exists falls back to Global. Completion runs exactly
 /// once: the chosen folder ("" = old-LC root, never nil),
 /// or nil on Cancel — callers must leave no residue then.
+/// Every presentation here resolves through
+/// PresentFromHostWithResolution / interactive-dismiss:
+/// a dropped sheet (busy/covered presenter) or an iPad
+/// popover outside-tap finishes nil instead of wedging
+/// the caller's import queue (route-C M10).
 /// Updates/replaces of an installed copy never come here:
 /// they stay in place without asking.
 static NSString *const LCUpdaterLastInstallFolderKey =
@@ -815,15 +998,20 @@ static void LCUpdaterPresentInstallFolderPicker(
         }
         if (completion) { completion(folder); }
     };
+    __weak UIViewController *weakHost = host;
+    LCUpdaterScanFoldersWithCounts(
+        ^(NSArray<LCUpdaterTweakItem *> *folders,
+          NSDictionary<NSString *, NSNumber *> *counts) {
+    UIViewController *presenter = weakHost;
+    if (!presenter) {
+        finish(nil);
+        return;
+    }
     LCUpdaterTweakManager *manager = [LCUpdaterTweakManager sharedManager];
     BOOL newHost = LCUpdaterHostTabAPIPresent();
-    NSMutableArray<LCUpdaterTweakItem *> *folders = [NSMutableArray array];
     NSMutableArray<NSString *> *folderNames = [NSMutableArray array];
-    for (LCUpdaterTweakItem *candidate in [manager scanRootItems]) {
-        if (candidate.isFolder) {
-            [folders addObject:candidate];
-            [folderNames addObject:candidate.relativePath];
-        }
+    for (LCUpdaterTweakItem *candidate in folders) {
+        [folderNames addObject:candidate.relativePath];
     }
     NSString *highlight = LCUpdaterResolvedInstallFolderHighlight(
         [[NSUserDefaults standardUserDefaults]
@@ -858,7 +1046,7 @@ static void LCUpdaterPresentInstallFolderPicker(
             continue;
         }
         NSUInteger count =
-            [manager scanFolderItems:folderItem.relativePath].count;
+            counts[folderItem.relativePath].unsignedIntegerValue;
         addChoice(LCLocalizedFormat(@"%@ (Tweaks: %lu)",
                       folderItem.displayName, (unsigned long)count),
                   folderItem.relativePath);
@@ -905,23 +1093,39 @@ static void LCUpdaterPresentInstallFolderPicker(
                             handler:^(__unused UIAlertAction *ok) {
                                 finish(nil);
                             }]];
-                        LCUpdaterPresentFromHost(host, fail);
+                        LCUpdaterResolveOnInteractiveDismiss(
+                            fail, ^{ finish(nil); });
+                        LCUpdaterPresentFromHostWithResolution(
+                            presenter, fail, ^(BOOL presented) {
+                                if (!presented) { finish(nil); }
+                            });
                         return;
                     }
                     finish(created.relativePath);
                 }]];
-            LCUpdaterPresentFromHost(host, alert);
+            LCUpdaterResolveOnInteractiveDismiss(
+                alert, ^{ finish(nil); });
+            LCUpdaterPresentFromHostWithResolution(
+                presenter, alert, ^(BOOL presented) {
+                    if (!presented) { finish(nil); }
+                });
         }]];
     [sheet addAction:[UIAlertAction actionWithTitle:LCLocalized(@"Cancel")
         style:UIAlertActionStyleCancel
         handler:^(__unused UIAlertAction *a) {
             finish(nil);
         }]];
-    sheet.popoverPresentationController.sourceView = host.view;
+    sheet.popoverPresentationController.sourceView = presenter.view;
     sheet.popoverPresentationController.sourceRect =
-        CGRectMake(CGRectGetMidX(host.view.bounds),
-                   CGRectGetMidY(host.view.bounds), 1, 1);
-    LCUpdaterPresentFromHost(host, sheet);
+        CGRectMake(CGRectGetMidX(presenter.view.bounds),
+                   CGRectGetMidY(presenter.view.bounds), 1, 1);
+    LCUpdaterResolveOnInteractiveDismiss(
+        sheet, ^{ finish(nil); });
+    LCUpdaterPresentFromHostWithResolution(
+        presenter, sheet, ^(BOOL presented) {
+            if (!presented) { finish(nil); }
+        });
+    });
 }
 
 /// Precomputed row display model: everything cellForRow used
@@ -1160,6 +1364,7 @@ LCRecommendedDetailCache(void) {
 - (instancetype)initWithRepo:(NSString *)repo
                  description:(NSString *)description
                    installed:(BOOL)installed
+          installedUnbound:(BOOL)installedUnbound
                    onInstall:(void (^)(UIViewController *presenter))onInstall;
 /// Manage-page entry: no Install pill (already bound),
 /// and land scrolled to one section kind
@@ -1183,6 +1388,9 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     NSString *_repo;
     NSString *_fallbackDescription;
     BOOL _installed;
+    /// Same-named copy with no binding: reads Installed,
+    /// action stays tappable (bind/replace entry).
+    BOOL _installedUnbound;
     void (^_onInstall)(UIViewController *presenter);
     NSMutableArray<LCRecommendedFetch *> *_fetches;
     NSUInteger _installedGeneration;
@@ -1201,6 +1409,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
 - (instancetype)initWithRepo:(NSString *)repo
                  description:(NSString *)description
                    installed:(BOOL)installed
+          installedUnbound:(BOOL)installedUnbound
                    onInstall:(void (^)(UIViewController *presenter))onInstall {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (self) {
@@ -1208,6 +1417,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
         _fallbackDescription = [description copy];
         _descText = [description copy];
         _installed = installed;
+        _installedUnbound = installedUnbound && !installed;
         _onInstall = [onInstall copy];
         _showsInstallAction = YES;
         _initialSectionKind = -1;
@@ -1260,17 +1470,23 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
                 [all addObject:item];
             }
         }
-        BOOL installed = [LCUpdaterInstalledRecommendedRepos(all)
+        NSDictionary<NSString *, NSSet<NSString *> *> *states =
+            LCUpdaterRecommendedRepoStates(all);
+        BOOL installed = [states[@"bound"]
+            containsObject:repo.lowercaseString];
+        BOOL installedUnbound = [states[@"claimed"]
             containsObject:repo.lowercaseString];
         dispatch_async(dispatch_get_main_queue(), ^{
             LCUpdaterRecommendedDetailViewController *page =
                 weakSelf;
             if (!page ||
                 generation != page->_installedGeneration ||
-                installed == page->_installed) {
+                (installed == page->_installed &&
+                 installedUnbound == page->_installedUnbound)) {
                 return;
             }
             page->_installed = installed;
+            page->_installedUnbound = installedUnbound;
             [page reloadHeader];
         });
     });
@@ -1334,7 +1550,8 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
 }
 /// Summary header card mirroring LCMakeAppSummaryHeader:
 /// 48pt tile, title 19, tagline/meta 12, circular 32pt
-/// action at the top right, card inset 16 / top 8.
+/// action at the top right, card inset 20 (aligned with
+/// the 20pt section inset below it, route-D M4) / top 8.
 - (void)reloadHeader {
     CGFloat width = self.tableView.bounds.size.width;
     UIView *wrap = [[UIView alloc] initWithFrame:
@@ -1387,12 +1604,18 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     status.textColor = [UIColor systemGreenColor];
     status.numberOfLines = 1;
     status.adjustsFontForContentSizeCategory = YES;
-    status.text = _installed ? LCLocalized(@"Installed") : nil;
-    status.hidden = !_installed;
+    status.text = _installed
+        ? LCLocalized(@"Installed")
+        : _installedUnbound
+            ? [NSString stringWithFormat:@"%@ · %@",
+                  LCLocalized(@"Installed"),
+                  LCLocalized(@"No update source")]
+            : nil;
+    status.hidden = !_installed && !_installedUnbound;
     UIStackView *text = [[UIStackView alloc]
         initWithArrangedSubviews:@[title, tagline, meta, status]];
     text.axis = UILayoutConstraintAxisVertical;
-    text.spacing = 3;
+    text.spacing = 4;
     text.translatesAutoresizingMaskIntoConstraints = NO;
     UIButton *action = [LCUpdaterExpandedHitButton
         buttonWithType:UIButtonTypeCustom];
@@ -1413,9 +1636,15 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
             configurationWithPointSize:15
                                 weight:UIImageSymbolWeightSemibold]];
     action.configuration = config;
+    // Bound: locked checkmark. Same-named unbound: still
+    // reads Installed above, but the action stays live as
+    // the bind/replace entry (duplicate card names it).
     action.enabled = !_installed;
-    action.accessibilityLabel =
-        LCLocalized(_installed ? @"Installed" : @"Install");
+    action.accessibilityLabel = LCLocalized(
+        (_installed || _installedUnbound)
+            ? @"Installed" : @"Install");
+    action.accessibilityHint = _installedUnbound
+        ? LCLocalized(@"No update source") : nil;
     [action addTarget:self action:@selector(installTapped)
       forControlEvents:UIControlEventTouchUpInside];
     action.hidden = !_showsInstallAction;
@@ -1435,7 +1664,6 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
         [glyph.centerXAnchor constraintEqualToAnchor:tile.centerXAnchor],
         [glyph.centerYAnchor constraintEqualToAnchor:tile.centerYAnchor],
         [text.leadingAnchor constraintEqualToAnchor:tile.trailingAnchor constant:kIconTextGap],
-        [text.trailingAnchor constraintEqualToAnchor:action.leadingAnchor constant:-kTextButtonGap],
         [text.topAnchor constraintEqualToAnchor:card.topAnchor constant:kCellPaddingY],
         [text.bottomAnchor constraintLessThanOrEqualToAnchor:card.bottomAnchor constant:-kCellPaddingY],
         [action.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-kCellMargin],
@@ -1444,11 +1672,22 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
             _showsInstallAction ? 32 : 0],
         [action.heightAnchor constraintEqualToConstant:
             _showsInstallAction ? 32 : 0],
-        [card.leadingAnchor constraintEqualToAnchor:wrap.leadingAnchor constant:16],
-        [card.trailingAnchor constraintEqualToAnchor:wrap.trailingAnchor constant:-16],
+        [card.leadingAnchor constraintEqualToAnchor:wrap.leadingAnchor constant:20],
+        [card.trailingAnchor constraintEqualToAnchor:wrap.trailingAnchor constant:-20],
         [card.topAnchor constraintEqualToAnchor:wrap.topAnchor constant:8],
         [card.bottomAnchor constraintEqualToAnchor:wrap.bottomAnchor constant:-4],
     ]];
+    // Hidden Install (Manage entry, width 0): the text
+    // runs to the card margin instead of stopping a
+    // button gap short of a button that is not there
+    // (route-D m12).
+    [constraints addObject:_showsInstallAction
+        ? [text.trailingAnchor
+              constraintEqualToAnchor:action.leadingAnchor
+                             constant:-kTextButtonGap]
+        : [text.trailingAnchor
+              constraintEqualToAnchor:card.trailingAnchor
+                             constant:-kCellMargin]];
     NSLayoutConstraint *textPull = [text.bottomAnchor
         constraintEqualToAnchor:card.bottomAnchor
                        constant:-kCellPaddingY];
@@ -1550,8 +1789,11 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
         cell.detailTextLabel.lineBreakMode =
             NSLineBreakByTruncatingMiddle;
         cell.detailTextLabel.text = _repo;
-        cell.accessoryType =
-            UITableViewCellAccessoryDisclosureIndicator;
+        // Copy action, not navigation: no disclosure
+        // chevron (route-D m14; Settings/Sources copy
+        // rows carry none either).
+        cell.accessoryType = UITableViewCellAccessoryNone;
+        cell.accessoryView = nil;
         return cell;
     }
     if (kind == LCRecommendedSectionReleases) {
@@ -1966,7 +2208,15 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     UIButton *_searchPlusButton;
     NSMutableSet<NSString *> *_toggleInFlightPaths;
     BOOL _batchInFlight;
+    NSUInteger _batchGeneration;
     BOOL _orphanPromptInFlight;
+    /// Orphan pairs answered "Not Now" or whose transfer
+    /// failed this page session: skipped by
+    /// presentNextOrphanTransferPrompt so a failed pair
+    /// at the queue head cannot re-present forever
+    /// (route-C M4). The manager queue keeps them; a
+    /// fresh page / next launch asks again.
+    NSMutableSet<NSString *> *_orphanDeferredPairs;
     NSMutableSet<NSString *> *_batchSelectedPaths;
     UIMenu *_plusMenu;
     UIView *_batchBar;
@@ -1995,6 +2245,8 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     // already on disk (recomputed in reload, where the disk
     // scan already happens). Empty inside folders.
     NSSet<NSString *> *_installedRecommendedRepos;
+    /// Same-named, unbound: Installed label, tappable pill.
+    NSSet<NSString *> *_claimedRecommendedRepos;
     BOOL _searchingGitHubTweaks;
     UITableView *_tweaksTableView;
     NSLayoutConstraint *_tableTopConstraint;
@@ -2021,10 +2273,11 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     NSUInteger _publishToken;
     NSMutableIndexSet *_handledPublishTokens;
     // NO until the first scanned state lands: first paint
-    // shows a blank grouped background, never the
+    // shows a loading spinner (route-D M10), never the
     // empty-state / recommended rows a not-yet-loaded list
     // would otherwise flash.
     BOOL _hasLoadedOnce;
+    UIView *_firstLoadPlaceholder;
     // Duplicate-check (existingCopies) in flight: the async
     // scan must not let a second tap stack a second card.
     BOOL _existingCopiesCheckInFlight;
@@ -2206,6 +2459,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     [self buildPlusMenu];
     _menuItem = [[UIBarButtonItem alloc]
         initWithImage:[UIImage systemImageNamed:@"plus"] menu:_plusMenu];
+    _menuItem.accessibilityLabel = LCLocalized(@"Add");
     BOOL nativeRoot = !_folder.length && LCUpdaterIsNativeEmbedded(self);
     if (!nativeRoot) {
         self.navigationItem.rightBarButtonItems =
@@ -2253,7 +2507,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
         UIStackView *topStack = [[UIStackView alloc]
             initWithArrangedSubviews:@[searchRow]];
         topStack.axis = UILayoutConstraintAxisVertical;
-        topStack.spacing = 3;
+        topStack.spacing = 4;
         topStack.translatesAutoresizingMaskIntoConstraints = NO;
         [self.view addSubview:topStack];
         _topCollapser = [[LCUpdaterTopBarCollapser alloc]
@@ -2305,6 +2559,17 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     [[NSNotificationCenter defaultCenter] addObserver:self
         selector:@selector(keyboardFrameWillChange:)
             name:UIKeyboardWillChangeFrameNotification object:nil];
+    if (!_folder.length) {
+        // Orphan evaluation finishes asynchronously after
+        // the scan that queued it: viewWillAppear's one
+        // dispatch usually ran before the pair existed, so
+        // the prompt waited for the next appearance. The
+        // manager posts this when the queue changes.
+        [[NSNotificationCenter defaultCenter] addObserver:self
+            selector:@selector(orphanTransfersDidChange:)
+                name:LCUpdaterOrphanTransfersDidChangeNotification
+              object:nil];
+    }
     // Long-press a folder row for its management page (tap still drills down).
     // C10: delegate allows simultaneous recognition with the table's
     // context-menu long-press (tweak rows), which otherwise wins the
@@ -2323,7 +2588,45 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     self.tableView.estimatedRowHeight =
         estimatedHeight == UITableViewAutomaticDimension
             ? 72 : estimatedHeight;
+    [self updateFirstLoadPlaceholder];
     [self reload];
+}
+/// First-scan placeholder (route-D M10): the list used
+/// to sit blank (zero rows, Recommended gated off)
+/// until the root + every folder scan landed, and a
+/// language-switch rebuild replayed the blank. A
+/// centered spinner as the table background view;
+/// removed by the first published state. Spinner only:
+/// there is no generic localized "Loading" key and
+/// Localization is out of this batch's scope.
+- (void)updateFirstLoadPlaceholder {
+    if (_hasLoadedOnce) {
+        if (self.tableView.backgroundView ==
+            _firstLoadPlaceholder) {
+            self.tableView.backgroundView = nil;
+        }
+        _firstLoadPlaceholder = nil;
+        return;
+    }
+    if (_firstLoadPlaceholder) {
+        return;
+    }
+    UIView *placeholder = [[UIView alloc] init];
+    UIActivityIndicatorView *spinner =
+        [[UIActivityIndicatorView alloc]
+            initWithActivityIndicatorStyle:
+                UIActivityIndicatorViewStyleMedium];
+    spinner.translatesAutoresizingMaskIntoConstraints = NO;
+    [placeholder addSubview:spinner];
+    [NSLayoutConstraint activateConstraints:@[
+        [spinner.centerXAnchor
+            constraintEqualToAnchor:placeholder.centerXAnchor],
+        [spinner.centerYAnchor
+            constraintEqualToAnchor:placeholder.centerYAnchor],
+    ]];
+    [spinner startAnimating];
+    _firstLoadPlaceholder = placeholder;
+    self.tableView.backgroundView = placeholder;
 }
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
@@ -2346,55 +2649,150 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
         });
     }
 }
-/// Ask per orphan->target pair; confirm transfers the
-/// binding, decline dismisses the pair for good.
-/// Sequential: the next prompt waits for this answer.
+- (void)orphanTransfersDidChange:(NSNotification *)note {
+    (void)note;
+    if (_folder.length || !self.isViewLoaded ||
+        !self.view.window) {
+        return;
+    }
+    // Posted from the manager's background evaluation;
+    // presentation belongs on main.
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        LCUpdaterTweaksViewController *page = weakSelf;
+        if (page && !page->_folder.length &&
+            page.view.window) {
+            [page presentNextOrphanTransferPrompt];
+        }
+    });
+}
+/// Ask per orphan->target pair. Transfer moves the
+/// binding; Ignore dismisses the pair for good; Not Now
+/// only defers it for this page session (it used to
+/// dismiss permanently under a "Not Now" label, and was
+/// the only escape from a failing transfer — route-C
+/// M4/m20). Sequential: the next prompt waits for this
+/// answer, and deferred/failed pairs are skipped so the
+/// queue head cannot re-present in a loop.
 - (void)presentNextOrphanTransferPrompt {
     if (_orphanPromptInFlight || !self.view.window ||
         self.presentedViewController) {
         return;
     }
-    NSDictionary<NSString *, NSString *> *pair =
-        [LCUpdaterTweakManager sharedManager]
-            .pendingOrphanBindingTransfers.firstObject;
+    NSDictionary<NSString *, NSString *> *pair = nil;
+    for (NSDictionary<NSString *, NSString *> *candidate in
+         [LCUpdaterTweakManager sharedManager]
+             .pendingOrphanBindingTransfers) {
+        NSString *key = [NSString stringWithFormat:@"%@\n%@",
+            candidate[@"orphan"] ?: @"",
+            candidate[@"target"] ?: @""];
+        if (![_orphanDeferredPairs containsObject:key]) {
+            pair = candidate;
+            break;
+        }
+    }
     if (!pair) {
         return;
     }
     _orphanPromptInFlight = YES;
     NSString *orphan = pair[@"orphan"];
     NSString *target = pair[@"target"];
+    NSString *pairKey = [NSString stringWithFormat:@"%@\n%@",
+        orphan ?: @"", target ?: @""];
+    // hashMatch: the target's bytes hash to the orphan
+    // binding's recorded payload — same tweak, moved.
+    // Say so; it is stronger evidence than name alone.
+    BOOL hashMatch = [pair[@"hashMatch"] isEqualToString:@"1"];
+    NSString *message = hashMatch
+        ? [NSString stringWithFormat:
+              LCLocalized(@"%@ has no update source, but its "
+                          @"file matches the binding for %@ "
+                          @"(file no longer there). Move the "
+                          @"binding to it?"),
+              target, orphan]
+        : [NSString stringWithFormat:
+              LCLocalized(@"%@ has no update source. The "
+                          @"binding for %@ (file no longer "
+                          @"there) can move to it."),
+              target, orphan];
     UIAlertController *alert = [UIAlertController
         alertControllerWithTitle:
             LCLocalized(@"Transfer Update Source?")
-        message:[NSString stringWithFormat:
-            LCLocalized(@"%@ has no update source. The "
-                        @"binding for %@ (file no longer "
-                        @"there) can move to it."),
-            target, orphan]
+        message:message
         preferredStyle:UIAlertControllerStyleAlert];
     __weak typeof(self) weakSelf = self;
-    [alert addAction:[UIAlertAction
-        actionWithTitle:LCLocalized(@"Not Now")
-        style:UIAlertActionStyleCancel
-        handler:^(__unused UIAlertAction *action) {
-            [[LCUpdaterTweakManager sharedManager]
-                dismissOrphanBindingFrom:orphan to:target];
-            LCUpdaterTweaksViewController *page = weakSelf;
-            page->_orphanPromptInFlight = NO;
-            [page presentNextOrphanTransferPrompt];
-        }]];
+    void (^deferPair)(void) = ^{
+        LCUpdaterTweaksViewController *page = weakSelf;
+        if (!page) {
+            return;
+        }
+        if (!page->_orphanDeferredPairs) {
+            page->_orphanDeferredPairs = [NSMutableSet set];
+        }
+        [page->_orphanDeferredPairs addObject:pairKey];
+    };
     [alert addAction:[UIAlertAction
         actionWithTitle:LCLocalized(@"Transfer")
         style:UIAlertActionStyleDefault
         handler:^(__unused UIAlertAction *action) {
-            [[LCUpdaterTweakManager sharedManager]
-                transferOrphanBindingFrom:orphan to:target];
+            BOOL transferred =
+                [[LCUpdaterTweakManager sharedManager]
+                    transferOrphanBindingFrom:orphan to:target];
             LCUpdaterTweaksViewController *page = weakSelf;
-            page->_orphanPromptInFlight = NO;
+            if (page) { page->_orphanPromptInFlight = NO; }
+            if (!transferred) {
+                // Stale pair (target bound/deleted since
+                // queueing, or a sibling pair won): say so
+                // once and skip it this session instead of
+                // re-presenting the same prompt forever.
+                deferPair();
+                if (page) {
+                    LCUpdaterShowToastOnController(page,
+                        LCLocalized(@"Operation Failed"),
+                        LCUpdaterToastStyleWarning);
+                }
+            }
             [page reloadIfChanged];
             [page presentNextOrphanTransferPrompt];
         }]];
-    LCUpdaterPresentFromHost(self, alert);
+    [alert addAction:[UIAlertAction
+        actionWithTitle:LCLocalized(@"Ignore")
+        style:UIAlertActionStyleDefault
+        handler:^(__unused UIAlertAction *action) {
+            [[LCUpdaterTweakManager sharedManager]
+                dismissOrphanBindingFrom:orphan to:target];
+            LCUpdaterTweaksViewController *page = weakSelf;
+            if (page) { page->_orphanPromptInFlight = NO; }
+            [page presentNextOrphanTransferPrompt];
+        }]];
+    [alert addAction:[UIAlertAction
+        actionWithTitle:LCLocalized(@"Not Now")
+        style:UIAlertActionStyleCancel
+        handler:^(__unused UIAlertAction *action) {
+            deferPair();
+            LCUpdaterTweaksViewController *page = weakSelf;
+            if (page) { page->_orphanPromptInFlight = NO; }
+            [page presentNextOrphanTransferPrompt];
+        }]];
+    // A dropped presentation must not wedge the flag for
+    // the page's life (route-C m21); the pair stays
+    // queued and the next appearance retries. An
+    // interactive dismiss defers like Not Now.
+    LCUpdaterResolveOnInteractiveDismiss(alert, ^{
+        deferPair();
+        LCUpdaterTweaksViewController *page = weakSelf;
+        if (page) { page->_orphanPromptInFlight = NO; }
+        [page presentNextOrphanTransferPrompt];
+    });
+    LCUpdaterPresentFromHostWithResolution(self, alert,
+        ^(BOOL presented) {
+            if (!presented) {
+                LCUpdaterTweaksViewController *page = weakSelf;
+                if (page) {
+                    page->_orphanPromptInFlight = NO;
+                }
+            }
+        });
 }
 - (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection {
     [super traitCollectionDidChange:previousTraitCollection];
@@ -2690,11 +3088,13 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     NSArray<LCUpdaterTweakItem *> *folders;
     NSDictionary<NSString *, NSNumber *> *folderCounts;
     NSSet<NSString *> *installedRepos;
+    NSSet<NSString *> *claimedRepos;
     if (folder.length) {
         tweaks = [manager scanFolderItems:folder];
         folders = @[];
         folderCounts = @{};
         installedRepos = [NSSet set];
+        claimedRepos = [NSSet set];
     } else {
         NSArray<LCUpdaterTweakItem *> *all = [manager scanRootItems];
         NSMutableArray<LCUpdaterTweakItem *> *rootTweaks =
@@ -2724,8 +3124,10 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
             [allTweaks addObjectsFromArray:folderItems];
         }
         folderCounts = counts;
-        installedRepos =
-            LCUpdaterInstalledRecommendedRepos(allTweaks);
+        NSDictionary<NSString *, NSSet<NSString *> *> *states =
+            LCUpdaterRecommendedRepoStates(allTweaks);
+        installedRepos = states[@"bound"];
+        claimedRepos = states[@"claimed"];
     }
     NSMutableDictionary<NSString *, NSNumber *> *same =
         [NSMutableDictionary dictionary];
@@ -2746,6 +3148,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
         @"folders": folders ?: @[],
         @"folderCounts": folderCounts ?: @{},
         @"installedRepos": installedRepos ?: [NSSet set],
+        @"claimedRepos": claimedRepos ?: [NSSet set],
         @"sameNameCounts": same,
         @"updateResults": updateResults ?: @{},
         @"rowModels": rowModels,
@@ -2796,11 +3199,15 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     _folders = state[@"folders"];
     _folderCounts = state[@"folderCounts"];
     _installedRecommendedRepos = state[@"installedRepos"];
+    _claimedRecommendedRepos = state[@"claimedRepos"];
     _sameNameCounts = state[@"sameNameCounts"];
     _updateResults = state[@"updateResults"];
     _rowModels = state[@"rowModels"];
     _recommendedEntries = state[@"recommendedEntries"];
     _hasLoadedOnce = YES;
+    if (self.isViewLoaded) {
+        [self updateFirstLoadPlaceholder];
+    }
     [self applySearchFilter];
     _lastReloadSignature = signature;
     if (!self.isViewLoaded) {
@@ -3343,6 +3750,9 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
         NSString *name = [repo lastPathComponent];
         BOOL installed = [_installedRecommendedRepos
             containsObject:repo.lowercaseString];
+        BOOL claimed = !installed &&
+            [_claimedRecommendedRepos
+                containsObject:repo.lowercaseString];
         [cell applyIconTileSymbol:@"puzzlepiece.fill"
                             color:LCUpdaterTweakTileColor(name)
                            dimmed:NO];
@@ -3354,12 +3764,21 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
         cell.accessoryType = UITableViewCellAccessoryNone;
         cell.accessibilityLabel = repo;
         cell.accessibilityValue = cell.detailLabel.text;
+        cell.actionButton.accessibilityLabel =
+            [NSString stringWithFormat:@"%@, %@",
+                LCLocalized((installed || claimed)
+                                ? @"Installed" : @"Install"),
+                repo];
         cell.actionButton.accessibilityHint = repo;
         cell.actionButton.hidden = NO;
         // Batch selection owns the page, as on tweak rows.
+        // Bound Installed is locked; claimed (same-named,
+        // unbound) also reads Installed but stays tappable
+        // as the bind/replace entry.
         cell.actionButton.enabled = !installed && !tableView.isEditing;
         [cell applyPillTitle:
-                  LCLocalized(installed ? @"Installed" : @"Install")
+                  LCLocalized((installed || claimed)
+                                  ? @"Installed" : @"Install")
                        style:installed ? LCPillStyleNeutral
                                        : LCPillStyleSecondary];
         if (installed) {
@@ -3494,6 +3913,9 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
             : _updateResults[item.relativePath]);
     cell.actionButton.hidden = !(info && info.available);
     cell.actionButton.enabled = !tableView.isEditing;
+    cell.actionButton.accessibilityLabel =
+        [NSString stringWithFormat:@"%@, %@",
+            LCLocalized(@"Update"), item.fileName];
     cell.actionButton.accessibilityHint = LCLocalized(@"Tap to download first, then confirm before updating this tweak");
     [cell applyPillTitle:LCLocalized(@"Update") style:LCPillStylePrimary];
     __weak typeof(self) weakSelf = self;
@@ -3541,12 +3963,16 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
             NSString *name = [repo lastPathComponent];
             BOOL installed = [_installedRecommendedRepos
                 containsObject:repo.lowercaseString];
+            BOOL claimed = !installed &&
+                [_claimedRecommendedRepos
+                    containsObject:repo.lowercaseString];
             __weak typeof(self) weakSelf = self;
             LCUpdaterRecommendedDetailViewController *page =
                 [[LCUpdaterRecommendedDetailViewController alloc]
                     initWithRepo:repo
                      description:LCLocalized(entry[@"description"])
                        installed:installed
+              installedUnbound:claimed
                        onInstall:^(UIViewController *presenter) {
                 LCUpdaterTweaksViewController *host = weakSelf;
                 if (!host) { return; }
@@ -3886,8 +4312,8 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
         _batchBarBottomConstraint,
         [stack.leadingAnchor constraintEqualToAnchor:bar.leadingAnchor constant:16],
         [stack.trailingAnchor constraintEqualToAnchor:bar.trailingAnchor constant:-16],
-        [stack.topAnchor constraintEqualToAnchor:bar.topAnchor constant:6],
-        [stack.bottomAnchor constraintEqualToAnchor:bar.bottomAnchor constant:-6],
+        [stack.topAnchor constraintEqualToAnchor:bar.topAnchor constant:8],
+        [stack.bottomAnchor constraintEqualToAnchor:bar.bottomAnchor constant:-8],
     ]];
     [host bringSubviewToFront:bar];
     [self updateBatchBarInset];
@@ -4099,6 +4525,10 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
         return;
     }
     _batchSelectedPaths = [NSMutableSet set];
+    // New session: a batch completion from a previous
+    // session (Done tapped mid-run, then re-entered)
+    // must not end this one (route-C m25).
+    _batchGeneration++;
     self.tableView.allowsMultipleSelectionDuringEditing = YES;
     [self setEditing:YES animated:YES];
     // Pull-to-refresh mid-selection reloads and drops the
@@ -4147,6 +4577,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     // used to re-run the same targets and report spurious
     // failures for files the first run already renamed.
     _batchInFlight = YES;
+    NSUInteger batchGeneration = _batchGeneration;
     [self updateBatchControls];
     // Enabling: only prechecked (non-guard-busy) targets may
     // perform. A target excluded as guard-busy must not enable
@@ -4201,7 +4632,15 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
                 LCUpdaterTweaksViewController *controller = weakSelf;
                 if (!controller) return;
                 controller->_batchInFlight = NO;
-                [controller endBatchSelect];
+                if (batchGeneration ==
+                    controller->_batchGeneration) {
+                    [controller endBatchSelect];
+                } else {
+                    // A newer selection session started
+                    // while this batch ran: only re-enable
+                    // its controls, never end it.
+                    [controller updateBatchControls];
+                }
                 if (changedItems.count) LCUpdaterNotifyHaptic(YES);
                 // Same restart / next-launch prompt as a single
                 // toggle. On partial failure the error shows
@@ -5106,6 +5545,7 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
             finish();
             return;
         }
+        LCUpdaterDispatchImportWork(^{
         [[LCUpdaterTweakManager sharedManager]
             prepareDebData:data
                 intoFolder:folder
@@ -5128,6 +5568,7 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
                 return;
             }
             void (^install)(BOOL) = ^(BOOL deleteDisabled) {
+                LCUpdaterDispatchImportWork(^{
                 [[LCUpdaterTweakManager sharedManager]
                     installDebPlan:plan
               deleteDisabledCopies:deleteDisabled
@@ -5149,6 +5590,7 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
                     }
                     finish();
                 }];
+                });
             };
             if (!plan.hasExistingCopies) {
                 install(NO);
@@ -5162,8 +5604,10 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
             }];
         }];
         });
+        });
         return;
     }
+    LCUpdaterDispatchImportWork(^{
     [[LCUpdaterTweakManager sharedManager] importLocalFileAtURL:url intoFolder:importFolder completion:^(NSArray<LCUpdaterTweakItem *> *items, __unused NSString *kind, NSError *error) {
         LCUpdaterTweaksViewController *controller = weakSelf;
         if (!controller) {
@@ -5184,6 +5628,7 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
         // queued, so cards stay in pick order.
         finish();
     }];
+    });
     };
     // Duplicate .dylib: offer enable/check/replace instead of
     // the exists-error (or an enabled twin beside a disabled
@@ -5243,6 +5688,7 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
     }
     // Local replace: no known source, so the bound registry
     // entry (if any) gets the new payload SHA, never a version.
+    LCUpdaterDispatchImportWork(^{
     [[LCUpdaterTweakManager sharedManager]
         replaceDylibData:data
               targetItem:targetItem
@@ -5266,6 +5712,7 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
         [controller finishLocalImportWithGuardHolder:guardHolder];
     }];
     });
+    });
 }
 /// Duplicate/conflict card for a prepared .deb plan, shown after
 /// extraction (inner names unknown before download) and before
@@ -5278,8 +5725,35 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
                             replace:(void (^)(BOOL deleteDisabledCopies))replace
                            resolved:(nullable void (^)(void))resolved {
     NSArray<NSString *> *names = plan.existingDisplayNames;
+    // Enabled duplicates (same folder or cross-scope:
+    // global/ vs per-app) are deleted together with the
+    // disabled conflict copies on the destructive choice,
+    // and the manager refuses a replace-only install
+    // while they exist. The card must say so and must not
+    // offer the replace-only dead end.
+    NSArray<LCUpdaterTweakItem *> *duplicates =
+        plan.duplicateEnabledItems;
+    BOOL hasDuplicates = duplicates.count > 0;
+    BOOL hasDisabledConflicts =
+        plan.conflictDisabledItems.count > 0;
     NSString *message = nil;
-    if (names.count == 1) {
+    if (hasDuplicates) {
+        NSMutableArray<NSString *> *paths = [NSMutableArray array];
+        for (LCUpdaterTweakItem *duplicate in duplicates) {
+            if (![paths containsObject:duplicate.relativePath]) {
+                [paths addObject:duplicate.relativePath];
+            }
+        }
+        NSString *pathList =
+            [paths componentsJoinedByString:@", "];
+        message = hasDisabledConflicts
+            ? LCLocalizedFormat(
+                  @"%@ is already imported. Enabled copies at %@ and disabled copies would be deleted, otherwise the same tweak would load twice. Delete the copies and install?",
+                  names.firstObject ?: pathList, pathList)
+            : LCLocalizedFormat(
+                  @"%@ is already imported. An enabled copy at %@ would load the same tweak twice if this file is installed. Delete the enabled copy and install?",
+                  names.firstObject ?: pathList, pathList);
+    } else if (names.count == 1) {
         message = plan.hasConflictPair
             ? LCLocalizedFormat(
                   @"%@ is already imported, with both enabled and disabled copies. Replace the enabled copy?",
@@ -5314,17 +5788,24 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
             [weakSelf checkUpdateForItem:single];
         }]];
     }
-    [card addAction:[UIAlertAction
-        actionWithTitle:plan.hasConflictPair
-            ? LCLocalized(@"Replace Enabled Copy")
-            : LCLocalized(@"Replace")
-                  style:UIAlertActionStyleDefault
-                handler:^(__unused UIAlertAction *action) {
-        replace(NO);
-    }]];
-    if (plan.hasConflictPair) {
+    if (!hasDuplicates) {
         [card addAction:[UIAlertAction
-            actionWithTitle:LCLocalized(@"Delete Disabled Copy and Replace")
+            actionWithTitle:plan.hasConflictPair
+                ? LCLocalized(@"Replace Enabled Copy")
+                : LCLocalized(@"Replace")
+                      style:UIAlertActionStyleDefault
+                    handler:^(__unused UIAlertAction *action) {
+            replace(NO);
+        }]];
+    }
+    if (hasDuplicates || hasDisabledConflicts) {
+        NSString *deleteTitle = hasDuplicates
+            ? (hasDisabledConflicts
+                   ? LCLocalized(@"Delete Copies and Replace")
+                   : LCLocalized(@"Delete Enabled Copy and Replace"))
+            : LCLocalized(@"Delete Disabled Copy and Replace");
+        [card addAction:[UIAlertAction
+            actionWithTitle:deleteTitle
                       style:UIAlertActionStyleDestructive
                     handler:^(__unused UIAlertAction *action) {
             replace(YES);
@@ -5336,11 +5817,21 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
                 handler:^(__unused UIAlertAction *action) {
         if (resolved) { resolved(); }
     }]];
-    LCUpdaterPresentResult(self, card);
+    // Swipe-dismiss runs no action: resolve like Cancel
+    // or the caller's queue/guard wedges (sibling of M10).
+    LCUpdaterResolveOnInteractiveDismiss(card, ^{
+        if (resolved) { resolved(); }
+    });
+    // A card dropped after the presentation deadline must
+    // also resolve: the queue/guard otherwise wedges for
+    // the page's life (route-C M10, four-card sweep).
+    LCUpdaterPresentResultWithHandlers(self, card, nil, ^{
+        if (resolved) { resolved(); }
+    });
 }
 - (void)importFromURLTapped {
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:LCLocalized(@"Import from URL")
-                                                                   message:LCLocalized(@"Paste a download link for a .dylib or .deb.")
+                                                                   message:LCLocalized(@"Paste a download link for a .dylib, .deb, or .ipa.")
                                                             preferredStyle:UIAlertControllerStyleAlert];
     [alert addTextFieldWithConfigurationHandler:^(UITextField *textField) {
         textField.placeholder = @"https://…/Tweak.dylib";
@@ -5360,6 +5851,16 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
         // failing with "只支持 .dylib 和 .deb 链接。".
         if (url && ([url.path.lowercaseString hasSuffix:@".dylib"] || [url.path.lowercaseString hasSuffix:@".deb"])) {
             [weakSelf importFromURLGuarded:url];
+            return;
+        }
+        // An .ipa/.tipa link is an app, not a tweak: route to
+        // the direct IPA download flow (its own scheme gate
+        // refuses file/other schemes with a clear notice).
+        if (url && LCUpdaterDirectIPAURLLooksLikeIPA(url)) {
+            LCUpdaterTweaksViewController *host = weakSelf;
+            if (host) {
+                LCUpdaterPresentDirectIPADownload(host, url);
+            }
             return;
         }
         NSString *owner = nil, *repo = nil;
@@ -5773,6 +6274,13 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
         LCUpdaterDuplicateImportActionForState(
             enabled != nil, disabled != nil,
             enabledSource != nil || disabledSource != nil);
+    // Self copy: Replace/Enable/Delete/Bind are all
+    // refused by the manager (official source fixed),
+    // so offering them was a dead end — on the GitHub
+    // route only after the download (route-C m24).
+    // Check for Updates + Cancel are the real options.
+    BOOL primaryIsSelf = enabled.isSelfPlugin ||
+        disabled.isSelfPlugin;
     NSString *message = nil;
     switch (action) {
         case LCUpdaterDuplicateImportCheckUpdate:
@@ -5800,15 +6308,27 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
                 primary.displayName);
             break;
         case LCUpdaterDuplicateImportProceed:
-            replace();
-            return;
+            if (!primaryIsSelf) {
+                replace();
+                return;
+            }
+            message = LCLocalized(@"Official Source");
+            break;
+    }
+    if (primaryIsSelf) {
+        message = enabledSource
+            ? LCLocalizedFormat(
+                  @"%@ is already imported. Check for updates instead of importing it again?",
+                  primary.displayName)
+            : LCLocalized(@"Official Source");
     }
     UIAlertController *card = [UIAlertController
         alertControllerWithTitle:LCLocalized(@"Already Imported")
                          message:message
                   preferredStyle:UIAlertControllerStyleAlert];
     __weak typeof(self) weakSelf = self;
-    if (action == LCUpdaterDuplicateImportEnableExisting) {
+    if (!primaryIsSelf &&
+        action == LCUpdaterDuplicateImportEnableExisting) {
         [card addAction:[UIAlertAction
             actionWithTitle:LCLocalized(@"Enable")
                       style:UIAlertActionStyleDefault
@@ -5873,7 +6393,8 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
             [weakSelf checkUpdateForItem:enabled];
         }]];
     }
-    if (!enabledSource && !disabledSource && bind &&
+    if (!primaryIsSelf && !enabledSource && !disabledSource &&
+        bind &&
         action != LCUpdaterDuplicateImportEnableExisting) {
         [card addAction:[UIAlertAction
             actionWithTitle:LCLocalized(@"Save Update Source")
@@ -5883,15 +6404,18 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
             bind(primary);
         }]];
     }
-    [card addAction:[UIAlertAction
-        actionWithTitle:action == LCUpdaterDuplicateImportConflictPair
-            ? LCLocalized(@"Replace Enabled Copy")
-            : LCLocalized(@"Replace")
-                  style:UIAlertActionStyleDefault
-                handler:^(__unused UIAlertAction *action) {
-        replace();
-    }]];
-    if (action == LCUpdaterDuplicateImportConflictPair) {
+    if (!primaryIsSelf) {
+        [card addAction:[UIAlertAction
+            actionWithTitle:action == LCUpdaterDuplicateImportConflictPair
+                ? LCLocalized(@"Replace Enabled Copy")
+                : LCLocalized(@"Replace")
+                      style:UIAlertActionStyleDefault
+                    handler:^(__unused UIAlertAction *action) {
+            replace();
+        }]];
+    }
+    if (!primaryIsSelf &&
+        action == LCUpdaterDuplicateImportConflictPair) {
         [card addAction:[UIAlertAction
             actionWithTitle:LCLocalized(@"Delete Disabled Copy")
                       style:UIAlertActionStyleDestructive
@@ -5925,7 +6449,12 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
                 handler:^(__unused UIAlertAction *action) {
         if (resolved) { resolved(); }
     }]];
-    LCUpdaterPresentResult(self, card);
+    LCUpdaterResolveOnInteractiveDismiss(card, ^{
+        if (resolved) { resolved(); }
+    });
+    LCUpdaterPresentResultWithHandlers(self, card, nil, ^{
+        if (resolved) { resolved(); }
+    });
 }
 - (void)proceedTweakImportNames:(NSArray<NSString *> *)names repo:(NSString *)repo {
     if (_existingCopiesCheckInFlight) {
@@ -6228,6 +6757,7 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
                         // replace. A pre-download card already
                         // authorized this replace, so it installs
                         // straight away.
+                        LCUpdaterDispatchImportWork(^{
                         [[LCUpdaterTweakManager sharedManager]
                             prepareDebData:data
                                 intoFolder:folder
@@ -6245,12 +6775,21 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
                             }
                             void (^install)(BOOL) =
                                 ^(BOOL deleteDisabled) {
+                                LCUpdaterDispatchImportWork(^{
                                 [[LCUpdaterTweakManager sharedManager]
                                     installDebPlan:plan
                               deleteDisabledCopies:deleteDisabled
                                         completion:finishImport];
+                                });
                             };
-                            if (replaceExisting ||
+                            // replaceExisting authorized
+                            // replacing the matched copy, not
+                            // deleting enabled duplicates in
+                            // another scope: those still get
+                            // the card (install(NO) would be
+                            // refused by the manager anyway).
+                            if ((replaceExisting &&
+                                 plan.duplicateEnabledItems.count == 0) ||
                                 !plan.hasExistingCopies || !page) {
                                 install(NO);
                                 return;
@@ -6273,6 +6812,7 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
                             LCUpdaterDismissWaitingAlert(wait, ^{
                                 [page showDebDuplicateCardForPlan:plan
                                     replace:^(BOOL deleteDisabled) {
+                                    LCUpdaterDispatchImportWork(^{
                                     [[LCUpdaterTweakManager sharedManager]
                                         installDebPlan:plan
                                   deleteDisabledCopies:deleteDisabled
@@ -6281,6 +6821,7 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
                                         LCUpdaterEndWaitingOperation(guardHolder);
                                         finishImport(items, importError);
                                     }];
+                                    });
                                 } resolved:^{
                                     [plan discard];
                                     LCUpdaterEndWaitingOperation(guardHolder);
@@ -6288,6 +6829,7 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
                                 }];
                             });
                         }];
+                        });
                     } else if (replaceExisting) {
                         // Replace the actual matched copy (renamed
                         // bound tweak included), preserving its
@@ -6301,6 +6843,7 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
                             LCUpdaterTweakItem *resolvedTarget,
                             LCUpdaterTweakItem *resolvedConflict) {
                         if (resolvedTarget) {
+                            LCUpdaterDispatchImportWork(^{
                             [[LCUpdaterTweakManager sharedManager]
                                 replaceDylibData:data
                                       targetItem:resolvedTarget
@@ -6311,10 +6854,13 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
                                       completion:^(LCUpdaterTweakItem *item, NSError *importError) {
                                 finishImport(item ? @[item] : nil, importError);
                             }];
+                            });
                         } else {
+                            LCUpdaterDispatchImportWork(^{
                             [[LCUpdaterTweakManager sharedManager] importDylibData:data fileName:assetName intoFolder:folder completion:^(LCUpdaterTweakItem *item, NSError *importError) {
                                 finishImport(item ? @[item] : nil, importError);
                             }];
+                            });
                         }
                         };
                         if (target) {
@@ -6331,9 +6877,11 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
                             }];
                         }
                     } else {
+                        LCUpdaterDispatchImportWork(^{
                         [[LCUpdaterTweakManager sharedManager] importDylibData:data fileName:assetName intoFolder:folder completion:^(LCUpdaterTweakItem *item, NSError *importError) {
                             finishImport(item ? @[item] : nil, importError);
                         }];
+                        });
                     }
                 });
             }];
@@ -6375,7 +6923,12 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
     [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"Save") style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
         [weakSelf openSourceEditorForItems:unbound presetKind:@"github" presetURL:nil presetRepo:repo presetAssetName:assetName presetVersion:version afterEditorDismissed:completion];
     }]];
-    LCUpdaterPresentResult(self, alert);
+    LCUpdaterResolveOnInteractiveDismiss(alert, ^{
+        if (completion) { completion(); }
+    });
+    LCUpdaterPresentResultWithHandlers(self, alert, nil, ^{
+        if (completion) { completion(); }
+    });
 }
 /// Pre-download duplicate check for a direct .dylib URL (the
 /// file name is known from the link). A .deb link's inner names
@@ -6526,6 +7079,7 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
                     LCUpdaterTweakSource *knownSource =
                         [LCUpdaterTweakSource sourceWithKind:@"deb"];
                     knownSource.urlString = url.absoluteString;
+                    LCUpdaterDispatchImportWork(^{
                     [[LCUpdaterTweakManager sharedManager]
                         prepareDebData:data
                             intoFolder:folder
@@ -6542,6 +7096,7 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
                             return;
                         }
                         if (!plan.hasExistingCopies || !page) {
+                            LCUpdaterDispatchImportWork(^{
                             [[LCUpdaterTweakManager sharedManager]
                                 installDebPlan:plan
                           deleteDisabledCopies:NO
@@ -6549,6 +7104,7 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
                                                  NSError *error) {
                                 finishImport(items, @"deb", error);
                             }];
+                            });
                             return;
                         }
                         NSObject *guardHolder = [[NSObject alloc] init];
@@ -6565,6 +7121,7 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
                         LCUpdaterDismissWaitingAlert(wait, ^{
                             [page showDebDuplicateCardForPlan:plan
                                 replace:^(BOOL deleteDisabled) {
+                                LCUpdaterDispatchImportWork(^{
                                 [[LCUpdaterTweakManager sharedManager]
                                     installDebPlan:plan
                               deleteDisabledCopies:deleteDisabled
@@ -6573,6 +7130,7 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
                                     LCUpdaterEndWaitingOperation(guardHolder);
                                     finishImport(items, @"deb", error);
                                 }];
+                                });
                             } resolved:^{
                                 [plan discard];
                                 LCUpdaterEndWaitingOperation(guardHolder);
@@ -6580,6 +7138,7 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
                             }];
                         });
                     }];
+                    });
                 });
             }];
             return;
@@ -6621,7 +7180,12 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
     [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"Save") style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
         [weakSelf openSourceEditorForItems:unbound presetKind:kind presetURL:urlString presetRepo:nil presetAssetName:nil presetVersion:nil afterEditorDismissed:completion];
     }]];
-    LCUpdaterPresentResult(self, alert);
+    LCUpdaterResolveOnInteractiveDismiss(alert, ^{
+        if (completion) { completion(); }
+    });
+    LCUpdaterPresentResultWithHandlers(self, alert, nil, ^{
+        if (completion) { completion(); }
+    });
 }
 - (void)openSourceEditorForItems:(NSArray<LCUpdaterTweakItem *> *)items presetKind:(NSString *)kind presetURL:(NSString *)url presetRepo:(NSString *)repo presetAssetName:(NSString *)assetName presetVersion:(NSString *)version afterEditorDismissed:(nullable void (^)(void))afterDismissed {
     // #34: the plugin's own official source is fixed; never offer
@@ -6914,7 +7478,7 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
 
     UIStackView *text = [[UIStackView alloc] initWithArrangedSubviews:@[title, path, status]];
     text.axis = UILayoutConstraintAxisVertical;
-    text.spacing = 3;
+    text.spacing = 4;
     text.translatesAutoresizingMaskIntoConstraints = NO;
 
     [card addSubview:icon];
@@ -6934,8 +7498,8 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
         [text.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-kCellMargin],
         [text.topAnchor constraintEqualToAnchor:card.topAnchor constant:kCellPaddingY],
         [text.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-kCellPaddingY],
-        [card.leadingAnchor constraintEqualToAnchor:wrap.leadingAnchor constant:16],
-        [card.trailingAnchor constraintEqualToAnchor:wrap.trailingAnchor constant:-16],
+        [card.leadingAnchor constraintEqualToAnchor:wrap.leadingAnchor constant:20],
+        [card.trailingAnchor constraintEqualToAnchor:wrap.trailingAnchor constant:-20],
         [card.topAnchor constraintEqualToAnchor:wrap.topAnchor constant:8],
         [card.bottomAnchor constraintEqualToAnchor:wrap.bottomAnchor constant:-4]
     ]];
@@ -7008,8 +7572,13 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
 
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
-    UIView *header = self.tableView.tableHeaderView;
-    if (header && fabs(header.frame.size.width - self.tableView.bounds.size.width) > 0.5) {
+    // Width + Dynamic Type/bold signature, like the
+    // recommended detail: a width-only check kept the
+    // old header height after a text-size change with
+    // the page open (route-D m11).
+    if (self.tableView.tableHeaderView &&
+        LCTableHeaderNeedsRefresh(
+            self.tableView, self.tableView.bounds.size.width)) {
         [self refreshHeader];
     }
 }
@@ -7230,7 +7799,8 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     if (_item && !_item.isFolder) {
         [sections addObject:@(LCUpdaterTweakManageSectionMore)];
     }
-    if (_item && !_item.isTweakLoader) {
+    if (_item && !_item.isTweakLoader &&
+        [self actionRows].count) {
         [sections addObject:@(LCUpdaterTweakManageSectionActions)];
     }
     return sections;
@@ -7306,6 +7876,32 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     return rows;
 }
 
+/// Danger-zone rows that can actually run. Rename is
+/// refused for self and for the protected global /
+/// UIAddOns folders; Delete likewise, except the
+/// UIAddOns self copy (confirmed opt-out). Offering
+/// dead rows only surfaced the manager's refusal after
+/// the tap (route-C m24).
+- (NSArray<NSNumber *> *)actionRows {
+    NSMutableArray<NSNumber *> *rows = [NSMutableArray array];
+    BOOL protectedFolder = _item.isFolder &&
+        ([_item.relativePath.lowercaseString
+             isEqualToString:@"uiaddons"] ||
+         LCUpdaterIsGlobalTweakFolderName(_item.relativePath));
+    if (!_item.isFolder) {
+        [rows addObject:@(LCUpdaterTweakManageActionMove)];
+    }
+    if (!_item.isSelfPlugin && !protectedFolder) {
+        [rows addObject:@(LCUpdaterTweakManageActionRename)];
+    }
+    if (!protectedFolder &&
+        (!_item.isSelfPlugin ||
+         LCUpdaterItemIsUIAddOnsSelf(_item))) {
+        [rows addObject:@(LCUpdaterTweakManageActionDelete)];
+    }
+    return rows;
+}
+
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
     (void)tableView;
     return (NSInteger)[self sections].count;
@@ -7325,7 +7921,7 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
         case LCUpdaterTweakManageSectionMore:
             return 1; // View Logs only
         case LCUpdaterTweakManageSectionActions:
-            return _item.isFolder ? 2 : 3;
+            return (NSInteger)[self actionRows].count;
     }
     return 0;
 }
@@ -7660,11 +8256,8 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     cell.accessoryView = nil;
     cell.accessoryType = UITableViewCellAccessoryNone;
     cell.selectionStyle = UITableViewCellSelectionStyleDefault;
-    // Folder pages have no Move row: rows shift by one.
-    LCUpdaterTweakManageActionRow effective =
-        _item.isFolder ? row + 1 : row;
-    BOOL deleteRow = effective == LCUpdaterTweakManageActionDelete;
-    BOOL moveRow = effective == LCUpdaterTweakManageActionMove;
+    BOOL deleteRow = row == LCUpdaterTweakManageActionDelete;
+    BOOL moveRow = row == LCUpdaterTweakManageActionMove;
     LCUpdaterStyleManageCell(cell,
                              deleteRow ? @"trash" : moveRow ? @"folder" : @"pencil",
                              deleteRow ? [UIColor systemRedColor] : [UIColor systemBlueColor],
@@ -7716,7 +8309,7 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
                              tableView:tableView];
         }
         case LCUpdaterTweakManageSectionActions:
-            return [self actionCellForRow:(LCUpdaterTweakManageActionRow)indexPath.row tableView:tableView];
+            return [self actionCellForRow:(LCUpdaterTweakManageActionRow)[self actionRows][indexPath.row].integerValue tableView:tableView];
     }
     return [[UITableViewCell alloc] init];
 }
@@ -7776,7 +8369,8 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
             return;
         case LCUpdaterTweakManageSectionActions: {
             LCUpdaterTweakManageActionRow actionRow =
-                _item.isFolder ? indexPath.row + 1 : indexPath.row;
+                (LCUpdaterTweakManageActionRow)
+                    [self actionRows][indexPath.row].integerValue;
             if (actionRow == LCUpdaterTweakManageActionMove) {
                 __weak typeof(self) weakSelf = self;
                 LCUpdaterPresentTweakMovePicker(self, _item,
@@ -8190,6 +8784,7 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
             initWithRepo:_source.repo
              description:LCLocalized(@"No description available.")
                installed:YES
+      installedUnbound:NO
                onInstall:nil];
     page.showsInstallAction = NO;
     [self.navigationController pushViewController:page animated:YES];
@@ -8724,8 +9319,11 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     UIButton *_cancelButton;
     UIButton *_saveButton;
     UIStackView *_contentStack;
+    UIScrollView *_scrollView;
+    __weak UITextField *_focusedField;
     NSLayoutConstraint *_buttonsBottom;
     NSLayoutConstraint *_buttonsKeyboardBottom;
+    UIStackView *_buttonsStack;
     BOOL _didAppear;
     BOOL _previewing;
     BOOL _matchingSHA; // 1.5.11: direct/.deb save is matching the SHA
@@ -8872,13 +9470,19 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
         [_presetRepo caseInsensitiveCompare:
              _existing.repo ?: @""] != NSOrderedSame;
     _repoField = [self cardFieldWithPlaceholder:@"owner/repo"];
+    _repoField.accessibilityLabel =
+        LCLocalized(@"GitHub Repository");
     _repoField.text = _presetRepo.length ? _presetRepo : _existing.repo;
     _assetField = [self cardFieldWithPlaceholder:
         LCLocalized(@"Asset name (optional)")];
+    _assetField.accessibilityLabel =
+        LCLocalized(@"Asset name (optional)");
     _assetField.text = self.presetAssetName.length
         ? self.presetAssetName
         : (presetRebind ? @"" : _existing.assetName);
     _urlField = [self cardFieldWithPlaceholder:@"https://…"];
+    _urlField.accessibilityLabel =
+        LCLocalized(@"Download URL");
     _urlField.keyboardType = UIKeyboardTypeURL;
     _urlField.text = _presetURL.length ? _presetURL
                                        : _existing.urlString;
@@ -8905,7 +9509,28 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     _contentStack.translatesAutoresizingMaskIntoConstraints = NO;
     [_contentStack setCustomSpacing:16 afterView:title];
     [_contentStack setCustomSpacing:8 afterView:_kindControl];
-    [self.view addSubview:_contentStack];
+    // Scrollable content (route-D M3, mirroring Unlock):
+    // the sheet keeps its no-keyboard fit height while
+    // the buttons ride the keyboard, so without a scroll
+    // view the stack was compressed/clipped and fields
+    // could hide under the keyboard.
+    _scrollView = [[UIScrollView alloc] init];
+    _scrollView.translatesAutoresizingMaskIntoConstraints = NO;
+    LCUpdaterHideScrollEdgeEffects(_scrollView);
+    _scrollView.alwaysBounceVertical = YES;
+    _scrollView.keyboardDismissMode =
+        UIScrollViewKeyboardDismissModeOnDrag;
+    [self.view addSubview:_scrollView];
+    [_scrollView addSubview:_contentStack];
+    for (UITextField *field in
+         @[_repoField, _assetField, _urlField]) {
+        [field addTarget:self
+                  action:@selector(editorFieldEditingBegan:)
+        forControlEvents:UIControlEventEditingDidBegin];
+        [field addTarget:self
+                  action:@selector(editorFieldEditingEnded:)
+        forControlEvents:UIControlEventEditingDidEnd];
+    }
     _cancelButton = [self cardButton:LCLocalized(@"Cancel")
                              primary:NO action:@selector(cancel)];
     _saveButton = [self cardButton:LCLocalized(@"Save")
@@ -8916,27 +9541,41 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     buttons.distribution = UIStackViewDistributionFillEqually;
     buttons.spacing = 8;
     buttons.translatesAutoresizingMaskIntoConstraints = NO;
+    _buttonsStack = buttons;
     [self.view addSubview:buttons];
     UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
+    // Rest anchor + keyboard anchor on every OS, toggled
+    // by the handler so the top clamp there applies
+    // (batch5 MINOR-3, CardAlert/Unlock sibling): iOS 26
+    // floating sheet rests at the view bottom (keyboard
+    // guide rests 34pt higher at the safe-area bottom =
+    // blank under buttons); older sheets rest at the
+    // safe-area bottom, where the keyboard guide also
+    // rests, so the split changes nothing at rest there.
     if (@available(iOS 26.0, *)) {
         _buttonsBottom = [buttons.bottomAnchor
             constraintEqualToAnchor:self.view.bottomAnchor constant:-12];
-        _buttonsKeyboardBottom = [buttons.bottomAnchor
-            constraintEqualToAnchor:
-                self.view.keyboardLayoutGuide.topAnchor constant:-12];
     } else {
         _buttonsBottom = [buttons.bottomAnchor
-            constraintEqualToAnchor:
-                self.view.keyboardLayoutGuide.topAnchor constant:-12];
+            constraintEqualToAnchor:safe.bottomAnchor constant:-12];
     }
+    _buttonsKeyboardBottom = [buttons.bottomAnchor
+        constraintEqualToAnchor:
+            self.view.keyboardLayoutGuide.topAnchor constant:-12];
     NSLayoutConstraint *buttonsWidth = [buttons.widthAnchor
         constraintEqualToAnchor:safe.widthAnchor constant:-32];
     buttonsWidth.priority = UILayoutPriorityDefaultHigh;
+    UILayoutGuide *content = _scrollView.contentLayoutGuide;
     [NSLayoutConstraint activateConstraints:@[
-        [_contentStack.topAnchor constraintEqualToAnchor:safe.topAnchor constant:12],
-        [_contentStack.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:16],
-        [_contentStack.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-16],
-        [_contentStack.bottomAnchor constraintLessThanOrEqualToAnchor:buttons.topAnchor constant:-12],
+        [_scrollView.topAnchor constraintEqualToAnchor:safe.topAnchor],
+        [_scrollView.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor],
+        [_scrollView.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor],
+        [_scrollView.bottomAnchor constraintEqualToAnchor:buttons.topAnchor constant:-12],
+        [_contentStack.topAnchor constraintEqualToAnchor:content.topAnchor constant:12],
+        [_contentStack.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:16],
+        [_contentStack.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-16],
+        [_contentStack.bottomAnchor constraintEqualToAnchor:content.bottomAnchor],
+        [_contentStack.widthAnchor constraintEqualToAnchor:_scrollView.frameLayoutGuide.widthAnchor constant:-32],
         [buttons.centerXAnchor constraintEqualToAnchor:safe.centerXAnchor],
         [buttons.widthAnchor constraintLessThanOrEqualToConstant:340],
         [buttons.leadingAnchor constraintGreaterThanOrEqualToAnchor:safe.leadingAnchor constant:16],
@@ -8990,6 +9629,39 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     return 12 + content + 12 + LCScaledValue(48) + 12 +
         LCUpdaterCardBottomInset(self.view);
 }
+- (void)editorFieldEditingBegan:(UITextField *)field {
+    _focusedField = field;
+    [self scrollFocusedFieldIntoView];
+}
+- (void)editorFieldEditingEnded:(UITextField *)field {
+    if (_focusedField == field) {
+        _focusedField = nil;
+    }
+}
+/// Keep the edited field above the buttons/keyboard:
+/// the scroll area shrinks as the buttons ride up, and
+/// a plain scroll view does not chase the first
+/// responder on its own.
+- (void)scrollFocusedFieldIntoView {
+    UITextField *field = _focusedField;
+    if (!field || !_scrollView) {
+        return;
+    }
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(
+        dispatch_time(DISPATCH_TIME_NOW,
+                      (int64_t)(0.35 * NSEC_PER_SEC)),
+        dispatch_get_main_queue(), ^{
+        LCUpdaterTweakSourceViewController *page = weakSelf;
+        if (!page || page->_focusedField != field) {
+            return;
+        }
+        CGRect rect = [field convertRect:field.bounds
+                                  toView:page->_scrollView];
+        [page->_scrollView scrollRectToVisible:
+            CGRectInset(rect, 0, -8) animated:YES];
+    });
+}
 - (void)keyboardFrameChanged:(NSNotification *)note {
     if (!_buttonsKeyboardBottom) {
         return;
@@ -9002,11 +9674,36 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
         ? MAX(0, CGRectGetMaxY(self.view.bounds) - keyboardInView.origin.y)
         : 0;
     BOOL keyboardUp = overlap > self.view.safeAreaInsets.bottom;
+    // Top clamp (batch5 MINOR-3): a keyboard taller than
+    // the sheet (split/floating) would pull the button
+    // row above the card top and break the scroll
+    // constraints. Scroll top is the safe-area top and
+    // its bottom is buttons.top - 12, so the row bottom
+    // may rise at most to safe-top + 12 + row height —
+    // the scroll view shrinks to zero first. Expressed
+    // as a constant delta on the keyboard constraint.
+    CGFloat buttonsHeight =
+        CGRectGetHeight(_buttonsStack.bounds);
+    if (buttonsHeight <= 0) {
+        buttonsHeight = LCScaledValue(48);
+    }
+    CGFloat keyboardTopY = overlaps
+        ? keyboardInView.origin.y
+        : CGRectGetHeight(self.view.bounds);
+    CGFloat minBottomY = self.view.safeAreaInsets.top +
+        12 + buttonsHeight;
+    CGFloat clampDelta =
+        MAX(0, minBottomY - (keyboardTopY - 12));
+    _buttonsKeyboardBottom.constant =
+        keyboardUp ? -12 + clampDelta : -12;
     _buttonsKeyboardBottom.active = keyboardUp;
     _buttonsBottom.active = !keyboardUp;
     [UIView animateWithDuration:0.25 animations:^{
         [self.view layoutIfNeeded];
     }];
+    if (keyboardUp) {
+        [self scrollFocusedFieldIntoView];
+    }
 }
 /// Single refresh point replacing table reloadData:
 /// kind visibility, field locking, preview status.
@@ -9228,9 +9925,9 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
         __weak typeof(self) weakSelf = self;
         [self saveConfiguredSource:source
                      presetVersion:nil
-                        completion:^{
+                        completion:^(BOOL saved) {
             LCUpdaterTweakSourceViewController *controller = weakSelf;
-            if (!controller) return;
+            if (!controller || !saved) return;
             LCUpdaterNotifyHaptic(YES);
             if (needsSHAMatch) {
                 [controller matchSHAAndFinishSaving:source];
@@ -9249,7 +9946,7 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
 /// + Cancel/Save disabled while in flight, like matchSHA.
 - (void)saveConfiguredSource:(LCUpdaterTweakSource *)source
                presetVersion:(nullable NSString *)presetVersion
-                  completion:(void (^)(void))completion {
+                  completion:(void (^)(BOOL saved))completion {
     if (_savingSource) {
         return;
     }
@@ -9264,6 +9961,39 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     __weak typeof(self) weakSelf = self;
     dispatch_async(
         dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    // The file may have been moved/deleted outside the
+    // app while the editor was open: saving then wrote
+    // an orphan binding the next same-name file would
+    // be prompted to claim (route-C m26). Refuse and
+    // stay in the editor instead.
+    NSString *root =
+        [[LCUpdaterTweakManager sharedManager] tweaksRootPath];
+    BOOL (^pathExists)(NSString *) = ^BOOL(NSString *path) {
+        return root.length && path.length &&
+            [[NSFileManager defaultManager]
+                fileExistsAtPath:
+                    [root stringByAppendingPathComponent:path]];
+    };
+    if (!pathExists(relativePath)) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            LCUpdaterTweakSourceViewController *controller =
+                weakSelf;
+            if (controller) {
+                controller->_savingSource = NO;
+                controller->_cancelButton.enabled = YES;
+                [controller setSaveButtonTitle:
+                    LCLocalized(@"Save")];
+                controller->_saveButton.enabled = YES;
+                controller.modalInPresentation = NO;
+                [controller showErrorMessage:LCLocalized(
+                    @"The tweak file to replace was not found.")];
+            }
+            if (completion) {
+                completion(NO);
+            }
+        });
+        return;
+    }
     // 1.5.19: source identity may only be final after async asset
     // resolution, so reconcile here. Re-saving the same target keeps its
     // installed version/SHA and HEAD baseline; changing the target clears
@@ -9279,15 +10009,42 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     if (presetVersion.length && !source.installedVersion.length) {
         source.installedVersion = presetVersion;
     }
-    [[LCUpdaterTweakManager sharedManager] saveSource:source
+    // The manager can refuse (secondary instance, symlink
+    // component, type mismatch, public HTTP): discarding
+    // the BOOL dismissed with a "Saved" toast over a
+    // binding that never landed. Stay in the editor.
+    BOOL mainSaved =
+        [[LCUpdaterTweakManager sharedManager] saveSource:source
                                       forRelativePath:relativePath
                                        fillMissingSHA:allowBackfill];
+    if (!mainSaved) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            LCUpdaterTweakSourceViewController *controller =
+                weakSelf;
+            if (controller) {
+                controller->_savingSource = NO;
+                controller->_cancelButton.enabled = YES;
+                [controller setSaveButtonTitle:
+                    LCLocalized(@"Save")];
+                controller->_saveButton.enabled = YES;
+                controller.modalInPresentation = NO;
+                [controller showErrorMessage:LCLocalized(
+                    @"The update source could not be saved.")];
+            }
+            if (completion) {
+                completion(NO);
+            }
+        });
+        return;
+    }
+    NSUInteger siblingFailures = 0;
     // Multi-dylib .deb: bind every sibling extracted from the
     // same package to the same source, each with its own copy
     // (installed SHA/HEAD state is per-file). A sibling that
     // already has a source keeps it — never silently rebind.
     for (LCUpdaterTweakItem *sibling in siblings) {
         if ([sibling.relativePath isEqualToString:relativePath] ||
+            !pathExists(sibling.relativePath) ||
             [[LCUpdaterTweakManager sharedManager]
                 sourceForRelativePath:sibling.relativePath]) {
             continue;
@@ -9305,9 +10062,11 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
         copy.ignored = source.followed ? NO : source.ignored;
         BOOL siblingBackfill =
             LCUpdaterPrepareTweakSourceForSave(copy, nil);
-        [[LCUpdaterTweakManager sharedManager] saveSource:copy
+        if (![[LCUpdaterTweakManager sharedManager] saveSource:copy
                                           forRelativePath:sibling.relativePath
-                                           fillMissingSHA:siblingBackfill];
+                                           fillMissingSHA:siblingBackfill]) {
+            siblingFailures++;
+        }
     }
     dispatch_async(dispatch_get_main_queue(), ^{
         LCUpdaterTweakSourceViewController *controller = weakSelf;
@@ -9317,9 +10076,20 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
             [controller setSaveButtonTitle:LCLocalized(@"Save")];
             controller->_saveButton.enabled = YES;
             controller.modalInPresentation = NO;
+            if (siblingFailures) {
+                // Main binding saved; some siblings did
+                // not. Single-line toast (the editor is
+                // about to dismiss on completion(YES), so
+                // an alert here would be torn down).
+                LCUpdaterShowToastGlobal(
+                    LCLocalizedFormat(
+                        @"%lu tweak(s) could not be saved.",
+                        (unsigned long)siblingFailures),
+                    LCUpdaterToastStyleWarning);
+            }
         }
         if (completion) {
-            completion();
+            completion(YES);
         }
     });
     });
@@ -9332,9 +10102,9 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     __weak typeof(self) weakSelf = self;
     [self saveConfiguredSource:source
                  presetVersion:self.presetInstalledVersion
-                    completion:^{
+                    completion:^(BOOL saved) {
         LCUpdaterTweakSourceViewController *controller = weakSelf;
-        if (!controller) return;
+        if (!controller || !saved) return;
         LCUpdaterNotifyHaptic(YES);
         [controller dismissAndNotifySaved];
     }];

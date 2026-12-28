@@ -15,9 +15,48 @@
                 generation:(NSUInteger)generation;
 @end
 
+/// The Browse "+" opens a menu (Add Source / Download IPA
+/// from URL), so its accessibility label names both
+/// actions instead of a generic "Add".
+static NSString *LCUpdaterBrowsePlusAccessibilityLabel(void) {
+    return [NSString stringWithFormat:@"%@ / %@",
+        LCLocalized(@"Add Source"),
+        LCLocalized(@"Download IPA from URL")];
+}
+
 static void LCUpdaterFlushBrowseCellTiming(void);
 static void LCUpdaterRecordBrowseCellTiming(double ms, NSUInteger entries,
                                             BOOL isGrid);
+
+/// Failure detail for a batch addSourceEntries: result
+/// ({added, duplicates, invalid, truncated}): the batch
+/// API reports counts, not per-entry errors, so the
+/// sheet/alert lists the non-zero buckets instead of the
+/// old per-entry failure lines.
+static NSArray<NSString *> *LCUpdaterBatchAddFailureLines(
+    NSDictionary<NSString *, NSNumber *> *result) {
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    NSUInteger duplicates =
+        result[@"duplicates"].unsignedIntegerValue;
+    NSUInteger invalid = result[@"invalid"].unsignedIntegerValue;
+    NSUInteger truncated =
+        result[@"truncated"].unsignedIntegerValue;
+    if (duplicates) {
+        [lines addObject:LCLocalizedFormat(
+            @"Duplicate sources: %lu",
+            (unsigned long)duplicates)];
+    }
+    if (invalid) {
+        [lines addObject:LCLocalizedFormat(
+            @"Invalid entries: %lu", (unsigned long)invalid)];
+    }
+    if (truncated) {
+        [lines addObject:LCLocalizedFormat(
+            @"Skipped over limit: %lu",
+            (unsigned long)truncated)];
+    }
+    return lines;
+}
 
 
 /// Developer segment is noise when it just repeats the app
@@ -509,22 +548,53 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryKeys(
 /// Compact hash of every version's target-relevant fields
 /// (see Installed): resolution may target a non-latest
 /// version, so latest-only keying deduped its correction.
+/// Allocation-free: the old per-version stringWithFormat
+/// ran on the main thread for every entry (and merged
+/// member) on each publish/keystroke under the sync
+/// threshold, so a source with hundreds of versions per
+/// app paid hundreds of thousands of formats per round.
+static NSUInteger LCUpdaterBrowseMixHashString(
+    NSUInteger hash, NSString *string) {
+    NSUInteger length = string.length;
+    hash ^= length + 0x9e3779b97f4a7c15ULL;
+    hash *= 1099511628211ULL;
+    for (NSUInteger i = 0; i < length; i++) {
+        hash ^= [string characterAtIndex:i];
+        hash *= 1099511628211ULL;
+    }
+    hash ^= (NSUInteger)'|';
+    hash *= 1099511628211ULL;
+    return hash;
+}
 static NSUInteger LCUpdaterBrowseVersionsTargetHash(
     NSArray<LCSourceVersion *> *versions) {
     NSUInteger hash = 1469598103934665603ULL;
     for (LCSourceVersion *version in versions ?: @[]) {
-        NSString *fields = [NSString stringWithFormat:
-            @"%@|%@|%@|%@|%@|%d|%@|%@;",
-            version.version ?: @"", version.buildVersion ?: @"",
-            version.displayVersion ?: @"",
-            version.downloadURL.absoluteString ?: @"",
-            version.size ?: version.displaySize ?: @"",
-            version.prerelease, version.releaseDate ?: @"",
-            version.assetSHA256 ?: @""];
-        for (NSUInteger i = 0; i < fields.length; i++) {
-            hash ^= [fields characterAtIndex:i];
-            hash *= 1099511628211ULL;
-        }
+        hash = LCUpdaterBrowseMixHashString(
+            hash, version.version);
+        hash = LCUpdaterBrowseMixHashString(
+            hash, version.buildVersion);
+        hash = LCUpdaterBrowseMixHashString(
+            hash, version.displayVersion);
+        hash = LCUpdaterBrowseMixHashString(
+            hash, version.downloadURL.absoluteString);
+        hash ^= (NSUInteger)(version.size
+            ?: version.displaySize).unsignedLongLongValue;
+        hash *= 1099511628211ULL;
+        hash ^= version.prerelease ? 1 : 0;
+        hash *= 1099511628211ULL;
+        // llround to int64 first: casting a negative
+        // (pre-2001) interval straight to NSUInteger is
+        // UB, and truncation dropped sub-second changes
+        // (batch5 MINOR-6). Nil date reads 0.
+        hash ^= (NSUInteger)llround(
+            [version.releaseDate
+                timeIntervalSinceReferenceDate]);
+        hash *= 1099511628211ULL;
+        hash = LCUpdaterBrowseMixHashString(
+            hash, version.assetSHA256);
+        hash ^= (NSUInteger)';';
+        hash *= 1099511628211ULL;
     }
     return hash;
 }
@@ -556,7 +626,7 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
             installed.bundleIdentifier.lowercaseString ?: @"",
             installed.version ?: @"",
             installed.buildVersion ?: @"",
-            installed.icon != nil];
+            installed.hasIcon];
     }
     [keys addObject:installedKey];
     for (LCSourceApp *app in entries) {
@@ -664,6 +734,7 @@ static NSUInteger LCUpdaterBrowseKeysHash(
     NSUInteger _warningToastOffWindowRetries;
     NSString *_applyTrigger;
     UIButton *_sourceMenuButton;
+    UIButton *_addButton;
     /// Menu model rebuilt with each snapshot: dicts with
     /// key ("" = All), title, count.
     NSArray<NSDictionary<NSString *, id> *> *_sourceMenuItems;
@@ -704,6 +775,17 @@ static NSUInteger LCUpdaterBrowseKeysHash(
     NSString *_cellVMLanguage;
     NSUInteger _cellVMStateGeneration;
     BOOL _cellVMGenerationValid;
+    /// Burst cache for the language token: the VM hit path
+    /// re-derives it per dequeue (defaults read + locale +
+    /// format), 8000-row scrolling included. Refreshed at
+    /// most once a second and forced on appearance, where
+    /// a backup-restore/Gist language change is detected.
+    NSString *_cachedLanguageToken;
+    NSTimeInterval _cachedLanguageTokenAt;
+    /// Language the page chrome (title/menus/search/Retry)
+    /// was last rendered in; a backup-restore/Gist change
+    /// while covered moves it without rebuilding the page.
+    NSString *_chromeLanguageToken;
     NSString *_lastSourceMenuSignature;
     /// Hidden surface skipped its reloadData in
     /// applyComputed; reload it when it becomes visible
@@ -772,7 +854,7 @@ static NSUInteger LCUpdaterBrowseKeysHash(
     if (!nativeEmbedded) {
         self.navigationItem.rightBarButtonItems = @[
             LCSymbolBarItem(@"arrow.clockwise", LCLocalized(@"Refresh"), self, @selector(manualRefresh)),
-            LCSymbolBarItem(@"plus", LCLocalized(@"Add"), self, @selector(addSource))
+            [self plusBarItem]
         ];
     }
     // Local temps: out-params are __autoreleasing, ivars are
@@ -927,9 +1009,11 @@ static NSUInteger LCUpdaterBrowseKeysHash(
     if (nativeEmbedded) {
         // Search + Add in the header area; navigation bar is
         // hidden in native mode, so "+" must live here.
-        UIButton *addButton = LCUpdaterMakeGroupedPlusButton(LCLocalized(@"Add"));
-        [addButton addTarget:self action:@selector(addSource)
-            forControlEvents:UIControlEventTouchUpInside];
+        UIButton *addButton = LCUpdaterMakeGroupedPlusButton(
+            LCUpdaterBrowsePlusAccessibilityLabel());
+        _addButton = addButton;
+        addButton.menu = [self plusMenu];
+        addButton.showsMenuAsPrimaryAction = YES;
         searchRow = [[UIStackView alloc]
             initWithArrangedSubviews:@[_searchBar,
                 LCUpdaterGroupedIconCapsule(@[_sourceMenuButton,
@@ -968,7 +1052,7 @@ static NSUInteger LCUpdaterBrowseKeysHash(
     UIStackView *topStack = [[UIStackView alloc]
         initWithArrangedSubviews:topRows];
     topStack.axis = UILayoutConstraintAxisVertical;
-    topStack.spacing = 3;
+    topStack.spacing = 4;
     topStack.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:topStack];
     _topCollapser = [[LCUpdaterTopBarCollapser alloc] initWithStack:topStack hostView:self.view
@@ -1055,6 +1139,8 @@ static NSUInteger LCUpdaterBrowseKeysHash(
     [self.view layoutIfNeeded];
     [_topCollapser registerScrollView:_tableView];
     [_topCollapser registerScrollView:_collectionView];
+    _chromeLanguageToken =
+        [self refreshBrowseCellVMLanguageToken];
     [self ensureContentLoaded];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(snapshotArrived:) name:LCUpdaterSnapshotDidRefreshNotification object:nil];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(matchIndexDidBecomeReady:) name:LCUpdaterMatchIndexDidBecomeReadyNotification object:nil];
@@ -1062,10 +1148,44 @@ static NSUInteger LCUpdaterBrowseKeysHash(
                                              selector:@selector(contentSizeCategoryDidChange:)
                                                  name:UIContentSizeCategoryDidChangeNotification
                                                object:nil];
+    // Language changed while this page is visible
+    // (background Gist sync): viewWillAppear never runs,
+    // so chrome stayed stale until the next appear
+    // (batch5 MINOR-5).
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(defaultsDidChange:)
+                                                 name:NSUserDefaultsDidChangeNotification
+                                               object:[NSUserDefaults standardUserDefaults]];
 }
 
 - (void)dealloc {
     [[NSNotificationCenter defaultCenter] removeObserver:self];
+}
+
+/// Defaults writes are frequent and may land off the
+/// main thread; hop to main, then only a visible page
+/// with a moved language token re-renders (covered
+/// pages keep the viewWillAppear path). Token updates
+/// before the refresh so a defaults write inside it
+/// cannot loop.
+- (void)defaultsDidChange:(__unused NSNotification *)note {
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf || !strongSelf.isViewLoaded ||
+            !strongSelf.view.window) {
+            return;
+        }
+        NSString *languageToken =
+            [strongSelf refreshBrowseCellVMLanguageToken];
+        if (!strongSelf->_chromeLanguageToken ||
+            [languageToken isEqualToString:
+                strongSelf->_chromeLanguageToken]) {
+            return;
+        }
+        strongSelf->_chromeLanguageToken = languageToken;
+        [strongSelf refreshLocalizedChrome];
+    });
 }
 
 - (void)viewWillAppear:(BOOL)animated {
@@ -1132,6 +1252,12 @@ static NSUInteger LCUpdaterBrowseKeysHash(
     // a language switch or a binding/alias/ignore change
     // made while this page was covered drops them all;
     // visible cells reconfigure in place (no reload).
+    // Force the token read here: the burst cache must not
+    // mask a backup-restore/Gist language change.
+    NSString *languageToken =
+        [self refreshBrowseCellVMLanguageToken];
+    BOOL languageChanged = _chromeLanguageToken &&
+        ![languageToken isEqualToString:_chromeLanguageToken];
     if (_cellVMGenerationValid &&
         ![self browseCellVMGenerationIsCurrent]) {
         [self clearBrowseCellCaches];
@@ -1141,6 +1267,16 @@ static NSUInteger LCUpdaterBrowseKeysHash(
                     LCUpdaterMatchIndexDidBecomeReadyNotification
                                               object:_snapshot]];
         }
+    }
+    if (languageChanged) {
+        // Chrome (title/nav/menus/search/Retry/empty state)
+        // was rendered in the old language and no cell
+        // reconfigure touches it; without this the page
+        // mixed old chrome with new-language rows. The
+        // picker path rebuilds the manager and never lands
+        // here; this is the restore/sync path.
+        _chromeLanguageToken = languageToken;
+        [self refreshLocalizedChrome];
     }
     [self ensureContentLoaded];
 }
@@ -1277,18 +1413,81 @@ static NSUInteger LCUpdaterBrowseKeysHash(
             : LCUpdaterBrowseLayoutGrid];
     }];
 }
+/// Re-render every localized chrome element after a
+/// language change that did not rebuild the page
+/// (backup restore / Gist sync while covered). Cells are
+/// covered by the VM generation drop + applyFilter's
+/// language-keyed content hash (visible rows repaint,
+/// the empty state full-reloads); this covers the rest.
+- (void)refreshLocalizedChrome {
+    BOOL nativeEmbedded = LCUpdaterIsNativeEmbedded(self);
+    self.title = nativeEmbedded
+        ? nil : LCLocalized(@"Browse");
+    if (!nativeEmbedded) {
+        self.navigationItem.leftBarButtonItem =
+            LCSymbolBarItem(@"xmark", LCLocalized(@"Close"),
+                            self, @selector(close));
+        self.navigationItem.rightBarButtonItems = @[
+            LCSymbolBarItem(@"arrow.clockwise",
+                            LCLocalized(@"Refresh"), self,
+                            @selector(manualRefresh)),
+            [self plusBarItem]
+        ];
+    }
+    _sourceMenuButton.accessibilityLabel =
+        LCLocalized(@"Sources and Sort");
+    _sourceMenuButton.accessibilityHint =
+        LCLocalized(@"Opens source and sort options");
+    _addButton.accessibilityLabel =
+        LCUpdaterBrowsePlusAccessibilityLabel();
+    _addButton.menu = [self plusMenu];
+    _searchBar.placeholder =
+        LCLocalized(@"Search apps, bundle IDs, or sources");
+    @try {
+        [_searchBar setValue:LCLocalized(@"Cancel")
+                      forKey:@"cancelButtonText"];
+    } @catch (__unused NSException *exception) {
+    }
+    [self rebuildSourceMenu];
+    [self refreshControlMenus];
+    [self refreshWarningHeader];
+    // Error bar + Retry title + empty state + sort menu
+    // titles all re-derive in applyComputedFilter.
+    [self applyFilter];
+}
 /// Large lists recompute async in applyFilter; without
 /// feedback the old surface/order/filter sits ~0.5s
 /// looking like the tap did nothing. Dim + spinner until
 /// the compute lands (generation-guarded clear in
 /// applyComputedFilter, 3s safety in applyFilter).
 /// Small lists apply synchronously, no feedback.
-- (void)beginAsyncFilterFeedbackIfNeeded {
+/// Compute cost scales with versions as well as apps
+/// (content keys hash every version of every entry and
+/// merged member): 1499 apps carrying hundreds of
+/// versions each used to compute synchronously on the
+/// main thread per publish/keystroke. Either dimension
+/// crossing its bound sends the compute to the serial
+/// background queue. Early-exits once a bound is crossed,
+/// so the count itself stays cheap on huge sources.
+- (BOOL)browseComputeIsLarge {
     NSUInteger totalApps = 0;
+    NSUInteger totalVersions = 0;
     for (LCSourceStatus *status in _sources) {
         totalApps += status.apps.count;
+        if (totalApps >= 1500) {
+            return YES;
+        }
+        for (LCSourceApp *app in status.apps) {
+            totalVersions += app.versions.count;
+            if (totalVersions >= 15000) {
+                return YES;
+            }
+        }
     }
-    if (totalApps >= 1500) {
+    return NO;
+}
+- (void)beginAsyncFilterFeedbackIfNeeded {
+    if ([self browseComputeIsLarge]) {
         _sortFeedbackPending = YES;
         _tableView.alpha = 0.6;
         _collectionView.alpha = 0.6;
@@ -1359,6 +1558,41 @@ static NSUInteger LCUpdaterBrowseKeysHash(
 /// 1.5.1: same Add Source flow as 源管理 (LCUpdaterPresentAddSource).
 - (void)addSource {
     LCUpdaterPresentAddSource(self);
+}
+
+/// "+" menu shared by the native search-row capsule and the
+/// modal navigation bar: Add Source, or download an IPA
+/// straight from a pasted link (batch 7).
+- (UIMenu *)plusMenu {
+    __weak typeof(self) weakSelf = self;
+    return [UIMenu menuWithTitle:@"" children:@[
+        [UIAction actionWithTitle:LCLocalized(@"Add Source")
+                            image:[UIImage systemImageNamed:
+                                       @"folder.badge.plus"]
+                       identifier:nil
+                          handler:^(__unused UIAction *action) {
+            [weakSelf addSource];
+        }],
+        [UIAction actionWithTitle:
+                      LCLocalized(@"Download IPA from URL")
+                            image:[UIImage systemImageNamed:
+                                       @"arrow.down.circle"]
+                       identifier:nil
+                          handler:^(__unused UIAction *action) {
+            LCUpdaterBrowseViewController *controller = weakSelf;
+            if (controller) {
+                LCUpdaterPresentDirectIPADownloadPrompt(controller);
+            }
+        }],
+    ]];
+}
+- (UIBarButtonItem *)plusBarItem {
+    UIBarButtonItem *item = [[UIBarButtonItem alloc]
+        initWithImage:[UIImage systemImageNamed:@"plus"]
+                 menu:[self plusMenu]];
+    item.accessibilityLabel =
+        LCUpdaterBrowsePlusAccessibilityLabel();
+    return item;
 }
 
 - (void)snapshotArrived:(NSNotification *)note {
@@ -2099,10 +2333,22 @@ static NSUInteger LCUpdaterBrowseKeysHash(
 /// localized text, and binding/alias attribution baked
 /// into a VM must not outlive the state they came from.
 - (NSString *)browseCellVMLanguageToken {
-    return [NSString stringWithFormat:@"%@|%@",
+    NSTimeInterval now =
+        [NSDate timeIntervalSinceReferenceDate];
+    if (_cachedLanguageToken &&
+        now - _cachedLanguageTokenAt < 1.0) {
+        return _cachedLanguageToken;
+    }
+    return [self refreshBrowseCellVMLanguageToken];
+}
+- (NSString *)refreshBrowseCellVMLanguageToken {
+    _cachedLanguageToken = [NSString stringWithFormat:@"%@|%@",
         [[NSUserDefaults standardUserDefaults]
             stringForKey:LCUpdaterLanguageDefaultsKey] ?: @"",
         LCUpdaterUILocale().localeIdentifier ?: @""];
+    _cachedLanguageTokenAt =
+        [NSDate timeIntervalSinceReferenceDate];
+    return _cachedLanguageToken;
 }
 - (void)stampBrowseCellVMGeneration {
     _cellVMDisplayMap = _displayMap;
@@ -2709,10 +2955,8 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
         ? UIAccessibilityFocusedElement(UIAccessibilityNotificationVoiceOverIdentifier) : nil;
     NSString *focusedInstallKey = [self focusedInstallEntryKeyForElement:focusedBefore];
     NSMutableArray<NSString *> *availableKeys = [NSMutableArray array];
-    NSUInteger totalApps = 0;
     for (LCSourceStatus *status in _sources) {
         [availableKeys addObject:LCUpdaterSourceKeyForStatus(status)];
-        totalApps += status.apps.count;
     }
     _selectedSourceKey = LCUpdaterBrowseEffectiveSourceKey(_selectedSourceKey, availableKeys);
     NSString *query = LCUpdaterNormalizeBrowseQuery(_searchBar.text);
@@ -2746,8 +2990,9 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     // only apply on main (generation-guarded) — including
     // the per-source name sort computeFilter rebuilds when
     // _nameSortedAppsBySource was invalidated by a snapshot
-    // apply. Small lists (<1500 apps) stay synchronous on
-    // the main thread, name sort included, so behavior is
+    // apply. Small lists (<1500 apps and <15000 versions,
+    // see browseComputeIsLarge) stay synchronous on the
+    // main thread, name sort included, so behavior is
     // unchanged there; the sort cost is bounded by the
     // same threshold.
     NSArray<LCSourceStatus *> *sources = _sources;
@@ -2757,7 +3002,7 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     LCUpdaterBrowseSort sort = _sort;
     NSDictionary<NSString *, LCUpdaterSourceDisplayIdentity *>
         *displayMap = _displayMap;
-    if (totalApps < 1500) {
+    if (![self browseComputeIsLarge]) {
         // Invalidate any in-flight background compute: without
         // the bump its generation still matches and the stale
         // large-list result would overwrite this synchronous
@@ -3974,7 +4219,7 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
         }
         // Installed icon wins in both cell types: a remote
         // prefetch for such an entry is never displayed.
-        if (!vm.installed.icon && app.iconURL &&
+        if (!vm.installed.hasIcon && app.iconURL &&
             ![[LCUpdaterIconLoader sharedLoader]
                 cachedIconForURL:app.iconURL]) {
             [[LCUpdaterIconLoader sharedLoader]
@@ -4702,6 +4947,11 @@ LCUpdaterDetectSourcesInText(NSString *text) {
             (unsigned long)classified.addedEntries.count,
             (unsigned long)classified.duplicateCount,
             (unsigned long)parsed.invalidCount)];
+    if (parsed.truncatedCount) {
+        [lines addObject:LCLocalizedFormat(
+            @"Skipped over limit: %lu",
+            (unsigned long)parsed.truncatedCount)];
+    }
     NSUInteger shown = MIN(_newEntries.count, (NSUInteger)20);
     for (NSUInteger i = 0; i < shown; i++) {
         NSDictionary *entry = _newEntries[i];
@@ -4937,27 +5187,19 @@ LCUpdaterDetectSourcesInText(NSString *text) {
     LCUpdaterPresentFromHost(self, card);
 }
 - (void)addEntries:(NSArray<NSDictionary *> *)entries {
-    NSUInteger added = 0;
-    NSMutableArray<NSString *> *failures = [NSMutableArray array];
-    for (NSDictionary *entry in entries) {
-        NSError *error = nil;
-        if ([entry[LCUpdaterSourceEntryKindKey]
-                isEqualToString:LCUpdaterSourceEntryKindGitHub]) {
-            error = [[LCUpdaterService sharedService]
-                addGitHubRepoFromInput:entry[LCUpdaterSourceEntryValueKey]];
-        } else {
-            error = [[LCUpdaterService sharedService]
-                addJSONSourceURLString:entry[LCUpdaterSourceEntryValueKey]];
-        }
-        if (error) {
-            [failures addObject:[NSString stringWithFormat:@"%@: %@",
-                entry[LCUpdaterSourceEntryValueKey] ?: @"",
-                LCUpdaterLocalizedErrorMessage(error) ?: @""]];
-        } else {
-            added++;
-        }
-    }
-    if (added > 0 && failures.count == 0) {
+    // One batch add: the per-entry loop canonicalized and
+    // persisted the whole list per entry on the main
+    // thread (O(N^2) at the 500-entry parse cap).
+    NSDictionary<NSString *, NSNumber *> *result =
+        [[LCUpdaterService sharedService]
+            addSourceEntries:entries];
+    NSUInteger added = result[@"added"].unsignedIntegerValue;
+    NSArray<NSString *> *failures =
+        LCUpdaterBatchAddFailureLines(result);
+    NSUInteger failed = result[@"duplicates"].unsignedIntegerValue +
+        result[@"invalid"].unsignedIntegerValue +
+        result[@"truncated"].unsignedIntegerValue;
+    if (added > 0 && failed == 0) {
         LCUpdaterNotifyHaptic(YES);
         [self dismissViewControllerAnimated:YES completion:^{
             LCUpdaterShowToastGlobal(
@@ -4976,7 +5218,7 @@ LCUpdaterDetectSourcesInText(NSString *text) {
     }
     _errorLabel.text = failures.count
         ? LCLocalizedFormat(@"Added %lu, failed %lu:\n%@",
-              (unsigned long)added, (unsigned long)failures.count,
+              (unsigned long)added, (unsigned long)failed,
               [failures componentsJoinedByString:@"\n"])
         : LCLocalized(@"Unable to Add");
     _errorLabel.hidden = NO;
@@ -5124,6 +5366,11 @@ void LCUpdaterImportSourcesFromClipboard(UIViewController *host) {
         LCLocalizedFormat(@"Invalid entries: %lu",
             (unsigned long)parsed.invalidCount),
         nil];
+    if (parsed.truncatedCount) {
+        [lines addObject:LCLocalizedFormat(
+            @"Skipped over limit: %lu",
+            (unsigned long)parsed.truncatedCount)];
+    }
     NSUInteger previewCount = MIN(classified.addedEntries.count, (NSUInteger)5);
     for (NSUInteger i = 0; i < previewCount; i++) {
         [lines addObject:classified.addedEntries[i]
@@ -5146,28 +5393,19 @@ void LCUpdaterImportSourcesFromClipboard(UIViewController *host) {
                   style:UIAlertActionStyleDefault
                 handler:^(__unused UIAlertAction *action) {
         UIViewController *controller = weakHost;
-        NSUInteger added = 0;
-        NSMutableArray<NSString *> *failures = [NSMutableArray array];
-        for (NSDictionary *entry in addedEntries) {
-            NSError *error = nil;
-            if ([entry[LCUpdaterSourceEntryKindKey]
-                    isEqualToString:LCUpdaterSourceEntryKindGitHub]) {
-                error = [[LCUpdaterService sharedService]
-                    addGitHubRepoFromInput:
-                        entry[LCUpdaterSourceEntryValueKey]];
-            } else {
-                error = [[LCUpdaterService sharedService]
-                    addJSONSourceURLString:
-                        entry[LCUpdaterSourceEntryValueKey]];
-            }
-            if (!error) {
-                added++;
-            } else {
-                [failures addObject:[NSString stringWithFormat:@"%@: %@",
-                    entry[LCUpdaterSourceEntryValueKey] ?: @"",
-                    LCUpdaterLocalizedErrorMessage(error) ?: @""]];
-            }
-        }
+        // One batch add (see addEntries:): per-entry adds
+        // persisted the whole list per entry on main.
+        NSDictionary<NSString *, NSNumber *> *result =
+            [[LCUpdaterService sharedService]
+                addSourceEntries:addedEntries];
+        NSUInteger added =
+            result[@"added"].unsignedIntegerValue;
+        NSArray<NSString *> *failures =
+            LCUpdaterBatchAddFailureLines(result);
+        NSUInteger failed =
+            result[@"duplicates"].unsignedIntegerValue +
+            result[@"invalid"].unsignedIntegerValue +
+            result[@"truncated"].unsignedIntegerValue;
         if (added > 0) {
             LCUpdaterRefreshAfterSourceChange();
         }
@@ -5177,11 +5415,11 @@ void LCUpdaterImportSourcesFromClipboard(UIViewController *host) {
                 ? LCLocalizedFormat(
                       @"Sources added: %lu, failed: %lu\n%@",
                       (unsigned long)added,
-                      (unsigned long)failures.count,
+                      (unsigned long)failed,
                       [failures componentsJoinedByString:@"\n"])
                 : LCLocalizedFormat(@"Sources added: %lu",
                       (unsigned long)added),
-            added > 0 && failures.count == 0);
+            added > 0 && failed == 0);
     }];
     confirm.enabled = classified.addedEntries.count > 0;
     [alert addAction:confirm];

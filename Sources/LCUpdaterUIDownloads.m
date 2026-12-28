@@ -325,6 +325,32 @@ static void LCSetButtonTitleIfChanged(UIButton *button,
     }
     return self;
 }
+/// The buttons are 32pt tall in a stack exactly one row
+/// tall: their ExpandedHitButton 44pt region extends past
+/// the stack bounds, where hit testing never reaches it
+/// (the root view does not reroute touches that land in a
+/// table). Reroute plain-area touches inside the cell to
+/// a button whose expanded frame contains the point, so
+/// the 44pt hit height is real. Touches on a real control
+/// (the buttons themselves at their true frame) keep the
+/// system result.
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    UIView *hit = [super hitTest:point withEvent:event];
+    if (!hit || [hit isKindOfClass:[UIControl class]]) {
+        return hit;
+    }
+    for (UIButton *button in @[_primaryButton, _secondaryButton]) {
+        if (button.hidden || !button.enabled ||
+            button.alpha < 0.01) {
+            continue;
+        }
+        CGPoint local = [self convertPoint:point toView:button];
+        if ([button pointInside:local withEvent:event]) {
+            return button;
+        }
+    }
+    return hit;
+}
 - (void)handlePrimary {
     if (self.primaryHandler) { self.primaryHandler(); }
 }
@@ -641,6 +667,29 @@ static dispatch_queue_t LCDownloadsInstallQueue(void) {
 }
 static NSMutableSet<NSString *> *sDownloadsInstallPrepPaths;
 
+/// Confirm-card subtitle identity for a direct-link archive:
+/// "Direct Link · host" from the index canonical source URL
+/// (host only — a signed query never reaches the card),
+/// mirroring the in-memory direct flow's subtitle.
+static LCUpdaterSourceDisplayIdentity *
+LCDownloadsDirectLinkDisplayIdentity(NSString *canonicalSourceURL) {
+    LCUpdaterSourceDisplayIdentity *identity =
+        [[LCUpdaterSourceDisplayIdentity alloc] init];
+    NSString *host =
+        [NSURL URLWithString:canonicalSourceURL ?: @""].host ?: @"";
+    NSString *label = host.length
+        ? [NSString stringWithFormat:@"%@ · %@",
+              LCLocalized(@"Direct Link"), host]
+        : LCLocalized(@"Direct Link");
+    identity.stableKey = LCUpdaterDirectIPASourceKey;
+    identity.humanName = LCLocalized(@"Direct Link");
+    identity.spokenOrigin = host;
+    identity.wideDisplayName = label;
+    identity.gridDisplayName = label;
+    identity.accessibleLabel = label;
+    return identity;
+}
+
 /// Install (or roll back to) an archived IPA through the existing
 /// confirm flow: backup status first, verify, then the same
 /// file:// handoff as a fresh download. LiveContainer does the
@@ -685,20 +734,99 @@ void LCUpdaterInstallArchivedIPA(
     // version can still carry an older IPA whose install needs
     // the backup guard. The declared version still rides the
     // confirm/handoff for alias recording below.
-    NSString *effectiveTargetVersion =
+    __block NSString *effectiveTargetVersion =
         archived.actualVersion.length
             ? archived.actualVersion
             : (archivedCleanVersion ?: archived.version);
-    NSString *effectiveTargetBuild =
+    __block NSString *effectiveTargetBuild =
         archived.actualVersion.length
             ? archived.actualBuild : archived.buildVersion;
-    BOOL replaces = LCUpdaterInstallReplacesInstalledVersionBuild(
-        installedVersion, installedBuild,
-        effectiveTargetVersion, effectiveTargetBuild);
+    __block BOOL replaces =
+        LCUpdaterInstallReplacesInstalledVersionBuild(
+            installedVersion, installedBuild,
+            effectiveTargetVersion, effectiveTargetBuild);
     dispatch_async(LCDownloadsInstallQueue(), ^{
-        BOOL rollback = [manager isRollbackArchive:archived
-                                  installedVersion:installedVersion
-                                    installedBuild:installedBuild];
+        NSDictionary *archiveEntry =
+            [manager archiveIndexEntryForFileName:archived.fileName];
+        // Direct-link archive (marker in the index sourceKey
+        // slot): the index name/version are file-name
+        // placeholders, so read the IPA's actual identity
+        // here and drive confirm/handoff from it, exactly
+        // like the in-memory direct flow — actual name and
+        // version on the card, actual version with empty
+        // source/asset keys at handoff, no alias recorded.
+        BOOL directLink = LCUpdaterIsDirectLinkSourceKey(
+            LCSafeString(archiveEntry[@"sourceKey"]));
+        NSString *directActualName = nil;
+        NSString *directActualVersion = nil;
+        NSString *directActualBuild = nil;
+        NSString *directActualBundle = nil;
+        if (directLink) {
+            LCUpdaterIPAInfo *info =
+                LCUpdaterReadIPAInfo(archived.filePath);
+            directActualName = info.displayName.length
+                ? info.displayName : archived.appName;
+            directActualVersion = info.version.length
+                ? info.version
+                : (archived.actualVersion.length
+                       ? archived.actualVersion
+                       : LCSafeString(
+                             archiveEntry[@"actualVersion"]));
+            directActualBuild = info.version.length
+                ? info.buildVersion
+                : (archived.actualVersion.length
+                       ? archived.actualBuild
+                       : LCSafeString(
+                             archiveEntry[@"actualBuild"]));
+            directActualBundle = info.bundleIdentifier.length
+                ? info.bundleIdentifier
+                : (archived.actualBundleIdentifier.length
+                       ? archived.actualBundleIdentifier
+                       : LCSafeString(
+                             archiveEntry[@"actualBundleIdentifier"]));
+            if (!LCUpdaterDirectIPAActualIdentityReadable(
+                    directActualBundle, directActualVersion)) {
+                // Nothing was ever declared for a direct
+                // link, so an unreadable IPA proves nothing:
+                // refuse instead of confirming a placeholder
+                // (same gate as the download flow). No pin or
+                // backup has been taken yet.
+                LCUpdaterLog(
+                    @"Direct-link archive identity unreadable, "
+                    @"refusing reinstall: %@",
+                    archived.fileName);
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [sDownloadsInstallPrepPaths
+                        removeObject:archived.filePath];
+                    UIViewController *presenter = weakHost;
+                    if (presenter) {
+                        LCUpdaterShowToastOnController(
+                            presenter,
+                            LCLocalized(@"The downloaded file is not a readable IPA. It was not handed to LiveContainer."),
+                            LCUpdaterToastStyleWarning);
+                    } else {
+                        LCUpdaterShowToastGlobal(
+                            LCLocalized(@"The downloaded file is not a readable IPA. It was not handed to LiveContainer."),
+                            LCUpdaterToastStyleWarning);
+                    }
+                });
+                return;
+            }
+            effectiveTargetVersion = directActualVersion;
+            effectiveTargetBuild = directActualBuild;
+            replaces =
+                LCUpdaterInstallReplacesInstalledVersionBuild(
+                    installedVersion, installedBuild,
+                    effectiveTargetVersion, effectiveTargetBuild);
+        }
+        BOOL rollback = directLink
+            ? (directActualBundle.length > 0 &&
+               LCUpdaterArchiveVersionBuildIsRollback(
+                   directActualVersion, directActualBuild,
+                   installedVersion, installedBuild))
+            : [manager isRollbackArchive:archived
+                        installedVersion:installedVersion
+                          installedBuild:installedBuild];
         NSString *backupPath = nil;
         NSString *backupDesignation = nil;
         NSString *backupStatus = nil;
@@ -707,9 +835,11 @@ void LCUpdaterInstallArchivedIPA(
             BOOL backupProtected = NO;
             LCUpdaterArchivedIPA *backup =
                 [manager preparePreUpdateBackupForBundleIdentifier:
-                             archived.actualBundleIdentifier.length
-                                 ? archived.actualBundleIdentifier
-                                 : archived.bundleIdentifier
+                             directLink
+                                 ? directActualBundle
+                                 : (archived.actualBundleIdentifier.length
+                                        ? archived.actualBundleIdentifier
+                                        : archived.bundleIdentifier)
                                                     currentVersion:
                                                         installedVersion
                                                       currentBuild:
@@ -732,8 +862,6 @@ void LCUpdaterInstallArchivedIPA(
                 backup, backupProtected, installedVersion,
                 &backupWarning);
         }
-        NSDictionary *archiveEntry =
-            [manager archiveIndexEntryForFileName:archived.fileName];
         // Our pin, held from before the sheet presents
         // through verify until the handoff registers (or
         // cancel/failure releases it below).
@@ -777,17 +905,34 @@ void LCUpdaterInstallArchivedIPA(
             // strict-block the legit actual bundle. The declared tag
             // still rides the handoff below for alias recording, and
             // the sheet still shows it as the target version.
-            LCUpdaterConfirmInstall(presenter, archived.appName,
-                installedVersion, archived.version, nil, nil,
+            // Direct-link archive: no declared tag exists — the
+            // sheet shows the IPA's actual name/version (never
+            // the file-name placeholder) with the direct-link
+            // subtitle, and the handoff below carries the
+            // actual version with empty source/asset keys.
+            LCUpdaterConfirmInstall(presenter,
+                directLink ? directActualName : archived.appName,
+                installedVersion,
+                directLink ? directActualVersion : archived.version,
+                nil,
+                directLink
+                    ? LCDownloadsDirectLinkDisplayIdentity(
+                          LCSafeString(
+                              archiveEntry[@"canonicalSourceURL"]))
+                    : nil,
                 rollback ? LCLocalized(@"Roll Back")
                          : LCLocalized(@"Install"),
                 nil, installedIcon, archived.filePath,
-                LCUpdaterEffectiveArchiveBundleIdentifier(
-                    archived.actualBundleIdentifier,
-                    archived.bundleIdentifier),
+                directLink
+                    ? directActualBundle
+                    : LCUpdaterEffectiveArchiveBundleIdentifier(
+                          archived.actualBundleIdentifier,
+                          archived.bundleIdentifier),
                 backupStatus, backupWarning,
                 effectiveTargetVersion, effectiveTargetBuild,
-                LCSafeNumber(archiveEntry[@"declaredSize"]),
+                directLink
+                    ? nil
+                    : LCSafeNumber(archiveEntry[@"declaredSize"]),
                 rollback || backupPath.length > 0, installedBuild,
                 ^(NSString *actualBundleIdentifier) {
                 UIViewController *controller = weakHost;
@@ -799,13 +944,16 @@ void LCUpdaterInstallArchivedIPA(
                 NSString *handoffBundle =
                     actualBundleIdentifier.length
                     ? actualBundleIdentifier
-                    : (LCUpdaterEffectiveArchiveBundleIdentifier(
-                           archived.actualBundleIdentifier,
-                           archived.bundleIdentifier).length
-                           ? LCUpdaterEffectiveArchiveBundleIdentifier(
-                                 archived.actualBundleIdentifier,
-                                 archived.bundleIdentifier)
-                           : LCSafeString(entry[@"bundleIdentifier"]));
+                    : (directLink
+                           ? directActualBundle
+                           : (LCUpdaterEffectiveArchiveBundleIdentifier(
+                                  archived.actualBundleIdentifier,
+                                  archived.bundleIdentifier).length
+                                  ? LCUpdaterEffectiveArchiveBundleIdentifier(
+                                        archived.actualBundleIdentifier,
+                                        archived.bundleIdentifier)
+                                  : LCSafeString(
+                                        entry[@"bundleIdentifier"])));
                 NSNumber *expectedSize =
                     LCSafeNumber(entry[@"actualSize"])
                     ?: LCSafeNumber(entry[@"size"]);
@@ -829,28 +977,46 @@ void LCUpdaterInstallArchivedIPA(
                         // source URL and the asset from the canonical
                         // download URL, so a Downloads reinstall still
                         // records the alias.
-                        NSString *entryDeclaredVersion =
-                            LCSafeString(entry[@"declaredVersion"]);
-                        NSString *entryDeclaredBuild =
-                            LCSafeString(entry[@"declaredBuild"]);
-                        NSString *targetVersion =
-                            entryDeclaredVersion.length
-                                ? entryDeclaredVersion
-                                : (archivedCleanVersion
-                                       ?: archived.version);
-                        NSString *targetBuild =
-                            entryDeclaredBuild.length
-                                ? entryDeclaredBuild
-                                : archived.buildVersion;
-                        NSString *sourceKey =
-                            LCSafeString(entry[@"sourceKey"])
-                            ?: LCUpdaterSourceKeyFromCanonicalSourceURL(
-                                   LCSafeString(
-                                       entry[@"canonicalSourceURL"]));
-                        NSString *assetKey =
-                            LCSafeString(entry[@"assetKey"])
-                            ?: LCSafeString(
-                                   entry[@"canonicalDownloadURL"]);
+                        // Direct-link archive: the index declared
+                        // version is a placeholder and its source
+                        // key is the marker — hand off the actual
+                        // version/build with empty source/asset
+                        // keys instead, so no alias is recorded
+                        // under the marker.
+                        NSString *targetVersion = nil;
+                        NSString *targetBuild = nil;
+                        NSString *sourceKey = nil;
+                        NSString *assetKey = nil;
+                        if (!LCUpdaterDirectLinkArchiveFacts(
+                                LCSafeString(entry[@"sourceKey"]),
+                                directActualVersion,
+                                directActualBuild,
+                                &targetVersion, &targetBuild,
+                                &sourceKey, &assetKey)) {
+                            NSString *entryDeclaredVersion =
+                                LCSafeString(
+                                    entry[@"declaredVersion"]);
+                            NSString *entryDeclaredBuild =
+                                LCSafeString(entry[@"declaredBuild"]);
+                            targetVersion =
+                                entryDeclaredVersion.length
+                                    ? entryDeclaredVersion
+                                    : (archivedCleanVersion
+                                           ?: archived.version);
+                            targetBuild =
+                                entryDeclaredBuild.length
+                                    ? entryDeclaredBuild
+                                    : archived.buildVersion;
+                            sourceKey =
+                                LCSafeString(entry[@"sourceKey"])
+                                ?: LCUpdaterSourceKeyFromCanonicalSourceURL(
+                                       LCSafeString(
+                                           entry[@"canonicalSourceURL"]));
+                            assetKey =
+                                LCSafeString(entry[@"assetKey"])
+                                ?: LCSafeString(
+                                       entry[@"canonicalDownloadURL"]);
+                        }
                         // Handoff registration, then pin release,
                         // in that order on the serial queue; the
                         // dismiss/install handoff to
@@ -882,7 +1048,10 @@ void LCUpdaterInstallArchivedIPA(
                                 LCUpdaterLog(
                                     @"Install handoff (archived%@): %@ %@ -> %@",
                                     rollback ? @", rollback" : @"",
-                                    archived.appName, archived.version,
+                                    directLink ? directActualName
+                                               : archived.appName,
+                                    directLink ? directActualVersion
+                                               : archived.version,
                                     archived.filePath);
                                 // Badge poll target is the actual
                                 // internal version
@@ -966,8 +1135,14 @@ static int64_t sDownloadsCachedArchivesTotalBytes;
     *installedVersionsByBundle;
 @property (nonatomic, strong) NSDictionary<NSString *, NSString *>
     *installedBuildsByBundle;
-@property (nonatomic, strong) NSDictionary<NSString *, UIImage *>
-    *installedIconsByBundle;
+/// Installed app by bundle, for the archived-row icon:
+/// the app itself, not its icon — storing every icon
+/// decoded the whole installed set on page open and
+/// retained it, defeating the lazy icon cache. Rows
+/// decode on display only.
+@property (nonatomic, strong)
+    NSDictionary<NSString *, LCInstalledApp *>
+        *installedAppsByBundle;
 @property (nonatomic, strong)
     NSDictionary<NSString *, LCSourceApp *> *libraryByBundle;
 @property (nonatomic, strong)
@@ -988,8 +1163,8 @@ LCDownloadsBuildSnapshotIndex(LCUpdaterSnapshot *snapshot) {
         [NSMutableDictionary dictionary];
     NSMutableDictionary<NSString *, NSString *> *installedBuilds =
         [NSMutableDictionary dictionary];
-    NSMutableDictionary<NSString *, UIImage *> *installedIcons =
-        [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, LCInstalledApp *>
+        *installedApps = [NSMutableDictionary dictionary];
     for (LCInstalledApp *app in snapshot.installedApps ?: @[]) {
         if (app.bundleIdentifier.length && app.version.length) {
             installed[app.bundleIdentifier.lowercaseString] = app.version;
@@ -998,14 +1173,21 @@ LCDownloadsBuildSnapshotIndex(LCUpdaterSnapshot *snapshot) {
                     app.buildVersion;
             }
         }
-        if (app.bundleIdentifier.length && app.icon) {
-            installedIcons[app.bundleIdentifier.lowercaseString] =
-                app.icon;
+        // Prefer a candidate carrying an icon (duplicate
+        // bundle IDs): a later icon-less entry must not
+        // evict an earlier icon-bearing one. hasIcon is
+        // the cheap existence check — no decode here.
+        if (app.bundleIdentifier.length &&
+            (app.hasIcon ||
+             !installedApps[app.bundleIdentifier
+                                .lowercaseString])) {
+            installedApps[app.bundleIdentifier.lowercaseString] =
+                app;
         }
     }
     index.installedVersionsByBundle = installed;
     index.installedBuildsByBundle = installedBuilds;
-    index.installedIconsByBundle = installedIcons;
+    index.installedAppsByBundle = installedApps;
     // Index the library once per snapshot (not per row):
     // bundle ID -> app, and "name|version" -> app for
     // archives whose declared/actual bundle matches no
@@ -1143,7 +1325,8 @@ static NSString *LCDownloadsDisplaySignature(
     BOOL _footerValid;
     NSDictionary<NSString *, NSString *> *_installedVersionsByBundle;
     NSDictionary<NSString *, NSString *> *_installedBuildsByBundle;
-    NSDictionary<NSString *, UIImage *> *_installedIconsByBundle;
+    NSDictionary<NSString *, LCInstalledApp *>
+        *_installedAppsByBundle;
     /// Library lookup for archived rows: archives carry no
     /// icon URL of their own, so the row icon/source name
     /// resolve through the snapshot library (bundle ID
@@ -1491,8 +1674,8 @@ static NSString *LCDownloadsDisplaySignature(
             index.installedVersionsByBundle;
         _installedBuildsByBundle =
             index.installedBuildsByBundle;
-        _installedIconsByBundle =
-            index.installedIconsByBundle;
+        _installedAppsByBundle =
+            index.installedAppsByBundle;
         _libraryByBundle = index.libraryByBundle;
         _libraryByNameVersion = index.libraryByNameVersion;
         _sourceDisplayMap = index.sourceDisplayMap;
@@ -1823,15 +2006,14 @@ static NSString *LCDownloadsDisplaySignature(
         // Installed/detail all apply one explicitly).
         LCSourceApp *libraryApp =
             [self libraryAppForArchivedIPA:archived];
-        UIImage *installedIcon = effectiveBundle.length
-            ? _installedIconsByBundle[
-                  effectiveBundle.lowercaseString] : nil;
         if (libraryApp.iconURL) {
             [cell applyIconURL:libraryApp.iconURL];
-        } else if (installedIcon) {
-            [cell applyIcon:installedIcon];
         } else {
-            [cell applyIcon:nil];
+            // Lazy decode for this displayed row only.
+            LCInstalledApp *installedApp = effectiveBundle.length
+                ? _installedAppsByBundle[
+                      effectiveBundle.lowercaseString] : nil;
+            [cell applyIcon:installedApp.icon];
         }
         NSString *sourceLabel =
             [self sourceDisplayLabelForArchivedIPA:archived
