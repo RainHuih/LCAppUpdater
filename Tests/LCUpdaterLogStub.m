@@ -9,3 +9,6 @@
 void LCUpdaterLog(NSString *format, ...) {
     (void)format;
 }
+
+void LCUpdaterLogInvalidateExactSecrets(void) {
+}
