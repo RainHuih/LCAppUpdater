@@ -5,45 +5,15 @@
 #import "LCUpdaterTokenPolicy.h"
 #import "LCUpdaterLog.h"
 #import "LCUpdaterModel.h"
-#import <Security/Security.h>
+#import "LCUpdaterKeychain.h"
 
 static NSString * const kKeychainService = @"LCAppUpdater";
 static NSString * const kKeychainAccount = @"GitHubToken";
 
-static NSMutableDictionary *LCKeychainQueryForAccount(
-    NSString *account) {
-    return [@{
-        (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
-        (__bridge id)kSecAttrService: kKeychainService,
-        (__bridge id)kSecAttrAccount: account,
-    } mutableCopy];
-}
-
-static NSMutableDictionary *LCKeychainQuery(void) {
-    return LCKeychainQueryForAccount(kKeychainAccount);
-}
-
-/// Keychain token, or nil when absent/unreadable. A non-not-found
-/// error is reported via outStatus so the caller can log it (status
-/// only — never the token) and fall back to UserDefaults.
 static NSString *LCKeychainReadToken(OSStatus *outStatus) {
-    NSMutableDictionary *query = LCKeychainQuery();
-    query[(__bridge id)kSecReturnData] = @YES;
-    query[(__bridge id)kSecMatchLimit] = (__bridge id)kSecMatchLimitOne;
-    CFTypeRef result = NULL;
-    OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query,
-                                          &result);
-    if (outStatus) {
-        *outStatus = status;
-    }
-    if (status != errSecSuccess || !result) {
-        if (result) {
-            CFRelease(result);
-        }
-        return nil;
-    }
-    NSData *data = CFBridgingRelease(result);
-    if (![data isKindOfClass:[NSData class]]) {
+    NSData *data = LCUpdaterKeychainReadData(
+        kKeychainService, kKeychainAccount, outStatus);
+    if (!data) {
         return nil;
     }
     return LCUpdaterTokenTrimmedValue([[NSString alloc] initWithData:data
@@ -52,18 +22,8 @@ static NSString *LCKeychainReadToken(OSStatus *outStatus) {
 
 static BOOL LCKeychainWriteToken(NSString *token, OSStatus *outStatus) {
     NSData *data = [token dataUsingEncoding:NSUTF8StringEncoding];
-    NSDictionary *attributes = @{
-        (__bridge id)kSecValueData: data,
-        (__bridge id)kSecAttrAccessible:
-            (__bridge id)kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
-    };
-    OSStatus status = SecItemUpdate((__bridge CFDictionaryRef)LCKeychainQuery(),
-                                    (__bridge CFDictionaryRef)attributes);
-    if (status == errSecItemNotFound) {
-        NSMutableDictionary *item = LCKeychainQuery();
-        [item addEntriesFromDictionary:attributes];
-        status = SecItemAdd((__bridge CFDictionaryRef)item, NULL);
-    }
+    OSStatus status = LCUpdaterKeychainWriteData(
+        kKeychainService, kKeychainAccount, data, NO);
     if (outStatus) {
         *outStatus = status;
     }
@@ -71,7 +31,8 @@ static BOOL LCKeychainWriteToken(NSString *token, OSStatus *outStatus) {
 }
 
 static BOOL LCKeychainDeleteToken(OSStatus *outStatus) {
-    OSStatus status = SecItemDelete((__bridge CFDictionaryRef)LCKeychainQuery());
+    OSStatus status = LCUpdaterKeychainDelete(
+        kKeychainService, kKeychainAccount);
     if (outStatus) {
         *outStatus = status;
     }
@@ -352,25 +313,9 @@ static NSObject *LCUDIDLock(void) {
 
 static NSString *LCKeychainReadAccount(NSString *account,
                                        OSStatus *outStatus) {
-    NSMutableDictionary *query =
-        LCKeychainQueryForAccount(account);
-    query[(__bridge id)kSecReturnData] = @YES;
-    query[(__bridge id)kSecMatchLimit] =
-        (__bridge id)kSecMatchLimitOne;
-    CFTypeRef result = NULL;
-    OSStatus status = SecItemCopyMatching(
-        (__bridge CFDictionaryRef)query, &result);
-    if (outStatus) {
-        *outStatus = status;
-    }
-    if (status != errSecSuccess || !result) {
-        if (result) {
-            CFRelease(result);
-        }
-        return nil;
-    }
-    NSData *data = CFBridgingRelease(result);
-    if (![data isKindOfClass:[NSData class]]) {
+    NSData *data = LCUpdaterKeychainReadData(
+        kKeychainService, account, outStatus);
+    if (!data) {
         return nil;
     }
     NSString *value = [[NSString alloc]
@@ -385,33 +330,17 @@ static BOOL LCKeychainWriteAccount(NSString *account,
                                    NSString *value,
                                    OSStatus *outStatus) {
     if (!value.length) {
-        OSStatus status = SecItemDelete(
-            (__bridge CFDictionaryRef)
-                LCKeychainQueryForAccount(account));
+        OSStatus status = LCUpdaterKeychainDelete(
+            kKeychainService, account);
         if (outStatus) {
             *outStatus = status;
         }
         return status == errSecSuccess ||
             status == errSecItemNotFound;
     }
-    NSDictionary *attributes = @{
-        (__bridge id)kSecValueData:
-            [value dataUsingEncoding:NSUTF8StringEncoding],
-        (__bridge id)kSecAttrAccessible:
-            (__bridge id)
-                kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
-    };
-    OSStatus status = SecItemUpdate(
-        (__bridge CFDictionaryRef)
-            LCKeychainQueryForAccount(account),
-        (__bridge CFDictionaryRef)attributes);
-    if (status == errSecItemNotFound) {
-        NSMutableDictionary *item =
-            LCKeychainQueryForAccount(account);
-        [item addEntriesFromDictionary:attributes];
-        status = SecItemAdd(
-            (__bridge CFDictionaryRef)item, NULL);
-    }
+    OSStatus status = LCUpdaterKeychainWriteData(
+        kKeychainService, account,
+        [value dataUsingEncoding:NSUTF8StringEncoding], NO);
     if (outStatus) {
         *outStatus = status;
     }

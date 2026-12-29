@@ -56,6 +56,7 @@
 #import "LCUpdaterSyncPayload.h"
 #import "LCUpdaterTokenStore.h"
 #import "LCUpdaterTranslation.h"
+#import "LCUpdaterKeychain.h"
 #import "LCUpdaterTweaks.h"
 
 #import <Security/Security.h>
@@ -1356,14 +1357,6 @@ didCompleteWithError:(NSError *_Nullable)error {
 
 #pragma mark Key cache (Keychain, memory fallback)
 
-- (NSMutableDictionary *)keychainQuery {
-    return [@{
-        (__bridge id)kSecClass : (__bridge id)kSecClassGenericPassword,
-        (__bridge id)kSecAttrService : kSyncGistKeychainService,
-        (__bridge id)kSecAttrAccount : kSyncGistKeychainAccount,
-    } mutableCopy];
-}
-
 /// Load the cached key once per process. Any Keychain failure
 /// leaves the cache empty (the user re-enables with the
 /// password); the key is never read from or written to defaults.
@@ -1376,16 +1369,11 @@ didCompleteWithError:(NSError *_Nullable)error {
     // errSecInteractionNotAllowed before first unlock must retry
     // on the next sync instead of latching "no key" for the
     // whole process.
-    NSMutableDictionary *query = [self keychainQuery];
-    query[(__bridge id)kSecReturnData] = @YES;
-    query[(__bridge id)kSecMatchLimit] = (__bridge id)kSecMatchLimitOne;
-    CFTypeRef result = NULL;
-    OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query,
-                                          &result);
-    if (status != errSecSuccess || !result) {
-        if (result) {
-            CFRelease(result);
-        }
+    OSStatus status = errSecSuccess;
+    id rawData = LCUpdaterKeychainReadRaw(
+        kSyncGistKeychainService, kSyncGistKeychainAccount,
+        &status);
+    if (status != errSecSuccess || !rawData) {
         if (status == errSecItemNotFound) {
             _keyCacheLoaded = YES;
         } else {
@@ -1396,8 +1384,9 @@ didCompleteWithError:(NSError *_Nullable)error {
         return;
     }
     _keyCacheLoaded = YES;
-    NSData *data = CFBridgingRelease(result);
-    id json = [data isKindOfClass:[NSData class]]
+    NSData *data = [rawData isKindOfClass:[NSData class]]
+        ? rawData : nil;
+    id json = data
                   ? [NSJSONSerialization JSONObjectWithData:data
                                                     options:0
                                                       error:NULL]
@@ -1425,7 +1414,8 @@ didCompleteWithError:(NSError *_Nullable)error {
         // Delete the malformed item so it cannot shadow a later
         // adopt (update would keep failing against it).
         LCUpdaterLog(@"Cloud Sync cached key is malformed; deleting it");
-        SecItemDelete((__bridge CFDictionaryRef)[self keychainQuery]);
+        LCUpdaterKeychainDelete(kSyncGistKeychainService,
+                                kSyncGistKeychainAccount);
     }
 }
 
@@ -1466,23 +1456,12 @@ didCompleteWithError:(NSError *_Nullable)error {
         _keyMemoryOnly = YES;
         return NO;
     }
-    NSDictionary *attributes = @{
-        (__bridge id)kSecValueData : data,
-        (__bridge id)kSecAttrAccessible :
-            (__bridge id)kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
-    };
-    OSStatus status = SecItemUpdate(
-        (__bridge CFDictionaryRef)[self keychainQuery],
-        (__bridge CFDictionaryRef)attributes);
-    if (status != errSecSuccess) {
-        // A stale item (different accessibility, corrupted data)
-        // can make update/add fail forever; delete it and add
-        // fresh before giving up to memory-only.
-        SecItemDelete((__bridge CFDictionaryRef)[self keychainQuery]);
-        NSMutableDictionary *item = [self keychainQuery];
-        [item addEntriesFromDictionary:attributes];
-        status = SecItemAdd((__bridge CFDictionaryRef)item, NULL);
-    }
+    // Replace mode preserves stale-item recovery: any
+    // failed update deletes the old item and adds fresh
+    // before giving up to memory-only.
+    OSStatus status = LCUpdaterKeychainWriteData(
+        kSyncGistKeychainService, kSyncGistKeychainAccount,
+        data, YES);
     _keyMemoryOnly = status != errSecSuccess;
     if (_keyMemoryOnly) {
         LCUpdaterLog(@"Cloud Sync keychain write failed (%d); "
@@ -1506,7 +1485,8 @@ didCompleteWithError:(NSError *_Nullable)error {
     _keyCacheLoaded = YES;
     _keyMemoryOnly = NO;
     OSStatus status =
-        SecItemDelete((__bridge CFDictionaryRef)[self keychainQuery]);
+        LCUpdaterKeychainDelete(kSyncGistKeychainService,
+                                kSyncGistKeychainAccount);
     if (status != errSecSuccess && status != errSecItemNotFound) {
         LCUpdaterLog(@"Cloud Sync keychain delete failed (%d)", (int)status);
         return NO;
@@ -2657,29 +2637,14 @@ didCompleteWithError:(NSError *_Nullable)error {
         if (fallback.length) {
             [storedKeys addObject:fallback];
         }
-        NSDictionary *query = @{
-            (__bridge id)kSecClass :
-                (__bridge id)kSecClassGenericPassword,
-            (__bridge id)kSecAttrService : kSyncGistKeychainService,
-            (__bridge id)kSecAttrAccount : store[1],
-            (__bridge id)kSecReturnData : @YES,
-            (__bridge id)kSecMatchLimit :
-                (__bridge id)kSecMatchLimitOne,
-        };
-        CFTypeRef result = NULL;
-        OSStatus status =
-            SecItemCopyMatching((__bridge CFDictionaryRef)query, &result);
-        if (status == errSecSuccess && result) {
-            NSData *data = CFBridgingRelease(result);
-            NSString *key = [data isKindOfClass:[NSData class]]
-                ? [[NSString alloc] initWithData:data
-                                        encoding:NSUTF8StringEncoding]
-                : nil;
-            if (key.length) {
-                [storedKeys addObject:key];
-            }
-        } else if (result) {
-            CFRelease(result);
+        NSData *data = LCUpdaterKeychainReadData(
+            kSyncGistKeychainService, store[1], NULL);
+        NSString *key = data
+            ? [[NSString alloc] initWithData:data
+                                    encoding:NSUTF8StringEncoding]
+            : nil;
+        if (key.length) {
+            [storedKeys addObject:key];
         }
         for (NSString *storedKey in storedKeys) {
             NSString *trimmed = [storedKey

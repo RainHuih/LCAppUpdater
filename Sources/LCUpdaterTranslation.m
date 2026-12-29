@@ -4,8 +4,8 @@
 #import "LCUpdaterTranslation.h"
 #import "LCUpdaterLocalization.h"
 #import "LCUpdaterLog.h"
+#import "LCUpdaterKeychain.h"
 #import <CommonCrypto/CommonDigest.h>
-#import <Security/Security.h>
 #import <stdlib.h>
 #import <math.h>
 
@@ -1689,14 +1689,6 @@ static NSString *LCKeyStoreKeyForProvider(NSString *provider) {
     return [NSString stringWithFormat:@"%@%@", kKeyStoreKeyPrefix, provider];
 }
 
-static NSMutableDictionary *LCKeychainQueryForAccount(NSString *account) {
-    return [@{
-        (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
-        (__bridge id)kSecAttrService: kKeychainService,
-        (__bridge id)kSecAttrAccount: account,
-    } mutableCopy];
-}
-
 /// Origin of the current effective base URL, or nil when there is
 /// no effective endpoint.
 static NSString *LCEffectiveOrigin(void) {
@@ -1887,21 +1879,10 @@ static BOOL LCAttemptFallbackKeyMigration(NSDictionary *snapshot,
         [LCConfigCaptureLock() unlock];
         return NO;
     }
-    NSMutableDictionary *query = LCKeychainQueryForAccount(
-        LCKeychainAccountForProvider(provider));
-    NSDictionary *attributes = @{
-        (__bridge id)kSecValueData:
-            [fallback dataUsingEncoding:NSUTF8StringEncoding],
-        (__bridge id)kSecAttrAccessible:
-            (__bridge id)kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
-    };
-    OSStatus status = SecItemUpdate((__bridge CFDictionaryRef)query,
-                                    (__bridge CFDictionaryRef)attributes);
-    if (status == errSecItemNotFound) {
-        NSMutableDictionary *item = [query mutableCopy];
-        [item addEntriesFromDictionary:attributes];
-        status = SecItemAdd((__bridge CFDictionaryRef)item, NULL);
-    }
+    OSStatus status = LCUpdaterKeychainWriteData(
+        kKeychainService,
+        LCKeychainAccountForProvider(provider),
+        [fallback dataUsingEncoding:NSUTF8StringEncoding], NO);
     if (status != errSecSuccess || !stillFallback()) {
         // Write still failing (or the config moved): the
         // fallback copy remains authoritative; a Keychain
@@ -1922,22 +1903,14 @@ static BOOL LCAttemptFallbackKeyMigration(NSDictionary *snapshot,
     // fallback stays authoritative and migration retries
     // on the next memo-miss read.
     {
-        NSMutableDictionary *readQuery = [query mutableCopy];
-        readQuery[(__bridge id)kSecReturnData] = @YES;
-        readQuery[(__bridge id)kSecMatchLimit] =
-            (__bridge id)kSecMatchLimitOne;
-        CFTypeRef result = NULL;
-        OSStatus readStatus = SecItemCopyMatching(
-            (__bridge CFDictionaryRef)readQuery, &result);
-        NSString *readback = nil;
-        if (readStatus == errSecSuccess && result) {
-            NSData *data = CFBridgingRelease(result);
-            readback = LCTrimmed([[NSString alloc]
-                initWithData:data
-                    encoding:NSUTF8StringEncoding]);
-        } else if (result) {
-            CFRelease(result);
-        }
+        OSStatus readStatus = errSecSuccess;
+        NSData *data = LCUpdaterKeychainReadData(
+            kKeychainService,
+            LCKeychainAccountForProvider(provider),
+            &readStatus);
+        NSString *readback = data ? LCTrimmed([[NSString alloc]
+            initWithData:data
+                encoding:NSUTF8StringEncoding]) : nil;
         if (![readback isEqualToString:fallback] ||
             !stillFallback()) {
             LCUpdaterLog(
@@ -2045,22 +2018,16 @@ static NSString *LCUpdaterTranslationAPIKeyReadUncached(
         LCAttemptFallbackKeyMigration(snapshot, fallback);
         return fallback;
     }
-    NSMutableDictionary *query = LCKeychainQueryForAccount(
-        LCKeychainAccountForProvider(provider));
-    query[(__bridge id)kSecReturnData] = @YES;
-    query[(__bridge id)kSecMatchLimit] = (__bridge id)kSecMatchLimitOne;
-    CFTypeRef result = NULL;
-    OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query,
-                                          &result);
-    if (status == errSecSuccess && result) {
-        NSData *data = CFBridgingRelease(result);
+    OSStatus status = errSecSuccess;
+    NSData *data = LCUpdaterKeychainReadData(
+        kKeychainService,
+        LCKeychainAccountForProvider(provider), &status);
+    if (data) {
         NSString *key = LCTrimmed([[NSString alloc] initWithData:data
                                                         encoding:NSUTF8StringEncoding]);
         if (key) {
             return key;
         }
-    } else if (result) {
-        CFRelease(result);
     }
     if (LCUpdaterTranslationKeychainReadIsRetryable(status)) {
         LCUpdaterLog(@"Translation key Keychain read failed: %d", (int)status);
@@ -2115,17 +2082,7 @@ NSString *LCUpdaterTranslationConfigFingerprint(void) {
 /// Whether a Keychain item exists for an account, without
 /// reading the secret itself.
 static BOOL LCKeychainItemExists(NSString *account) {
-    NSMutableDictionary *query = LCKeychainQueryForAccount(account);
-    query[(__bridge id)kSecReturnAttributes] = @YES;
-    query[(__bridge id)kSecMatchLimit] =
-        (__bridge id)kSecMatchLimitOne;
-    CFTypeRef result = NULL;
-    OSStatus status = SecItemCopyMatching(
-        (__bridge CFDictionaryRef)query, &result);
-    if (result) {
-        CFRelease(result);
-    }
-    return status == errSecSuccess;
+    return LCUpdaterKeychainItemExists(kKeychainService, account);
 }
 
 LCUpdaterTranslationStoredKeyState
@@ -2255,25 +2212,15 @@ NSDictionary *LCUpdaterTranslationSyncSnapshot(void) {
             if (fallbackStore) {
                 storedKey = entry[@"fallback"];
             } else {
-                NSMutableDictionary *query =
-                    LCKeychainQueryForAccount(
-                        LCKeychainAccountForProvider(candidate));
-                query[(__bridge id)kSecReturnData] = @YES;
-                query[(__bridge id)kSecMatchLimit] =
-                    (__bridge id)kSecMatchLimitOne;
-                CFTypeRef result = NULL;
-                keychainStatus = SecItemCopyMatching(
-                    (__bridge CFDictionaryRef)query, &result);
-                if (keychainStatus == errSecSuccess && result) {
-                    NSData *data = CFBridgingRelease(result);
-                    storedKey = [data isKindOfClass:[NSData class]]
-                        ? LCTrimmed([[NSString alloc]
-                              initWithData:data
-                                  encoding:NSUTF8StringEncoding])
-                        : nil;
-                } else if (result) {
-                    CFRelease(result);
-                }
+                NSData *data = LCUpdaterKeychainReadData(
+                    kKeychainService,
+                    LCKeychainAccountForProvider(candidate),
+                    &keychainStatus);
+                storedKey = data
+                    ? LCTrimmed([[NSString alloc]
+                          initWithData:data
+                              encoding:NSUTF8StringEncoding])
+                    : nil;
             }
             NSString *effectiveOrigin = entry[@"effectiveOrigin"];
             NSString *boundOrigin = entry[@"boundOrigin"];
@@ -2400,8 +2347,8 @@ NSDictionary *LCUpdaterTranslationSyncSnapshot(void) {
 /// already gone), so a clear can report the failure instead
 /// of claiming the key is deleted.
 static BOOL LCCleanLegacyKeyStores(NSUserDefaults *defaults) {
-    OSStatus status = SecItemDelete((__bridge CFDictionaryRef)
-        LCKeychainQueryForAccount(kKeychainAccount));
+    OSStatus status = LCUpdaterKeychainDelete(
+        kKeychainService, kKeychainAccount);
     [defaults removeObjectForKey:kFallbackKey];
     if (status != errSecSuccess &&
         status != errSecItemNotFound) {
@@ -2425,23 +2372,12 @@ NSArray<NSString *> *LCUpdaterTranslationAllStoredAPIKeys(void) {
         [fallbackKeys addObject:LCFallbackKeyForProvider(provider)];
     }
     for (NSString *account in accounts) {
-        NSMutableDictionary *query =
-            LCKeychainQueryForAccount(account);
-        query[(__bridge id)kSecReturnData] = @YES;
-        query[(__bridge id)kSecMatchLimit] =
-            (__bridge id)kSecMatchLimitOne;
-        CFTypeRef result = NULL;
-        OSStatus status = SecItemCopyMatching(
-            (__bridge CFDictionaryRef)query, &result);
-        if (status == errSecSuccess && result) {
-            NSData *data = CFBridgingRelease(result);
-            NSString *key = LCTrimmed([[NSString alloc]
-                initWithData:data encoding:NSUTF8StringEncoding]);
-            if (key.length) {
-                [keys addObject:key];
-            }
-        } else if (result) {
-            CFRelease(result);
+        NSData *data = LCUpdaterKeychainReadData(
+            kKeychainService, account, NULL);
+        NSString *key = data ? LCTrimmed([[NSString alloc]
+            initWithData:data encoding:NSUTF8StringEncoding]) : nil;
+        if (key.length) {
+            [keys addObject:key];
         }
     }
     for (NSString *fallbackKey in fallbackKeys) {
@@ -2494,9 +2430,9 @@ LCAPIKeyWriteLocked(NSString *key, BOOL allowPlaintext) {
         }
         BOOL hadStored = LCUpdaterTranslationAPIKeyHasStored() ||
             LCTrimmed([defaults stringForKey:keyHostKey]).length > 0;
-        OSStatus deleteStatus = SecItemDelete(
-            (__bridge CFDictionaryRef)LCKeychainQueryForAccount(
-                LCKeychainAccountForProvider(provider)));
+        OSStatus deleteStatus = LCUpdaterKeychainDelete(
+            kKeychainService,
+            LCKeychainAccountForProvider(provider));
         BOOL deleted = deleteStatus == errSecSuccess ||
             deleteStatus == errSecItemNotFound;
         if (!deleted) {
@@ -2532,47 +2468,27 @@ LCAPIKeyWriteLocked(NSString *key, BOOL allowPlaintext) {
     // unreadable until re-entered after a base exists — binding
     // lazily on first read would let a restored base claim it.
     NSString *effectiveOrigin = capturedOrigin;
-    NSMutableDictionary *query = LCKeychainQueryForAccount(
-        LCKeychainAccountForProvider(provider));
+    NSString *keychainAccount =
+        LCKeychainAccountForProvider(provider);
     // Raw previous item, for rollback if the config moves
     // mid-write: previousKey is the READABLE key (nil for
     // an other-origin item, the fallback copy when the
     // fallback store is authoritative), and rolling back
     // to it would delete an other-origin item or persist
     // the fallback copy into the Keychain.
-    NSData *previousItemData = nil;
-    BOOL previousItemKnown = NO;
-    {
-        NSMutableDictionary *readQuery = [query mutableCopy];
-        readQuery[(__bridge id)kSecReturnData] = @YES;
-        readQuery[(__bridge id)kSecMatchLimit] =
-            (__bridge id)kSecMatchLimitOne;
-        CFTypeRef result = NULL;
-        OSStatus readStatus = SecItemCopyMatching(
-            (__bridge CFDictionaryRef)readQuery, &result);
-        if (readStatus == errSecSuccess && result) {
-            previousItemData = CFBridgingRelease(result);
-            previousItemKnown = YES;
-        } else {
-            if (result) {
-                CFRelease(result);
-            }
-            previousItemKnown =
-                readStatus == errSecItemNotFound;
-        }
+    OSStatus previousReadStatus = errSecSuccess;
+    NSData *previousItemData = LCUpdaterKeychainReadData(
+        kKeychainService, keychainAccount,
+        &previousReadStatus);
+    BOOL previousItemKnown =
+        previousReadStatus == errSecSuccess ||
+        previousReadStatus == errSecItemNotFound;
+    if (previousReadStatus != errSecSuccess) {
+        previousItemData = nil;
     }
-    NSDictionary *attributes = @{
-        (__bridge id)kSecValueData: [key dataUsingEncoding:NSUTF8StringEncoding],
-        (__bridge id)kSecAttrAccessible:
-            (__bridge id)kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
-    };
-    OSStatus status = SecItemUpdate((__bridge CFDictionaryRef)query,
-                                    (__bridge CFDictionaryRef)attributes);
-    if (status == errSecItemNotFound) {
-        NSMutableDictionary *item = [query mutableCopy];
-        [item addEntriesFromDictionary:attributes];
-        status = SecItemAdd((__bridge CFDictionaryRef)item, NULL);
-    }
+    OSStatus status = LCUpdaterKeychainWriteData(
+        kKeychainService, keychainAccount,
+        [key dataUsingEncoding:NSUTF8StringEncoding], NO);
     if (status == errSecSuccess) {
         if (!stillCurrent()) {
             // Config moved under the write (direct defaults
@@ -2581,18 +2497,16 @@ LCAPIKeyWriteLocked(NSString *key, BOOL allowPlaintext) {
             // nothing — no binding/marker for a provider/
             // origin that is no longer current.
             if (previousItemKnown && previousItemData) {
-                NSDictionary *rollback = @{
-                    (__bridge id)kSecValueData:
-                        previousItemData,
-                };
-                SecItemUpdate((__bridge CFDictionaryRef)query,
-                              (__bridge CFDictionaryRef)rollback);
+                LCUpdaterKeychainUpdateData(
+                    kKeychainService, keychainAccount,
+                    previousItemData, NO);
             } else {
                 // No previous item (or it was unreadable):
                 // removing the just-written item is the
                 // fail-closed side — the new key must not
                 // become readable under a moved config.
-                SecItemDelete((__bridge CFDictionaryRef)query);
+                LCUpdaterKeychainDelete(
+                    kKeychainService, keychainAccount);
             }
             LCInvalidateAPIKeyMemo();
             return LCUpdaterTranslationKeyWriteFailed;
@@ -2636,8 +2550,8 @@ LCAPIKeyWriteLocked(NSString *key, BOOL allowPlaintext) {
     // record the store in case the delete also fails. The
     // delete result is surfaced distinctly: a surviving
     // old item is a stale secret the marker merely hides.
-    OSStatus deleteStatus =
-        SecItemDelete((__bridge CFDictionaryRef)query);
+    OSStatus deleteStatus = LCUpdaterKeychainDelete(
+        kKeychainService, keychainAccount);
     BOOL staleItem = deleteStatus != errSecSuccess &&
         deleteStatus != errSecItemNotFound;
     if (staleItem) {

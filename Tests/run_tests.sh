@@ -247,7 +247,8 @@ run_test LCUpdaterBatchPolicy "" Sources/LCUpdaterVersionOrder.m Sources/LCUpdat
 run_test LCUpdaterSourceDecode "-lz" Sources/LCUpdaterSourceDecode.m Sources/LCUpdaterBundledKeystream.m Sources/LCUpdaterLocalization.m Tests/LCUpdaterSourceDecodeTests.m
 run_test LCUpdaterAutoCheckPolicy "" Sources/LCUpdaterAutoCheckPolicy.m Tests/LCUpdaterAutoCheckPolicyTests.m
 run_test LCUpdaterGitHubSearchPolicy "" Sources/LCUpdaterGitHubSearchPolicy.m Tests/LCUpdaterGitHubSearchPolicyTests.m
-run_test LCUpdaterTranslation "-framework Security -lz" Sources/LCUpdaterTranslation.m Sources/LCUpdaterLocalization.m Tests/LCUpdaterLogStub.m Tests/LCUpdaterTranslationTests.m
+run_test LCUpdaterTranslation "-framework Security -lz" Sources/LCUpdaterTranslation.m Sources/LCUpdaterKeychain.m Sources/LCUpdaterLocalization.m Tests/LCUpdaterLogStub.m Tests/LCUpdaterTranslationTests.m
+run_test LCUpdaterKeychain "-framework Security" Sources/LCUpdaterKeychain.m Tests/LCUpdaterKeychainTests.m
 run_test LCUpdaterUnlockPolicy "" Sources/LCUpdaterUnlockPolicy.m Tests/LCUpdaterUnlockPolicyTests.m
 run_test LCUpdaterSpeedIPAInfo "-lz" Sources/LCUpdaterDownloadSpeedPolicy.m Sources/LCUpdaterVersionOrder.m Sources/LCUpdaterIPAInfo.m Tests/LCUpdaterSpeedIPAInfoTests.m
 run_test LCUpdaterRepoImportPolicy "" Sources/LCUpdaterRepoImportPolicy.m Tests/LCUpdaterRepoImportPolicyTests.m
