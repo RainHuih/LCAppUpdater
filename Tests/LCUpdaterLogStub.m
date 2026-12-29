@@ -10,5 +10,10 @@ void LCUpdaterLog(NSString *format, ...) {
     (void)format;
 }
 
+void LCUpdaterLogAtLevel(LCUpdaterLogLevel level, NSString *format, ...) {
+    (void)level;
+    (void)format;
+}
+
 void LCUpdaterLogInvalidateExactSecrets(void) {
 }

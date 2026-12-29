@@ -491,7 +491,7 @@ static void LCUpdaterPresentUnlockCardTimeout(UIViewController *host,
     if (LCUpdaterActiveUnlockCard == card) {
         LCUpdaterActiveUnlockCard = nil;
     }
-    LCUpdaterLog(@"Unlock card not presented (host busy)");
+    LCLogDebug(@"Unlock card not presented (host busy)");
     UIAlertController *failed = [UIAlertController
         alertControllerWithTitle:LCLocalized(@"Unlock Failed")
                          message:LCLocalized(@"Unlock could not start. Try again.")
@@ -523,7 +523,7 @@ static void LCUpdaterPresentUnlockCardAttempt(UIViewController *host,
     // card would surface stale over the first unlock's
     // waiting/result flow; the user re-taps after it ends.
     if (LCUpdaterActiveUnlockCard && LCUpdaterActiveUnlockCard != card) {
-        LCUpdaterLog(@"Unlock card dropped (another unlock active)");
+        LCLogWarn(@"Unlock card dropped (another unlock active)");
         UIViewController *target =
             LCUpdaterActiveUnlockCard.presentingViewController
                 ? (UIViewController *)LCUpdaterActiveUnlockCard
@@ -557,7 +557,7 @@ static void LCUpdaterPresentUnlockCardAttempt(UIViewController *host,
             if (LCUpdaterActiveUnlockCard == card) {
                 LCUpdaterActiveUnlockCard = nil;
             }
-            LCUpdaterLog(@"Unlock card dropped (host left)");
+            LCLogWarn(@"Unlock card dropped (host left)");
             return;
         }
         if (attempt < 50) {

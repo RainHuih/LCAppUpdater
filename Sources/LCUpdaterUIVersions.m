@@ -237,7 +237,7 @@ static BOOL LCDescriptionExceedsCollapsedLines(
     }
 }
 - (void)handleExpand {
-    LCUpdaterLog(@"ExpandDiag tap handler=%d", self.expandHandler != nil);
+    LCLogDebug(@"ExpandDiag tap handler=%d", self.expandHandler != nil);
     if (self.expandHandler) {
         self.expandHandler();
     }
@@ -750,7 +750,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
 }
 - (void)logDetailTiming:(NSString *)stage {
     if (_detailTimingStart > 0) {
-        LCUpdaterLog(@"DetailTiming %@: %.1fms versions=%lu",
+        LCLogDebug(@"DetailTiming %@: %.1fms versions=%lu",
             stage,
             ([NSDate timeIntervalSinceReferenceDate] -
              _detailTimingStart) * 1000.0,
@@ -1449,7 +1449,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
         // field hid the second, unconditional reload (a
         // header-only flush logged reload=no while still
         // reloading once).
-        LCUpdaterLog(@"DetailTiming coalesced-flush: %.1fms "
+        LCLogDebug(@"DetailTiming coalesced-flush: %.1fms "
                      @"applyModel=%.1fms header=%.1fms "
                      @"reloads=%lu reloadMs=%.1fms staged=%@ "
                      @"versions=%lu countsMatchPreHeader=%@ "
@@ -1556,7 +1556,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
         if (_pendingSnapshot && _pendingSnapshot != snapshot) {
             _pendingSnapshot = nil;
         }
-        LCUpdaterLog(@"DetailTiming snapshot-dedupe: "
+        LCLogDebug(@"DetailTiming snapshot-dedupe: "
                      @"gen=%lu library=%lu deduped=%lu page=%@",
             (unsigned long)snapshot.stateGeneration,
             (unsigned long)snapshot.library.count,
@@ -1749,7 +1749,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
                 ([NSDate timeIntervalSinceReferenceDate] -
                  pickerStart) * 1000.0;
             if (warmMs > 4.0 || pickerMs > 4.0) {
-                LCUpdaterLog(@"DetailTiming match-warmup: %.1fms "
+                LCLogDebug(@"DetailTiming match-warmup: %.1fms "
                              @"picker=%.1fms library=%lu",
                     warmMs, pickerMs,
                     (unsigned long)snapshot.library.count);
@@ -1986,7 +1986,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
         _navScanInstalled == _installed &&
         [_navScanBundle isEqualToString:_bundleIdentifier ?: @""] &&
         _navScanEnglish == navEnglish) {
-        LCUpdaterLog(@"DetailTiming nav-menu-dedupe: gen=%lu",
+        LCLogDebug(@"DetailTiming nav-menu-dedupe: gen=%lu",
             (unsigned long)navGeneration);
         return;
     }
@@ -2056,7 +2056,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
             ? [[LCUpdaterService sharedService]
                   ignoredEntryForBundleIdentifier:ignoreBundle]
             : nil;
-        LCUpdaterLog(@"DetailTiming nav-menu-scan: %.1fms",
+        LCLogDebug(@"DetailTiming nav-menu-scan: %.1fms",
             ([NSDate timeIntervalSinceReferenceDate] - navStart) * 1000.0);
         dispatch_async(dispatch_get_main_queue(), ^{
             LCUpdaterVersionsViewController *controller = weakSelf;
@@ -2237,7 +2237,7 @@ typedef struct {
         }
         // Single write for the whole dump: one log append
         // instead of up to 240.
-        LCUpdaterLog(@"%@", dump);
+        LCLogDebug(@"%@", dump);
     }
     _transitionFrameSamples = nil;
 }
@@ -2257,7 +2257,7 @@ typedef struct {
         // equal means the ~550ms is the animation itself
         // (system/LC container), completion >> duration with
         // large frame gaps means main-thread drag.
-        LCUpdaterLog(
+        LCLogDebug(
             @"DetailTiming transition-start: duration=%.0fms "
             @"interactive=%@ percent=%.2f",
             coordinator.transitionDuration * 1000.0,
@@ -2288,7 +2288,7 @@ typedef struct {
             LCUpdaterVersionsViewController *controller =
                 weakSelfTransition;
             if (controller) {
-                LCUpdaterLog(
+                LCLogInfo(
                     @"DetailTiming transition-complete: %.1fms "
                     @"cancelled=%@ frames=%lu maxGap=%.1fms "
                     @"layouts=%lu versions=%lu",
@@ -2342,7 +2342,7 @@ typedef struct {
         BOOL headerNeedsRefresh = LCTableHeaderNeedsRefresh(
             self.tableView,
             self.tableView.bounds.size.width);
-        LCUpdaterLog(
+        LCLogDebug(
             @"DetailTiming willAppear-header: width=%.1f "
             @"needsRefresh=%@ headerHeight=%.1f",
             self.tableView.bounds.size.width,
@@ -2364,7 +2364,7 @@ typedef struct {
             [self.view layoutIfNeeded];
             self.tableView.contentOffset = CGPointMake(
                 0, -self.tableView.adjustedContentInset.top);
-            LCUpdaterLog(
+            LCLogDebug(
                 @"DetailTiming willAppear-settle: "
                 @"headerHeight=%.1f insetTop=%.1f offsetY=%.1f",
                 self.tableView.tableHeaderView.frame.size.height,
@@ -2471,7 +2471,7 @@ typedef struct {
     [self logDetailTiming:@"viewDidAppear"];
     if (firstAppear && !_cellConfigAggregateLogged) {
         _cellConfigAggregateLogged = YES;
-        LCUpdaterLog(@"DetailTiming cell-config first-screen: "
+        LCLogDebug(@"DetailTiming cell-config first-screen: "
                      @"n=%lu avg=%.2fms max=%.2fms",
             (unsigned long)_cellConfigCount,
             _cellConfigCount
@@ -3349,7 +3349,7 @@ typedef struct {
                 controller->_installed != installed) {
                 return;
             }
-            LCUpdaterLog(@"DetailTiming pin-check: %.1fms pins=%@",
+            LCLogDebug(@"DetailTiming pin-check: %.1fms pins=%@",
                 pinMs, pinsBeyondHead ? @"yes" : @"no");
             // Merge resolutions the scan already paid for,
             // when the row cache still keys to this model.
@@ -3659,7 +3659,7 @@ typedef struct {
     }
     if ([self sectionKindAtIndex:indexPath.section] ==
             LCUpdaterVersionsSectionVersions) {
-        LCUpdaterLog(@"ExpandDiag willDisplay section=%ld "
+        LCLogDebug(@"ExpandDiag willDisplay section=%ld "
                      @"row=%ld height=%.1f expanded=%d anim=%d",
                      (long)indexPath.section, (long)indexPath.row,
                      height,
@@ -4287,7 +4287,7 @@ typedef struct {
     [cell setNotesExpanded:expanded
                    hasMore:previewTruncated || notesText.length > 180];
     if (expanded) {
-        LCUpdaterLog(@"ExpandDiag configure row=%ld "
+        LCLogDebug(@"ExpandDiag configure row=%ld "
                      @"notesLen=%lu renderedLen=%lu lines=%ld",
                      (long)versionIndex,
                      (unsigned long)notesText.length,
@@ -4487,14 +4487,14 @@ typedef struct {
         row < 0 ||
         row >= [self tableView:self.tableView
             numberOfRowsInSection:section]) {
-        LCUpdaterLog(@"ExpandDiag reload deferred counts "
+        LCLogWarn(@"ExpandDiag reload deferred counts "
                      @"match=%d section=%ld row=%ld",
                      countsMatch, (long)section, (long)row);
         [self scheduleCoalescedReloadData:YES header:YES];
         return;
     }
     if (![self coalescedReloadCanRunAllowingTracking:animated]) {
-        LCUpdaterLog(@"ExpandDiag reload deferred gate "
+        LCLogWarn(@"ExpandDiag reload deferred gate "
                      @"appeared=%d window=%d visibleTop=%d "
                      @"active=%d presented=%d transition=%d "
                      @"dragging=%d decelerating=%d tracking=%d "
@@ -4536,7 +4536,7 @@ typedef struct {
                 [controller scheduleCoalescedReloadData:NO header:NO];
             }
         }];
-        LCUpdaterLog(@"ExpandDiag reloadRows executed "
+        LCLogDebug(@"ExpandDiag reloadRows executed "
                      @"section=%ld row=%ld",
                      (long)section, (long)row);
         [self.tableView reloadRowsAtIndexPaths:
@@ -4770,7 +4770,7 @@ typedef struct {
                 .size.height;
         }
     }
-    LCUpdaterLog(@"ExpandDiag toggle section=%ld row=%ld %d->%d "
+    LCLogDebug(@"ExpandDiag toggle section=%ld row=%ld %d->%d "
                  @"heightBefore=%.1f",
                  (long)section, (long)versionIndex,
                  wasExpanded, !wasExpanded, heightBefore);
@@ -4782,7 +4782,7 @@ typedef struct {
                 indexOfObject:@(versionIndex)];
         }
         if (displayRow != NSNotFound && displayRow >= 0) {
-            LCUpdaterLog(@"ExpandDiag toggle row=%ld "
+            LCLogDebug(@"ExpandDiag toggle row=%ld "
                          @"heightAfter=%.1f",
                          (long)versionIndex,
                          [self.tableView
@@ -4803,7 +4803,7 @@ typedef struct {
     if ([self sectionKindAtIndex:indexPath.section] == LCUpdaterVersionsSectionVersions &&
         indexPath.row >= 0 &&
         indexPath.row < [self visibleVersionCount]) {
-        LCUpdaterLog(@"ExpandDiag didSelect row=%ld",
+        LCLogDebug(@"ExpandDiag didSelect row=%ld",
                      (long)indexPath.row);
         [self toggleNotesExpandedForRow:[self versionIndexForDisplayRow:indexPath.row]];
         return;
