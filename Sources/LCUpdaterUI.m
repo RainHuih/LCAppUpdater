@@ -525,8 +525,7 @@ NSString *LCUpdaterFittingCacheKey(
     config.titleLineBreakMode = NSLineBreakByClipping;
     config.title = action.title;
     button.configuration = config;
-    button.titleLabel.font = [UIFont systemFontOfSize:16
-                                               weight:UIFontWeightSemibold];
+    button.titleLabel.font = LCScaledFont(16, UIFontWeightSemibold);
     button.titleLabel.numberOfLines = 1;
     button.titleLabel.lineBreakMode = NSLineBreakByClipping;
     button.titleLabel.textAlignment = NSTextAlignmentCenter;
@@ -798,7 +797,9 @@ NSString *LCUpdaterFittingCacheKey(
         self.sheetPresentationController.detents = @[
             UISheetPresentationControllerDetent.mediumDetent];
     }
-    self.sheetPresentationController.prefersGrabberVisible = YES;
+    // modalInPresentation=YES: a grabber would promise a
+    // swipe-to-dismiss the card then refuses.
+    self.sheetPresentationController.prefersGrabberVisible = NO;
     self.sheetPresentationController.preferredCornerRadius = 28;
     LCUpdaterApplySolidSheetBackground(self);
 }
@@ -1834,7 +1835,8 @@ void LCUpdaterPresentWaitingAlertAttempt(UIViewController *host,
             alert.sheetPresentationController.detents = @[
                 UISheetPresentationControllerDetent.mediumDetent];
         }
-        alert.sheetPresentationController.prefersGrabberVisible = YES;
+        // Both cards are modalInPresentation; no grabber.
+        alert.sheetPresentationController.prefersGrabberVisible = NO;
         alert.sheetPresentationController.preferredCornerRadius = 28;
         LCUpdaterApplySolidSheetBackground(alert);
     }
@@ -3353,7 +3355,9 @@ void LCUpdaterInstallAppListSurfaces(
     [_hostView layoutIfNeeded];
     NSUInteger generation = ++_searchAnimationGeneration;
     _searchAnimating = YES;
-    [UIView animateWithDuration:0.25 delay:0
+    [UIView animateWithDuration:
+                UIAccessibilityIsReduceMotionEnabled() ? 0 : 0.25
+        delay:0
         options:UIViewAnimationOptionCurveEaseInOut |
                 UIViewAnimationOptionBeginFromCurrentState
         animations:^{
@@ -3411,7 +3415,9 @@ void LCUpdaterInstallAppListSurfaces(
     [_hostView layoutIfNeeded];
     NSUInteger generation = ++_searchAnimationGeneration;
     _searchAnimating = YES;
-    [UIView animateWithDuration:0.25 delay:0
+    [UIView animateWithDuration:
+                UIAccessibilityIsReduceMotionEnabled() ? 0 : 0.25
+        delay:0
         options:UIViewAnimationOptionCurveEaseInOut |
                 UIViewAnimationOptionBeginFromCurrentState
         animations:^{
@@ -5259,6 +5265,12 @@ NSAttributedString *LCDescriptionAttributedString(NSString *description) {
 @implementation LCUpdaterActionButton
 - (void)setHighlighted:(BOOL)highlighted {
     [super setHighlighted:highlighted];
+    if (UIAccessibilityIsReduceMotionEnabled()) {
+        // Keep the alpha cue, drop the scale motion.
+        self.alpha = highlighted ? 0.72 : 1.0;
+        self.transform = CGAffineTransformIdentity;
+        return;
+    }
     [UIView animateWithDuration:0.12
                           delay:0
                         options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
@@ -5417,7 +5429,7 @@ void LCApplyIconBorder(UIImageView *view) {
 UIImageView *LCMakeAppIconView(void) {
     UIImageView *view = [[UIImageView alloc] init];
     view.translatesAutoresizingMaskIntoConstraints = NO;
-    view.layer.cornerRadius = 11.0;
+    view.layer.cornerRadius = 12.0;
     view.layer.cornerCurve = kCACornerCurveContinuous;
     view.clipsToBounds = YES;
     view.contentMode = UIViewContentModeScaleAspectFill;
@@ -6358,6 +6370,8 @@ void LCDismissAndInstall(UIViewController *from, NSURL *url,
     message.numberOfLines = 3;
     message.adjustsFontForContentSizeCategory = YES;
     message.text = self.cardMessage;
+    // Empty message must not hold stack spacing open.
+    message.hidden = self.cardMessage.length == 0;
     UIButton *cancel = [UIButton buttonWithType:UIButtonTypeSystem];
     cancel.translatesAutoresizingMaskIntoConstraints = NO;
     UIButtonConfiguration *config = [UIButtonConfiguration grayButtonConfiguration];
@@ -6366,7 +6380,7 @@ void LCDismissAndInstall(UIViewController *from, NSURL *url,
     config.titleLineBreakMode = NSLineBreakByClipping;
     config.title = LCLocalized(@"Cancel");
     cancel.configuration = config;
-    cancel.titleLabel.font = LCScaledFont(15, UIFontWeightSemibold);
+    cancel.titleLabel.font = LCScaledFont(16, UIFontWeightSemibold);
     cancel.titleLabel.numberOfLines = 1;
     cancel.titleLabel.lineBreakMode = NSLineBreakByClipping;
     cancel.titleLabel.adjustsFontSizeToFitWidth = YES;
@@ -6940,7 +6954,7 @@ void LCUpdaterConfirmEnableDespiteConflicts(
     pauseConfig.image = [UIImage systemImageNamed:@"pause.fill"];
     pauseConfig.imagePadding = 6;
     pause.configuration = pauseConfig;
-    pause.titleLabel.font = LCScaledFont(15, UIFontWeightSemibold);
+    pause.titleLabel.font = LCScaledFont(16, UIFontWeightSemibold);
     pause.accessibilityLabel = LCLocalized(@"Pause");
     [pause addTarget:self action:@selector(pauseTapped)
         forControlEvents:UIControlEventTouchUpInside];
@@ -6954,7 +6968,7 @@ void LCUpdaterConfirmEnableDespiteConflicts(
         cancelConfig.baseForegroundColor = [UIColor systemRedColor];
     }
     cancel.configuration = cancelConfig;
-    cancel.titleLabel.font = LCScaledFont(15, UIFontWeightSemibold);
+    cancel.titleLabel.font = LCScaledFont(16, UIFontWeightSemibold);
     cancel.accessibilityLabel = LCLocalized(self.cancelDismissesCardOnly ? @"Close" : @"Cancel Download");
     [cancel addTarget:self action:@selector(cancelTapped)
         forControlEvents:UIControlEventTouchUpInside];
@@ -6987,7 +7001,7 @@ void LCUpdaterConfirmEnableDespiteConflicts(
         [UIImage systemImageNamed:@"arrow.down.circle"];
     backgroundConfig.imagePadding = 6;
     background.configuration = backgroundConfig;
-    background.titleLabel.font = LCScaledFont(15, UIFontWeightSemibold);
+    background.titleLabel.font = LCScaledFont(16, UIFontWeightSemibold);
     background.accessibilityLabel =
         LCLocalized(@"Download in Background");
     [background addTarget:self action:@selector(backgroundTapped)

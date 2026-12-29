@@ -3793,6 +3793,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
         cell.iconView.image = [UIImage systemImageNamed:@"puzzlepiece"];
         BOOL searching = _searchQuery.length > 0;
         cell.titleLabel.text = LCLocalized(searching ? @"No Results" : @"No Tweaks Yet");
+        cell.detailLabel.hidden = searching;
         cell.detailLabel.text = searching ? nil : LCLocalized(@"Tap + at the top right to import a .dylib, .deb or .framework from files, a URL, or a GitHub repo.");
         cell.actionButton.hidden = YES;
         cell.accessibilityLabel = cell.titleLabel.text;
@@ -3832,7 +3833,8 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     if (cell.enableSwitch.on != item.isEnabled) {
         cell.enableSwitch.on = item.isEnabled;
     }
-    cell.enableSwitch.accessibilityLabel = item.fileName;
+    cell.enableSwitch.accessibilityLabel = LCLocalizedFormat(
+        @"Enable %@", cleanedName.length ? cleanedName : (item.fileName ?: @""));
     // Batch selection owns the row: the switch / update button must
     // not fire underneath a selection tap.
     // Root self copy cannot be toggled; the UIAddOns

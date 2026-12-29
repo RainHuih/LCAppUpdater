@@ -986,6 +986,8 @@ static UIColor *LCSourceLetterTileColor(NSString *name) {
     self.iconView.tintColor = [UIColor tertiaryLabelColor];
     self.titleLabel.text = title;
     self.detailLabel.text = detail;
+    // Empty detail must not hold stack spacing open.
+    self.detailLabel.hidden = detail.length == 0;
     self.actionButton.hidden = actionTitle.length == 0;
     if (actionTitle.length) {
         LCStylePillButton(self.actionButton, actionTitle, LCPillStylePrimary);
