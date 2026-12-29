@@ -201,6 +201,18 @@ int main(void){@autoreleasepool{
  LCUpdaterIPAInfo *buildNewer=[[LCUpdaterIPAInfo alloc]init];
  buildNewer.bundleIdentifier=@"com.example.app"; buildNewer.version=@"1.2.3"; buildNewer.buildVersion=@"47";
  CHECK(LCUpdaterIPAIdentityCheckWithInstalled(buildNewer,@"com.example.app",@"1.2.3",@"46",YES,@"1.2.3",@"45")==LCUpdaterIPAIdentityWarning);
+ // Base-equal suffix difference: prerelease tag vs base IPA
+ // version is the same release (OK, incl. strict update
+ // where suffix rank would fake a direction inversion);
+ // reverse spelling too; different base still warns/blocks.
+ LCUpdaterIPAInfo *devBase=[[LCUpdaterIPAInfo alloc]init];
+ devBase.bundleIdentifier=@"com.example.app"; devBase.version=@"0.1"; devBase.buildVersion=@"5";
+ CHECK(LCUpdaterIPAIdentityCheckWithInstalled(devBase,@"com.example.app",@"v0.1-dev.5",nil,YES,@"0.1",@"4")==LCUpdaterIPAIdentityOK);
+ CHECK(LCUpdaterIPAIdentityCheckWithInstalled(devBase,@"com.example.app",@"0.1-dev.5",nil,NO,nil,nil)==LCUpdaterIPAIdentityOK);
+ LCUpdaterIPAInfo *devActual=[[LCUpdaterIPAInfo alloc]init];
+ devActual.bundleIdentifier=@"com.example.app"; devActual.version=@"0.1-dev.5"; devActual.buildVersion=@"5";
+ CHECK(LCUpdaterIPAIdentityCheckWithInstalled(devActual,@"com.example.app",@"0.1",nil,YES,@"0.1",@"4")==LCUpdaterIPAIdentityOK);
+ CHECK(LCUpdaterIPAIdentityCheckWithInstalled(devBase,@"com.example.app",@"v0.2-dev.1",nil,YES,@"0.1",@"4")==LCUpdaterIPAIdentityWarning);
  // M4/m9: symlink and case/normalization-variant identity
  // entries, overlapping local ranges, deep plist.
  {

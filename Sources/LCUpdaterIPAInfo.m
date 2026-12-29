@@ -711,6 +711,52 @@ static void LCSplitVersionBuild(NSString *value,
     if (outBuild) { *outBuild = suffixBuild; }
 }
 
+/// Numeric base of a version ("0.1-dev.5" -> "0.1",
+/// "1.2.3b1" -> "1.2.3"); nil when no numeric lead.
+static NSString *LCVersionBase(NSString *value) {
+    NSString *clean = nil;
+    LCSplitVersionBuild(value, &clean, NULL);
+    NSUInteger i = 0;
+    while (i < clean.length) {
+        unichar c = [clean characterAtIndex:i];
+        if ((c < '0' || c > '9') && c != '.') break;
+        i++;
+    }
+    if (!i) return nil;
+    NSString *base = [clean substringToIndex:i];
+    while ([base hasSuffix:@"."]) {
+        base = [base substringToIndex:base.length - 1];
+    }
+    return base.length ? base : nil;
+}
+
+/// YES when declared and actual share a numeric base and
+/// differ only by a suffix ("v0.1-dev.5" tag vs IPA "0.1",
+/// or the reverse): the same release, not a mismatch. The
+/// suffix rank (prerelease < release) must not turn this
+/// into a direction inversion against the installed base.
+static BOOL LCVersionBaseMatches(NSString *declared,
+                                 NSString *actual) {
+    NSString *declaredBase = LCVersionBase(declared);
+    NSString *actualBase = LCVersionBase(actual);
+    if (!declaredBase.length || !actualBase.length) return NO;
+    NSMutableArray<NSString *> *d =
+        [[declaredBase componentsSeparatedByString:@"."] mutableCopy];
+    NSMutableArray<NSString *> *a =
+        [[actualBase componentsSeparatedByString:@"."] mutableCopy];
+    while (d.count > 2 && [d.lastObject isEqualToString:@"0"]) {
+        [d removeLastObject];
+    }
+    while (a.count > 2 && [a.lastObject isEqualToString:@"0"]) {
+        [a removeLastObject];
+    }
+    if (d.count != a.count) return NO;
+    for (NSUInteger i = 0; i < d.count; i++) {
+        if ([d[i] longLongValue] != [a[i] longLongValue]) return NO;
+    }
+    return YES;
+}
+
 /// Verdict for a declared-vs-actual version/build mismatch:
 /// warn-and-allow, except a strict install whose actual
 /// direction against the installed version inverts the
@@ -725,6 +771,13 @@ static LCUpdaterIPAIdentityVerdict LCVersionMismatchVerdict(
     NSString *actualVersion, NSString *actualBuild,
     NSString *installedVersion, NSString *installedBuild) {
     if (!strictVersion) {
+        return LCUpdaterIPAIdentityWarning;
+    }
+    // Same numeric base, suffix-only difference: never an
+    // inversion (prerelease rank vs release base fakes one).
+    if ([declaredClean caseInsensitiveCompare:actualVersion] !=
+            NSOrderedSame &&
+        LCVersionBaseMatches(declaredClean, actualVersion)) {
         return LCUpdaterIPAIdentityWarning;
     }
     NSString *installedClean = nil;
@@ -869,9 +922,12 @@ LCUpdaterIPAIdentityVerdict LCUpdaterIPAIdentityCheckWithInstalled(
             return strictVersion ? LCUpdaterIPAIdentityBlocked
                                  : LCUpdaterIPAIdentityWarning;
         }
+        // Base-equal suffix difference ("v0.1-dev.5" tag,
+        // IPA "0.1") is the same release: match, no warning.
         BOOL versionMatchesDirectly =
             [actualVersion caseInsensitiveCompare:declaredClean] ==
-                NSOrderedSame;
+                NSOrderedSame ||
+            LCVersionBaseMatches(declaredClean, actualVersion);
         // Some listings declare the build as the version.
         BOOL versionMatchesViaBuild = !versionMatchesDirectly &&
             actualBuild.length &&
