@@ -5,6 +5,24 @@
 #include <stdio.h>
 #import "LCUpdaterBrowsePolicy.h"
 
+// Test-only convenience wrappers over the production
+// variants (moved out of Sources/ in the dead-code
+// cleanup; production calls the fuller entry points).
+
+/// Search matching for one browse entry, same semantics as the historical
+/// browse search: the query is trimmed and lowercased, an empty query
+/// matches everything, otherwise any of name / bundle ID / source name /
+/// GitHub full name containing the query (case-insensitive) matches.
+static BOOL LCUpdaterBrowseMatchesQuery(NSString *query,
+                                 NSString *name,
+                                 NSString *bundleIdentifier,
+                                 NSString *sourceName,
+                                 NSString *gitHubFullName) {
+    return LCUpdaterBrowseMatchesNormalizedQuery(
+        LCUpdaterNormalizeBrowseQuery(query).lowercaseString,
+        name, bundleIdentifier, sourceName, gitHubFullName);
+}
+
 @interface LCBrowseMemoryStorage : NSObject <LCUpdaterPreferenceStorage>
 @property (nonatomic, strong) NSMutableDictionary<NSString *, id> *values;
 @end
@@ -171,8 +189,8 @@ int main(void) {
         LCUpdaterTypedDictionary(@[]) == nil &&
         LCUpdaterTypedDate([NSDate date]) != nil &&
         LCUpdaterTypedDate(@0) == nil &&
-        LCUpdaterStorageString(storage, LCUpdaterBrowseLayoutDefaultsKey) != nil &&
-        LCUpdaterStorageNumber(storage, LCUpdaterBrowseLayoutDefaultsKey) == nil,
+        LCUpdaterTypedString([storage objectForKey:LCUpdaterBrowseLayoutDefaultsKey]) != nil &&
+        LCUpdaterTypedNumber([storage objectForKey:LCUpdaterBrowseLayoutDefaultsKey]) == nil,
         @"A07 typed storage helpers reject wrong classes");
 
     // Column counts.

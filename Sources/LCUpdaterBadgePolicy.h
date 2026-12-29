@@ -95,6 +95,7 @@ BOOL LCUpdaterAppMatchIsSelfPlugin(NSString *_Nullable gitHubFullName,
 BOOL LCUpdaterAnySourceIdentityIsSelfPlugin(
     NSArray<LCUpdaterSourceIdentity *> *_Nullable identities);
 
+/// Test-only: badge-count spec; production counts via the badge resolver.
 NSUInteger LCUpdaterBadgeTweakUpdateCount(
     NSArray<LCUpdaterBadgePolicyEntry *> *entries,
     NSString *_Nullable ownRelativePath);

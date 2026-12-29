@@ -5,13 +5,6 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-/// Redact one log line: the exact token (when longer than 5
-/// chars), generic credential shapes (Bearer, sk- keys,
-/// udid=/code=, UUID and UDID shapes), and the home path.
-NSString *LCUpdaterLogRedactedLine(NSString * _Nullable line,
-                                   NSString * _Nullable token,
-                                   NSString * _Nullable homePath);
-
 /// As above, additionally removing every exact secret in
 /// `secrets` (each longer than 5 chars) before the generic
 /// shapes run: the write-time log table previously knew

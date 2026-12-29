@@ -5,6 +5,20 @@
 #import "LCUpdaterFollowPolicy.h"
 #import "LCUpdaterVersionOrder.h"
 
+// Test-only convenience wrappers over the production
+// variants (moved out of Sources/ in the dead-code
+// cleanup; production calls the fuller entry points).
+
+/// Whether the ordinary notification should post: alerts enabled
+/// and at least one visible identifier is new.
+static BOOL LCUpdaterShouldNotifyOrdinarySet(
+    BOOL enabled,
+    NSArray<NSString *> *visibleIdentifiers,
+    NSArray<NSString *> *seenIdentifiers) {
+    return LCUpdaterShouldNotifyOrdinarySetWithFollowNotified(
+        enabled, visibleIdentifiers, seenIdentifiers, nil);
+}
+
 static int failures = 0;
 #define CHECK(cond, name) do { \
     if (!(cond)) { fprintf(stderr, "FAIL: %s\n", name); failures++; } \

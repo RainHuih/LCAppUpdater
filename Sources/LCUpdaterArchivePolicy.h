@@ -296,6 +296,7 @@ FOUNDATION_EXPORT NSString * _Nullable LCUpdaterObservedInstalledBundleIdentifie
     id _Nullable infoBundleIdentifier,
     NSDictionary * _Nullable lcAppInfo);
 
+/// Test-only: thin preset over file-static LCUpdaterInstallHandoffMatches; cannot move without exposing it.
 /// YES when a matching bundle has a LiveContainer installation timestamp at
 /// or after handoffDate. This means LiveContainer's install pass ended and no
 /// longer holds the source IPA, so manual deletion is safe. Bundle IDs are
@@ -306,6 +307,7 @@ FOUNDATION_EXPORT BOOL LCUpdaterInstallHandoffFinished(
     NSDate *handoffDate,
     NSArray<LCUpdaterInstalledAppMarker *> *markers);
 
+/// Test-only (LCUpdaterInstallHandoffSucceeded): see the sibling test-only note in this header.
 /// YES only when a matching finished installation is also verified usable
 /// (`installationSucceeded == YES`). Only this permits keep=0 auto-deletion.
 FOUNDATION_EXPORT BOOL LCUpdaterInstallHandoffSucceeded(
@@ -313,6 +315,7 @@ FOUNDATION_EXPORT BOOL LCUpdaterInstallHandoffSucceeded(
     NSDate *handoffDate,
     NSArray<LCUpdaterInstalledAppMarker *> *markers);
 
+/// Test-only: install-usability spec (executable + valid signature); production checks inline.
 /// Combine the observable installation facts into the success bit used by the
 /// handoff policy. A missing executable or an unverified signature is never
 /// usable. The `signingIntentionallySkipped` argument is retained only for
@@ -357,18 +360,6 @@ FOUNDATION_EXPORT BOOL LCUpdaterInstalledBundleIsUsable(
                     handoffDate:(NSDate *)handoffDate;
 @end
 
-/// Validate and decode one persisted install-handoff record. The archive path
-/// must exist as a regular file strictly contained under `archiveDirectory`
-/// without symlink components. `handoffDate` must be a finite non-Boolean
-/// number, and `bundleIdentifier` (when present) must be a string. The
-/// persisted `completed` flag is intentionally ignored so restored handoffs
-/// must pass fresh reconciliation before any automatic deletion.
-FOUNDATION_EXPORT BOOL LCUpdaterParseInstallHandoffRecord(
-    id _Nullable record,
-    NSString * _Nullable archiveDirectory,
-    NSString * _Nullable * _Nullable outPath,
-    NSString * _Nullable * _Nullable outBundleIdentifier,
-    NSDate * _Nullable * _Nullable outHandoffDate);
 /// Extended parse: also target version/build, the pre-update
 /// backup file name and its flow designation token, when recorded.
 /// `targetVersion`/`targetBuild` are the IPA's actual internal
@@ -884,6 +875,7 @@ LCUpdaterArchiveExemptionsByPath(
 FOUNDATION_EXPORT NSDate * _Nullable LCUpdaterNextExemptionExpiry(
     NSArray<NSDate *> * _Nullable expiries, NSDate * _Nullable now);
 
+/// Test-only: exemption-expiry spec; production reads expiries via the exemption map.
 /// YES when some exemption expiry has already passed at `now`:
 /// a reconcile round observing this owes a prune (the archive
 /// it protected is deletable now), even on a timer tick.

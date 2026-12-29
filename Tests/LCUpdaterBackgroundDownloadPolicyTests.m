@@ -2,6 +2,22 @@
 #import <Foundation/Foundation.h>
 #import <math.h>
 #import "LCUpdaterBackgroundDownloadPolicy.h"
+
+// Test-only convenience wrappers over the production
+// variants (moved out of Sources/ in the dead-code
+// cleanup; production calls the fuller entry points).
+
+/// Archive/backup paths an unexpired successful pending outcome
+/// still references: keep-0 pruning must not delete the IPA its
+/// confirm card will install (or the backup it claims) before
+/// the notification is tapped or the record expires. Expired,
+/// failed and malformed records protect nothing.
+static NSSet<NSString *> *LCUpdaterPendingOutcomeProtectedPaths(
+    NSDictionary *records, NSTimeInterval now) {
+    return [NSSet setWithArray:
+        LCUpdaterPendingOutcomeProtectedPathDates(records, now)
+            .allKeys];
+}
 static int failures = 0;
 #define CHECK(cond, name) do { if (!(cond)) { failures++; \
     printf("::error::FAIL %s\n", name); } } while (0)

@@ -933,13 +933,3 @@ LCUpdaterIPAIdentityVerdict LCUpdaterIPAIdentityCheckWithInstalled(
     return LCUpdaterIPAIdentityOK;
 }
 
-LCUpdaterIPAIdentityVerdict LCUpdaterIPAIdentityCheck(
-    LCUpdaterIPAInfo *info,
-    NSString *expectedBundleIdentifier,
-    NSString *declaredVersion,
-    NSString *declaredBuild,
-    BOOL strictVersion) {
-    return LCUpdaterIPAIdentityCheckWithInstalled(
-        info, expectedBundleIdentifier, declaredVersion,
-        declaredBuild, strictVersion, nil, nil);
-}

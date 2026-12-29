@@ -235,6 +235,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterAppDownloadState) {
 /// diagnostics) keep using the synchronous accessors above.
 - (NSArray<LCUpdaterAppDownload *> *)allDownloadsCached;
 - (NSArray<LCUpdaterArchivedIPA *> *)archivedIPAsCached;
+/// Test-only: cached-total contract asserted by source-slice tests; UI uses totalArchivedBytes.
 - (int64_t)totalArchivedBytesCached;
 /// Force an asynchronous archive-cache refresh; completion
 /// (main queue) receives a list from a scan that began

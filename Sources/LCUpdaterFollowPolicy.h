@@ -721,13 +721,6 @@ NSArray<NSString *> *LCUpdaterOrdinaryVisibleAppIdentifiers(
 NSArray<NSString *> *LCUpdaterPendingAppIdentifiers(
     NSArray<LCUpdaterFollowCandidate *> * _Nullable candidates);
 
-/// Whether the ordinary notification should post: alerts enabled
-/// and at least one visible identifier is new.
-BOOL LCUpdaterShouldNotifyOrdinarySet(
-    BOOL enabled,
-    NSArray<NSString *> * _Nullable visibleIdentifiers,
-    NSArray<NSString *> * _Nullable seenIdentifiers);
-
 /// Ordinary-new identifiers also consulting the follow
 /// (priority) dedupe store: a version already announced by a
 /// priority notification is never new ordinarily, even when its
@@ -741,7 +734,7 @@ LCUpdaterOrdinaryNewIdentifiersWithFollowNotified(
     NSArray<NSString *> * _Nullable seenIdentifiers,
     NSArray<NSString *> * _Nullable followNotifiedIdentifiers);
 
-/// LCUpdaterShouldNotifyOrdinarySet with the follow dedupe
+/// Ordinary-set notification decision with the follow dedupe
 /// store consulted as above.
 BOOL LCUpdaterShouldNotifyOrdinarySetWithFollowNotified(
     BOOL enabled,

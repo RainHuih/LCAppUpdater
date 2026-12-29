@@ -103,6 +103,7 @@ NSString *LCUpdaterTweakConflictNormalizedName(NSString * _Nullable displayName)
 BOOL LCUpdaterTweakConflictScopesOverlapForHost(
     NSString *relativePathA, NSString *relativePathB,
     BOOL newHost);
+/// Test-only: plain entry probes the running host (file-static probe); production passes the host flag explicitly.
 /// Same, probing the running host (LCUITweakHelper tab API,
 /// the same signal the tweak manager uses for global/).
 BOOL LCUpdaterTweakConflictScopesOverlap(NSString *relativePathA,

@@ -3,6 +3,16 @@
 #include <stdio.h>
 #import "LCUpdaterUnlockPolicy.h"
 
+// Test-only convenience wrappers over the production
+// variants (moved out of Sources/ in the dead-code
+// cleanup; production calls the fuller entry points).
+
+/// Status-less convenience (treated as HTTP 200); production redeem
+/// must use the status-aware variant.
+static BOOL LCUpdaterParseUnlockResponse(NSData *data, NSString **message) {
+    return LCUpdaterParseUnlockResponseWithStatus(data, 200, message);
+}
+
 static int failures = 0;
 static void Check(BOOL condition, NSString *name) {
     if (!condition) {

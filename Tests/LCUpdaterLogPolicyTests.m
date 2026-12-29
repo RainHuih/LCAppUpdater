@@ -5,6 +5,20 @@
 #include <stdio.h>
 #import "LCUpdaterLogPolicy.h"
 
+// Test-only convenience wrappers over the production
+// variants (moved out of Sources/ in the dead-code
+// cleanup; production calls the fuller entry points).
+
+/// Redact one log line: the exact token (when longer than 5
+/// chars), generic credential shapes (Bearer, sk- keys,
+/// udid=/code=, UUID and UDID shapes), and the home path.
+static NSString *LCUpdaterLogRedactedLine(NSString *line,
+                                   NSString *token,
+                                   NSString *homePath) {
+    return LCUpdaterLogRedactedLineWithSecrets(
+        line, token ? @[token] : nil, homePath);
+}
+
 static int LCPass(NSString *name) {
     NSLog(@"PASS %@", name);
     return 0;

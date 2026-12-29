@@ -230,11 +230,6 @@ BOOL LCUpdaterParseUnlockResponseWithStatus(NSData * _Nullable data,
                                             NSInteger statusCode,
                                             NSString * _Nullable * _Nullable message);
 
-/// Status-less convenience (treated as HTTP 200); production redeem
-/// must use the status-aware variant.
-BOOL LCUpdaterParseUnlockResponse(NSData * _Nullable data,
-                                  NSString * _Nullable * _Nullable message);
-
 /// Fetch URL for a configured source that is NOT being fetched
 /// as an authorized unlock: the configured URL itself, except
 /// that a udid/code query item embedded in it must never

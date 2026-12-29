@@ -5,6 +5,9 @@ NS_ASSUME_NONNULL_BEGIN
 typedef NS_ENUM(NSInteger, LCUpdaterDownloadOutcome) {
     LCUpdaterDownloadOutcomeSucceeded = 0,
     LCUpdaterDownloadOutcomeFailed,
+    // Test-only values: production only produces
+    // Succeeded/Failed; kept so the notify policy's
+    // rejection of cancelled/paused outcomes stays pinned.
     LCUpdaterDownloadOutcomeCancelled,
     LCUpdaterDownloadOutcomePaused,
 };
@@ -93,13 +96,6 @@ NSString * _Nullable LCUpdaterPendingOutcomeActualVersion(
     NSDictionary * _Nullable record);
 NSString * _Nullable LCUpdaterPendingOutcomeActualBuild(
     NSDictionary * _Nullable record);
-/// Archive/backup paths an unexpired successful pending outcome
-/// still references: keep-0 pruning must not delete the IPA its
-/// confirm card will install (or the backup it claims) before
-/// the notification is tapped or the record expires. Expired,
-/// failed and malformed records protect nothing.
-NSSet<NSString *> *LCUpdaterPendingOutcomeProtectedPaths(
-    NSDictionary * _Nullable records, NSTimeInterval now);
 /// Same protected paths with the latest pending-outcome
 /// creation time referencing each: keep-0 pruning lets a
 /// matches-installed archive go only when the proving marker

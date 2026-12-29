@@ -4090,13 +4090,6 @@ void LCUpdaterTranslationCacheEvictFIFOBytes(
     [order addObjectsFromArray:normalized];
 }
 
-void LCUpdaterTranslationCacheEvictFIFO(
-    NSMutableDictionary<NSString *, NSString *> *cache,
-    NSMutableArray<NSString *> *order,
-    NSUInteger limit) {
-    LCUpdaterTranslationCacheEvictFIFOBytes(cache, order, limit,
-                                            NSUIntegerMax);
-}
 
 /// Cache file: {"entries": {...}, "order": [oldest...]}.
 /// Legacy plain-dictionary files load as entries with sorted-key

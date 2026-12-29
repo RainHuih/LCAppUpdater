@@ -103,6 +103,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterSyncPayloadError) {
 + (instancetype)new NS_UNAVAILABLE;
 @end
 
+/// Test-only: preset over file-static LCSanitizedEntryInternal; cannot move without exposing it.
 /// Sanitizes one entry, or returns nil when it is invalid:
 /// unknown kind, missing/oversized id or deviceId, invalid
 /// timestamp, non-JSON value, or a value exceeding the caps.
@@ -277,6 +278,7 @@ LCUpdaterSyncMergeResult *LCUpdaterSyncResultByFreezingClampedStamps(
     NSDictionary<NSString *, NSDictionary<NSString *, id> *> *_Nullable
         metaRecords);
 
+/// Test-only: preset over file-static LCEntriesEqualWithClampLimit; cannot move without exposing it.
 /// YES when two entry arrays hold the same sanitized entries,
 /// regardless of order. Used to verify a pushed copy by reading
 /// it back: a mismatch means another device overwrote it.
@@ -429,6 +431,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterSyncPendingCleanupState) {
 LCUpdaterSyncPendingCleanupState LCUpdaterSyncPendingCleanupStateFor(
     NSString *_Nullable pendingCleanupGistId,
     NSString *_Nullable storedGistId, BOOL verifyFailed);
+/// Test-only: pending-cleanup warning spec; production checks inline.
 /// YES while the old-copy warning must stay pinned: any
 /// recorded marker, actionable or stranded.
 BOOL LCUpdaterSyncPendingCleanupShouldWarn(

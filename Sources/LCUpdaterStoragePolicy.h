@@ -144,6 +144,7 @@ typedef NS_OPTIONS(NSUInteger, LCUpdaterStorageProtection) {
 @property (nonatomic, assign) int64_t protectedBytes;
 @end
 
+/// Test-only: protection-flag spec; prune path builds flags from the exemption map inline.
 /// Protection mask for one archive from its live state. The handoff
 /// protects only while unexpired (`handoffExpiry` after `now`; a
 /// completed or expired handoff passes nil/an old date and does not
@@ -187,12 +188,6 @@ LCUpdaterStorageEligibleItems(
 /// deletable set. Sorted by path for determinism.
 FOUNDATION_EXPORT NSArray<LCUpdaterStorageItem *> *
 LCUpdaterStorageDuplicateItems(
-    NSArray<LCUpdaterStorageItem *> * _Nullable archiveItems);
-
-/// Duplicate category summary: total = redundant copies (keeper
-/// excluded), split into eligible/protected.
-FOUNDATION_EXPORT LCUpdaterStorageSummary *
-LCUpdaterStorageDuplicateSummary(
     NSArray<LCUpdaterStorageItem *> * _Nullable archiveItems);
 
 /// YES for atomic-write temp file names (Foundation atomic

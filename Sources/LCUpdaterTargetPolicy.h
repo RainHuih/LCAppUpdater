@@ -85,6 +85,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterTargetState) {
 @property (nonatomic, copy, nullable) NSString *gitHubFullName;
 @end
 
+/// Test-only: single-source preset; production calls the ForInstalledBundle/Aggregate entries, resolver core is file-static.
 FOUNDATION_EXPORT LCUpdaterTargetResolution *
 LCUpdaterResolveSourceTarget(LCUpdaterTargetSource * _Nullable source,
                              NSString * _Nullable installedVersion,

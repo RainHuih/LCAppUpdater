@@ -99,6 +99,7 @@ LCUpdaterUIAddOnsMigrationDecisionWithGlobalCopy(
     BOOL targetNewer,
     BOOL globalCopyExists);
 
+/// Test-only: tombstone path spec; production checks existence via LCUpdaterUIAddOnsTombstoneExists (fd-based).
 /// Tombstone marker: <root>/UIAddOns/.lcappupdater-removed.
 /// Written when the user deletes/disables the UIAddOns
 /// self copy in our Tweaks page, so root-copy migration

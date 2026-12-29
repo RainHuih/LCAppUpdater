@@ -110,6 +110,7 @@ LCUpdaterArchiveActualIdentityBackfillFields(
     NSString * _Nullable readVersion,
     NSString * _Nullable readBuild);
 
+/// Test-only: delete-guard spec mirror; production gates inline.
 /// Cross-protection between the two keep-0 auto-deletes of one
 /// file: a handoff's confirmed-install delete must not remove a
 /// file a pending backup designation still protects, and a
@@ -121,6 +122,7 @@ LCUpdaterArchiveActualIdentityBackfillFields(
 /// so the pair cannot deadlock.
 FOUNDATION_EXPORT BOOL LCUpdaterHandoffAutoDeleteBlockedByBackup(
     BOOL backupDesignationPending);
+/// Test-only (LCUpdaterBackupDeleteBlockedByHandoff): see the sibling test-only note in this header.
 FOUNDATION_EXPORT BOOL LCUpdaterBackupDeleteBlockedByHandoff(
     BOOL handoffPendingUnfinished);
 
@@ -214,13 +216,6 @@ FOUNDATION_EXPORT void LCUpdaterSplitArchiveVersion(
     NSString * _Nullable * _Nullable outCleanVersion,
     NSString * _Nullable * _Nullable outBuildVersion);
 
-/// YES when an install from `currentVersion` to `targetVersion`
-/// replaces the installed version, so a pre-update backup status
-/// applies. Fresh installs (no current version) and reinstalls of
-/// the same version have no backup status.
-FOUNDATION_EXPORT BOOL LCUpdaterInstallReplacesInstalledVersion(
-    NSString * _Nullable currentVersion,
-    NSString * _Nullable targetVersion);
 /// Build-aware form: same clean version with a different known
 /// build also replaces the installed copy.
 FOUNDATION_EXPORT BOOL LCUpdaterInstallReplacesInstalledVersionBuild(
@@ -229,17 +224,6 @@ FOUNDATION_EXPORT BOOL LCUpdaterInstallReplacesInstalledVersionBuild(
     NSString * _Nullable targetVersion,
     NSString * _Nullable targetBuild);
 
-/// The archive to keep as the pre-update backup: same bundle ID
-/// (trimmed, case-insensitive) and a version matching the installed
-/// version, excluding the file being installed. Among duplicates
-/// (same version from several sources) the newest wins. Nil when
-/// no such archive exists — there is no backup to keep.
-FOUNDATION_EXPORT LCUpdaterRollbackArchiveCandidate * _Nullable
-LCUpdaterSelectPreUpdateBackup(
-    NSArray<LCUpdaterRollbackArchiveCandidate *> *candidates,
-    NSString * _Nullable bundleIdentifier,
-    NSString * _Nullable currentVersion,
-    NSString * _Nullable excludingPath);
 /// Build-aware form: an exact build match wins over a build-unknown
 /// copy, and a copy whose known build differs from the installed
 /// build is a different build, never the backup of this install.
@@ -251,12 +235,6 @@ LCUpdaterSelectPreUpdateBackupWithBuild(
     NSString * _Nullable currentBuild,
     NSString * _Nullable excludingPath);
 
-/// YES when `version` is a comparable version strictly older than
-/// the installed version. Equal, newer, missing and incomparable
-/// versions are never labelled rollback.
-FOUNDATION_EXPORT BOOL LCUpdaterArchiveVersionIsRollback(
-    NSString * _Nullable version,
-    NSString * _Nullable installedVersion);
 /// Build-aware form: the same clean version with a strictly older
 /// known build is a rollback; equal/newer/unknown builds are not.
 FOUNDATION_EXPORT BOOL LCUpdaterArchiveVersionBuildIsRollback(
@@ -265,15 +243,6 @@ FOUNDATION_EXPORT BOOL LCUpdaterArchiveVersionBuildIsRollback(
     NSString * _Nullable installedVersion,
     NSString * _Nullable installedBuild);
 
-/// The one-tap rollback target: same bundle ID, strictly older
-/// than installed, highest such version first (the previous
-/// version), newest copy among duplicates. Nil when no previous
-/// version is archived.
-FOUNDATION_EXPORT LCUpdaterRollbackArchiveCandidate * _Nullable
-LCUpdaterSelectRollbackArchive(
-    NSArray<LCUpdaterRollbackArchiveCandidate *> *candidates,
-    NSString * _Nullable bundleIdentifier,
-    NSString * _Nullable installedVersion);
 FOUNDATION_EXPORT LCUpdaterRollbackArchiveCandidate * _Nullable
 LCUpdaterSelectRollbackArchiveWithBuild(
     NSArray<LCUpdaterRollbackArchiveCandidate *> *candidates,
@@ -317,6 +286,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterBackupRetentionAction) {
     LCUpdaterBackupRetentionDeleteAfterConfirm
 };
 
+/// Test-only: retention spec; production applies the same rule inline.
 FOUNDATION_EXPORT LCUpdaterBackupRetentionAction
 LCUpdaterBackupRetentionActionAfterInstall(NSUInteger keepCount,
                                            BOOL installConfirmedSucceeded,

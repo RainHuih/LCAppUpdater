@@ -83,6 +83,7 @@ FOUNDATION_EXPORT BOOL LCUpdaterDeleteRegistryPathVariants(
     NSMutableDictionary * _Nullable registry,
     NSString * _Nullable relativePath);
 
+/// Test-only: orphan-rebind guard spec; production binding path does not call it yet.
 /// Unique basename match for a manually moved tweak: the file
 /// was moved outside the app (root/global/UIAddOns/folder), so
 /// its path key misses but exactly one registry entry carries
@@ -178,6 +179,7 @@ FOUNDATION_EXPORT BOOL LCUpdaterTweakCreateBackup(
     NSUInteger keepCount,
     NSString * _Nullable * _Nullable outFileName);
 
+/// Test-only: production prunes via the tweak manager; kept as the tested entry over file-static fd helpers.
 /// Prunes regular backup files inside backupsRoot/<normalized key>, retaining
 /// the newest keepCount timestamp-named regular files. Symlinks and other
 /// non-regular entries are ignored and never followed or unlinked. A missing

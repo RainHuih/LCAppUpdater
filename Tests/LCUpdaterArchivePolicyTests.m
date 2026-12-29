@@ -7,6 +7,27 @@
 #import <errno.h>
 #import <sys/stat.h>
 
+// Test-only convenience wrappers over the production
+// variants (moved out of Sources/ in the dead-code
+// cleanup; production calls the fuller entry points).
+
+/// Validate and decode one persisted install-handoff record. The archive path
+/// must exist as a regular file strictly contained under `archiveDirectory`
+/// without symlink components. `handoffDate` must be a finite non-Boolean
+/// number, and `bundleIdentifier` (when present) must be a string. The
+/// persisted `completed` flag is intentionally ignored so restored handoffs
+/// must pass fresh reconciliation before any automatic deletion.
+static BOOL LCUpdaterParseInstallHandoffRecord(
+    id record,
+    NSString *archiveDirectory,
+    NSString **outPath,
+    NSString **outBundleIdentifier,
+    NSDate **outHandoffDate) {
+    return LCUpdaterParseInstallHandoffRecordEx(
+        record, archiveDirectory, outPath, outBundleIdentifier,
+        outHandoffDate, NULL, NULL, NULL, NULL);
+}
+
 static int LCFail(NSString *name) {
     fprintf(stderr, "FAIL: %s\n", name.UTF8String);
     printf("::error::FAIL: %s\n", name.UTF8String);

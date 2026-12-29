@@ -280,12 +280,6 @@ LCUpdaterPendingOutcomePathDatesForFields(
     }
     return [dates copy];
 }
-NSSet<NSString *> *LCUpdaterPendingOutcomeProtectedPaths(
-    NSDictionary *records, NSTimeInterval now) {
-    return [NSSet setWithArray:
-        LCUpdaterPendingOutcomeProtectedPathDates(records, now)
-            .allKeys];
-}
 
 NSDictionary<NSString *, NSNumber *> *
 LCUpdaterPendingOutcomeProtectedPathDates(

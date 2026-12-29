@@ -90,12 +90,12 @@ int main(void) {
 
         // Typed storage reads over the adapter.
         [storage setObject:@7 forKey:@"n"];
-        CHECK([LCUpdaterStorageNumber(storage, @"n")
+        CHECK([LCUpdaterTypedNumber([storage objectForKey:@"n"])
                   isEqualToNumber:@7],
               "storage number read");
-        CHECK(LCUpdaterStorageString(storage, @"n") == nil,
+        CHECK(LCUpdaterTypedString([storage objectForKey:@"n"]) == nil,
               "storage string rejects stored number");
-        CHECK(LCUpdaterStorageString(nil, @"n") == nil,
+        CHECK(LCUpdaterTypedString([(id<LCUpdaterPreferenceStorage>)nil objectForKey:@"n"]) == nil,
               "storage nil adapter safe");
 
         [defaults removePersistentDomainForName:suite];

@@ -16,6 +16,56 @@
 #import "LCUpdaterRollbackPolicy.h"
 #import "LCUpdaterVersionOrder.h"
 
+// Test-only convenience wrappers over the production
+// variants (moved out of Sources/ in the dead-code
+// cleanup; production calls the fuller entry points).
+
+/// YES when an install from `currentVersion` to `targetVersion`
+/// replaces the installed version, so a pre-update backup status
+/// applies. Fresh installs (no current version) and reinstalls of
+/// the same version have no backup status.
+static BOOL LCUpdaterInstallReplacesInstalledVersion(NSString *currentVersion,
+                                              NSString *targetVersion) {
+    return LCUpdaterInstallReplacesInstalledVersionBuild(
+        currentVersion, nil, targetVersion, nil);
+}
+
+/// The archive to keep as the pre-update backup: same bundle ID
+/// (trimmed, case-insensitive) and a version matching the installed
+/// version, excluding the file being installed. Among duplicates
+/// (same version from several sources) the newest wins. Nil when
+/// no such archive exists — there is no backup to keep.
+static LCUpdaterRollbackArchiveCandidate *LCUpdaterSelectPreUpdateBackup(
+    NSArray<LCUpdaterRollbackArchiveCandidate *> *candidates,
+    NSString *bundleIdentifier,
+    NSString *currentVersion,
+    NSString *excludingPath) {
+    return LCUpdaterSelectPreUpdateBackupWithBuild(
+        candidates, bundleIdentifier, currentVersion, nil,
+        excludingPath);
+}
+
+/// YES when `version` is a comparable version strictly older than
+/// the installed version. Equal, newer, missing and incomparable
+/// versions are never labelled rollback.
+static BOOL LCUpdaterArchiveVersionIsRollback(NSString *version,
+                                       NSString *installedVersion) {
+    return LCUpdaterArchiveVersionBuildIsRollback(
+        version, nil, installedVersion, nil);
+}
+
+/// The one-tap rollback target: same bundle ID, strictly older
+/// than installed, highest such version first (the previous
+/// version), newest copy among duplicates. Nil when no previous
+/// version is archived.
+static LCUpdaterRollbackArchiveCandidate *LCUpdaterSelectRollbackArchive(
+    NSArray<LCUpdaterRollbackArchiveCandidate *> *candidates,
+    NSString *bundleIdentifier,
+    NSString *installedVersion) {
+    return LCUpdaterSelectRollbackArchiveWithBuild(
+        candidates, bundleIdentifier, installedVersion, nil);
+}
+
 static int LCFail(NSString *name) {
     fprintf(stderr, "FAIL: %s\n", name.UTF8String);
     return 1;

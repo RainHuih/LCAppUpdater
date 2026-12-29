@@ -64,13 +64,6 @@ typedef NS_ENUM(NSInteger, LCUpdaterIPAIdentityVerdict) {
 /// strict wherever declared.
 BOOL LCUpdaterDeclaredSizeMismatch(NSNumber * _Nullable declaredSize,
                                    int64_t actualSize);
-LCUpdaterIPAIdentityVerdict LCUpdaterIPAIdentityCheck(
-    LCUpdaterIPAInfo * _Nullable info,
-    NSString * _Nullable expectedBundleIdentifier,
-    NSString * _Nullable declaredVersion,
-    NSString * _Nullable declaredBuild,
-    BOOL strictVersion);
-
 /// As above, plus direction safety against the installed
 /// version/build on strict installs: a declared-vs-actual
 /// version/build mismatch still warns and may proceed (a

@@ -8,6 +8,29 @@
 #import "LCUpdaterSyncPayload.h"
 #import "LCUpdaterGistSync.h"
 
+// Test-only convenience wrappers over the production
+// variants (moved out of Sources/ in the dead-code
+// cleanup; production calls the fuller entry points).
+
+/// Encrypts `plaintext` into a JSON-compatible envelope dictionary:
+///   { v: 1, kdf: "PBKDF2-HMAC-SHA256", iter: 600000,
+///     salt: <base64 16 bytes>, iv: <base64 16 bytes>,
+///     data: <base64 ciphertext>, mac: <base64 32 bytes>,
+///     updatedAt: <epoch seconds>, device: <string> }
+/// A fresh random salt and IV are generated per call. 64 bytes are
+/// derived with PBKDF2-HMAC-SHA256 and split into independent
+/// encryption and MAC keys. The MAC covers every header field
+/// (v, kdf, iter, salt, iv, updatedAt, device) and the ciphertext,
+/// length-prefixed so field boundaries cannot be shifted.
+/// The password must satisfy LCUpdaterSyncAssessPassword.
+static NSDictionary<NSString *, id> *_Nullable LCUpdaterSyncEncryptData(
+    NSData *plaintext, NSString *password, NSString *device, NSDate *updatedAt,
+    NSError *_Nullable *_Nullable error) {
+    return LCUpdaterSyncEncryptDataWithIterations(
+        plaintext, password, device, updatedAt,
+        LCUpdaterSyncDefaultPBKDF2Iterations, error);
+}
+
 static int failures = 0;
 #define CHECK(cond, name) do { \
     if (!(cond)) { fprintf(stderr, "FAIL: %s\n", name); failures++; } \

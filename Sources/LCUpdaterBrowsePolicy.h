@@ -81,6 +81,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterBrowsePresentationState) {
 @property (nonatomic, copy) NSString *effectiveQuery;
 @property (nonatomic, assign) BOOL effectiveQueryIsEmpty;
 @property (nonatomic, assign) BOOL showsTopErrorBar;
+/// Test-only: resolution field asserted by tests; UI reads the derived state.
 @property (nonatomic, assign) BOOL showsRetry;
 @property (nonatomic, readonly) BOOL showsContent;
 @property (nonatomic, readonly) BOOL showsCommonEmptyState;
@@ -110,17 +111,6 @@ FOUNDATION_EXPORT LCUpdaterBrowseSort LCUpdaterLoadBrowseSort(
     id<LCUpdaterPreferenceStorage> _Nullable storage);
 FOUNDATION_EXPORT void LCUpdaterSaveBrowseSort(
     id<LCUpdaterPreferenceStorage> _Nullable storage, LCUpdaterBrowseSort sort);
-
-/// Search matching for one browse entry, same semantics as the historical
-/// browse search: the query is trimmed and lowercased, an empty query
-/// matches everything, otherwise any of name / bundle ID / source name /
-/// GitHub full name containing the query (case-insensitive) matches.
-FOUNDATION_EXPORT BOOL LCUpdaterBrowseMatchesQuery(
-    NSString * _Nullable query,
-    NSString * _Nullable name,
-    NSString * _Nullable bundleIdentifier,
-    NSString * _Nullable sourceName,
-    NSString * _Nullable gitHubFullName);
 
 /// Same match for callers filtering a whole list: the query is
 /// normalized + lowercased ONCE by the caller

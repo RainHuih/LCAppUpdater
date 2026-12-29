@@ -29,15 +29,18 @@ extern const CGFloat LCUpdaterCollapsePullDownRestoreOffset; // -40
 /// not override.
 extern const CGFloat LCUpdaterCollapseSnapVelocityThreshold; // 500
 
+/// Test-only: collapsing-header spec; UI inlines the equivalent math (only the inset helpers/constants are called).
 /// Amount clamped to [0, expandedHeight], exactly as the collapser's
 /// setAmount: always has (a zero expanded height pins amount to 0).
 CGFloat LCUpdaterCollapseClampedAmount(CGFloat amount,
                                        CGFloat expandedHeight);
 
+/// Test-only: collapsing-header spec; see LCUpdaterCollapseClampedAmount.
 /// Collapse progress: amount / expandedHeight, 0 when there is no
 /// measured height. Deliberately unclamped, matching the original.
 CGFloat LCUpdaterCollapseProgress(CGFloat amount, CGFloat expandedHeight);
 
+/// Test-only (LCUpdaterCollapseRescaledAmount): see the sibling test-only note in this header.
 /// Amount after the expanded height changes (header rows appear or
 /// disappear): scaled by the old progress, not clamped, so a fully
 /// collapsed header stays fully collapsed at the new height and a
@@ -63,6 +66,7 @@ CGFloat LCUpdaterCollapseBottomInset(CGFloat safeAreaBottom,
                                      CGFloat tabBarOverlap,
                                      CGFloat keyboardOverlap);
 
+/// Test-only (LCUpdaterCollapseMaxOffset): see the sibling test-only note in this header.
 /// Largest relative offset the content can reach:
 /// contentHeight + adjusted top/bottom insets - bounds height. The
 /// top inset (the header height) must be included; omitting it made
@@ -74,6 +78,7 @@ CGFloat LCUpdaterCollapseMaxOffset(CGFloat contentHeight,
                                    CGFloat adjustedBottomInset,
                                    CGFloat boundsHeight);
 
+/// Test-only (LCUpdaterCollapseDelta): see the sibling test-only note in this header.
 /// Scroll delta that moves the header. Only travel above the resting
 /// top counts, so pull-to-refresh overscroll and its bounce-back
 /// never move the header: both offsets are floored at 0 first.
@@ -97,12 +102,14 @@ typedef NS_ENUM(NSInteger, LCUpdaterCollapseScrollAction) {
     LCUpdaterCollapseScrollActionRestoreNow,
 };
 
+/// Test-only (LCUpdaterCollapseScrollActionForOffset): see the sibling test-only note in this header.
 /// Scroll-event verdict. Precedence matches the original collapser:
 /// pull-down restore first, then the rebound exclusion, then the
 /// delta itself.
 LCUpdaterCollapseScrollAction LCUpdaterCollapseScrollActionForOffset(
     CGFloat offset, CGFloat delta, CGFloat maxOffset, BOOL isDragging);
 
+/// Test-only (LCUpdaterCollapseShouldExpandOnLayoutSwitch): see the sibling test-only note in this header.
 /// On a layout switch (table <-> collection) the baseline resyncs;
 /// if the newly tracked scroll view rests near the top, the header
 /// expands rather than staying collapsed over fresh content.
@@ -122,6 +129,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterCollapseSnapDecision) {
     LCUpdaterCollapseSnapDecisionRestoreExpand,
 };
 
+/// Test-only (LCUpdaterCollapseSnapDecisionForState): see the sibling test-only note in this header.
 /// Release snap verdict. Precedence matches the original collapser:
 /// no measured height, then armed restore, then resting-at-top
 /// (expand, unless short content — maxOffset not beyond the header

@@ -12,6 +12,18 @@
 #include <stdio.h>
 #import "LCUpdaterStoragePolicy.h"
 
+// Test-only convenience wrappers over the production
+// variants (moved out of Sources/ in the dead-code
+// cleanup; production calls the fuller entry points).
+
+/// Duplicate category summary: total = redundant copies (keeper
+/// excluded), split into eligible/protected.
+static LCUpdaterStorageSummary *LCUpdaterStorageDuplicateSummary(
+    NSArray<LCUpdaterStorageItem *> *archiveItems) {
+    return LCUpdaterStorageCategorySummary(
+        LCUpdaterStorageDuplicateItems(archiveItems));
+}
+
 static int failures = 0;
 #define CHECK(cond, name) do { \
     if (!(cond)) { \

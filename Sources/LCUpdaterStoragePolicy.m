@@ -453,11 +453,6 @@ NSSet<NSString *> *LCUpdaterStorageDuplicateEligiblePaths(
     return [eligible copy];
 }
 
-LCUpdaterStorageSummary *LCUpdaterStorageDuplicateSummary(
-    NSArray<LCUpdaterStorageItem *> *archiveItems) {
-    return LCUpdaterStorageCategorySummary(
-        LCUpdaterStorageDuplicateItems(archiveItems));
-}
 
 int64_t LCUpdaterStorageGrandTotalBytes(
     NSArray<LCUpdaterStorageSummary *> *summaries) {

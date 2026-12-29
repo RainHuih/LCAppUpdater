@@ -112,6 +112,7 @@ LCUpdaterTranslationKeyWriteResult
 LCUpdaterTranslationAPIKeyWrite(NSString * _Nullable key,
                                BOOL allowPlaintext);
 
+/// Test-only: fallback-storage spec over LCUpdaterTranslationAPIKeyStoredState.
 /// YES when any plaintext UserDefaults copy of the current
 /// provider's key exists (authoritative fallback, stale, or
 /// legacy), whatever origin it is bound to. Surfaced in
@@ -420,16 +421,6 @@ NSString * _Nullable LCUpdaterTranslationParseResponse(NSData * _Nullable data,
 /// it is classified, stored, or displayed.
 NSArray<NSString *> * _Nullable LCUpdaterTranslationParseModels(NSData * _Nullable data,
                                                                 NSString * _Nullable * _Nullable errorMessage);
-
-/// B08 FIFO eviction for the translation cache: `order` is
-/// insertion order (oldest first); entries beyond `limit` are
-/// evicted oldest-first, never by dictionary enumeration order.
-/// Keys in `order` missing from `cache` are dropped; cache keys
-/// missing from `order` are appended (sorted) before evicting.
-void LCUpdaterTranslationCacheEvictFIFO(
-    NSMutableDictionary<NSString *, NSString *> *cache,
-    NSMutableArray<NSString *> *order,
-    NSUInteger limit);
 
 /// As above, additionally evicting oldest-first until the
 /// total key + value UTF-8 size fits `byteLimit` (a single

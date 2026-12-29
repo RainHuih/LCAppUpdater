@@ -103,6 +103,7 @@ FOUNDATION_EXPORT BOOL LCUpdaterBindingMatchesSource(NSDictionary * _Nullable bi
 /// replaced by a digest. Idempotent; nil for a non-dictionary binding.
 FOUNDATION_EXPORT NSDictionary * _Nullable LCUpdaterSanitizedAppBinding(
     NSDictionary * _Nullable binding);
+/// Test-only: preset over file-static sanitizer internals; cannot move without exposing them.
 /// Fresh-binding variants: URL fields are fresh-canonicalized
 /// (marker spellings hashed), so an imported/restored binding
 /// cannot alias a credential-bearing source by spelling its
@@ -111,6 +112,7 @@ FOUNDATION_EXPORT NSDictionary * _Nullable LCUpdaterSanitizedAppBinding(
 /// idempotent.
 FOUNDATION_EXPORT NSDictionary * _Nullable
 LCUpdaterSanitizedFreshAppBinding(NSDictionary * _Nullable binding);
+/// Test-only (LCUpdaterSanitizedFreshAppBindings): see the sibling test-only note in this header.
 FOUNDATION_EXPORT NSDictionary *LCUpdaterSanitizedFreshAppBindings(
     NSDictionary * _Nullable bindings);
 /// Sanitize every stored app binding (bundle ID -> binding), dropping

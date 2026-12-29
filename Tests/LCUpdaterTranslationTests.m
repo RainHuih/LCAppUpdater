@@ -13,6 +13,23 @@
 #import <string.h>
 #import "LCUpdaterTranslation.h"
 
+// Test-only convenience wrappers over the production
+// variants (moved out of Sources/ in the dead-code
+// cleanup; production calls the fuller entry points).
+
+/// B08 FIFO eviction for the translation cache: `order` is
+/// insertion order (oldest first); entries beyond `limit` are
+/// evicted oldest-first, never by dictionary enumeration order.
+/// Keys in `order` missing from `cache` are dropped; cache keys
+/// missing from `order` are appended (sorted) before evicting.
+static void LCUpdaterTranslationCacheEvictFIFO(
+    NSMutableDictionary<NSString *, NSString *> *cache,
+    NSMutableArray<NSString *> *order,
+    NSUInteger limit) {
+    LCUpdaterTranslationCacheEvictFIFOBytes(cache, order, limit,
+                                            NSUIntegerMax);
+}
+
 static int failures = 0;
 #define CHECK(cond, name) do { \
     if (!(cond)) { failures++; fprintf(stderr, "FAIL: %s\n", name); } \

@@ -290,11 +290,6 @@ BOOL LCUpdaterInstallReplacesInstalledVersionBuild(
         currentClean, effectiveCurrentBuild);
 }
 
-BOOL LCUpdaterInstallReplacesInstalledVersion(NSString *currentVersion,
-                                              NSString *targetVersion) {
-    return LCUpdaterInstallReplacesInstalledVersionBuild(
-        currentVersion, nil, targetVersion, nil);
-}
 
 NSArray<LCUpdaterRollbackArchiveCandidate *> *
 LCUpdaterOrderedPreUpdateBackupCandidates(
@@ -375,15 +370,6 @@ LCUpdaterRollbackArchiveCandidate *LCUpdaterSelectPreUpdateBackupWithBuild(
         excludingPath).firstObject;
 }
 
-LCUpdaterRollbackArchiveCandidate *LCUpdaterSelectPreUpdateBackup(
-    NSArray<LCUpdaterRollbackArchiveCandidate *> *candidates,
-    NSString *bundleIdentifier,
-    NSString *currentVersion,
-    NSString *excludingPath) {
-    return LCUpdaterSelectPreUpdateBackupWithBuild(
-        candidates, bundleIdentifier, currentVersion, nil,
-        excludingPath);
-}
 
 BOOL LCUpdaterArchiveVersionBuildIsRollback(NSString *version,
                                             NSString *buildVersion,
@@ -423,11 +409,6 @@ BOOL LCUpdaterArchiveVersionBuildIsRollback(NSString *version,
         NSOrderedAscending;
 }
 
-BOOL LCUpdaterArchiveVersionIsRollback(NSString *version,
-                                       NSString *installedVersion) {
-    return LCUpdaterArchiveVersionBuildIsRollback(
-        version, nil, installedVersion, nil);
-}
 
 NSArray<LCUpdaterRollbackArchiveCandidate *> *
 LCUpdaterOrderedRollbackCandidates(
@@ -476,13 +457,6 @@ LCUpdaterRollbackArchiveCandidate *LCUpdaterSelectRollbackArchiveWithBuild(
         installedBuild).firstObject;
 }
 
-LCUpdaterRollbackArchiveCandidate *LCUpdaterSelectRollbackArchive(
-    NSArray<LCUpdaterRollbackArchiveCandidate *> *candidates,
-    NSString *bundleIdentifier,
-    NSString *installedVersion) {
-    return LCUpdaterSelectRollbackArchiveWithBuild(
-        candidates, bundleIdentifier, installedVersion, nil);
-}
 
 BOOL LCUpdaterPreUpdateBackupProtectionFromIndexEntryEx(
     NSDictionary *entry,

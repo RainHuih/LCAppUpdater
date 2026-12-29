@@ -1086,13 +1086,6 @@ NSDictionary<NSString *, id> *_Nullable LCUpdaterSyncEncryptDataWithIterations(
     return envelope;
 }
 
-NSDictionary<NSString *, id> *_Nullable LCUpdaterSyncEncryptData(
-    NSData *plaintext, NSString *password, NSString *device, NSDate *updatedAt,
-    NSError *_Nullable *_Nullable error) {
-    return LCUpdaterSyncEncryptDataWithIterations(
-        plaintext, password, device, updatedAt,
-        LCUpdaterSyncDefaultPBKDF2Iterations, error);
-}
 
 NSData *_Nullable LCUpdaterSyncDecryptEnvelope(NSDictionary<NSString *, id> *envelope,
                                                NSString *password,

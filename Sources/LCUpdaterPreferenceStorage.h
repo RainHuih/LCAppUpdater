@@ -40,12 +40,6 @@ static inline NSDictionary * _Nullable LCUpdaterTypedDictionary(id _Nullable v) 
 static inline NSDate * _Nullable LCUpdaterTypedDate(id _Nullable v) {
     return [v isKindOfClass:[NSDate class]] ? v : nil;
 }
-static inline NSString * _Nullable LCUpdaterStorageString(id<LCUpdaterPreferenceStorage> _Nullable s, NSString *k) {
-    return LCUpdaterTypedString([s objectForKey:k]);
-}
-static inline NSNumber * _Nullable LCUpdaterStorageNumber(id<LCUpdaterPreferenceStorage> _Nullable s, NSString *k) {
-    return LCUpdaterTypedNumber([s objectForKey:k]);
-}
 static inline NSArray * _Nullable LCUpdaterStorageArray(id<LCUpdaterPreferenceStorage> _Nullable s, NSString *k) {
     return LCUpdaterTypedArray([s objectForKey:k]);
 }

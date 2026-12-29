@@ -1828,13 +1828,6 @@ BOOL LCUpdaterShouldNotifyOrdinarySetWithFollowNotified(
             followNotifiedIdentifiers).count > 0;
 }
 
-BOOL LCUpdaterShouldNotifyOrdinarySet(
-    BOOL enabled,
-    NSArray<NSString *> *visibleIdentifiers,
-    NSArray<NSString *> *seenIdentifiers) {
-    return LCUpdaterShouldNotifyOrdinarySetWithFollowNotified(
-        enabled, visibleIdentifiers, seenIdentifiers, nil);
-}
 
 /// Previously seen marks that are still pending, kept in
 /// canonical (pending) spelling even when the stored mark used

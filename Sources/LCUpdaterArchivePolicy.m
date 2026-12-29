@@ -2253,16 +2253,6 @@ BOOL LCUpdaterParseInstallHandoffRecordEx(
         NULL);
 }
 
-BOOL LCUpdaterParseInstallHandoffRecord(
-    id record,
-    NSString *archiveDirectory,
-    NSString **outPath,
-    NSString **outBundleIdentifier,
-    NSDate **outHandoffDate) {
-    return LCUpdaterParseInstallHandoffRecordEx(
-        record, archiveDirectory, outPath, outBundleIdentifier,
-        outHandoffDate, NULL, NULL, NULL, NULL);
-}
 
 static NSDictionary<NSString *, NSArray<LCUpdaterPendingHandoffSummary *> *> *
 LCUpdaterPendingHandoffsByBundle(NSArray<LCUpdaterPendingHandoffSummary *> *pending) {

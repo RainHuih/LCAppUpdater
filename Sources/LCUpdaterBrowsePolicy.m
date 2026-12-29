@@ -159,15 +159,6 @@ BOOL LCUpdaterBrowseMatchesNormalizedQuery(NSString *normalized,
            LCUpdaterBrowseFieldContainsQuery(gitHubFullName, normalized);
 }
 
-BOOL LCUpdaterBrowseMatchesQuery(NSString *query,
-                                 NSString *name,
-                                 NSString *bundleIdentifier,
-                                 NSString *sourceName,
-                                 NSString *gitHubFullName) {
-    return LCUpdaterBrowseMatchesNormalizedQuery(
-        LCUpdaterNormalizeBrowseQuery(query).lowercaseString,
-        name, bundleIdentifier, sourceName, gitHubFullName);
-}
 
 @implementation LCUpdaterBrowseStateResolution
 - (BOOL)showsContent {

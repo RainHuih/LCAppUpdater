@@ -4,6 +4,21 @@
 #import "LCUpdaterIPAInfo.h"
 #include <math.h>
 #import <zlib.h>
+
+// Test-only convenience wrappers over the production
+// variants (moved out of Sources/ in the dead-code
+// cleanup; production calls the fuller entry points).
+
+static LCUpdaterIPAIdentityVerdict LCUpdaterIPAIdentityCheck(
+    LCUpdaterIPAInfo *info,
+    NSString *expectedBundleIdentifier,
+    NSString *declaredVersion,
+    NSString *declaredBuild,
+    BOOL strictVersion) {
+    return LCUpdaterIPAIdentityCheckWithInstalled(
+        info, expectedBundleIdentifier, declaredVersion,
+        declaredBuild, strictVersion, nil, nil);
+}
 static int fails=0;
 #define CHECK(c) do{if(!(c)){fprintf(stderr, "FAIL: %s\n", #c);fails++;}}while(0)
 // Build a minimal stored-method zip with one entry.

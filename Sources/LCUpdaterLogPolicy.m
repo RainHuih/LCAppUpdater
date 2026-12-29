@@ -158,12 +158,6 @@ NSString *LCUpdaterLogRedactedLineWithSecrets(
     return redacted;
 }
 
-NSString *LCUpdaterLogRedactedLine(NSString *line,
-                                   NSString *token,
-                                   NSString *homePath) {
-    return LCUpdaterLogRedactedLineWithSecrets(
-        line, token ? @[token] : nil, homePath);
-}
 
 NSData *LCUpdaterLogDataAfterTrimming(NSData *existing,
                                       NSUInteger incomingBytes,

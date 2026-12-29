@@ -81,25 +81,10 @@ LCUpdaterSyncPasswordAssessment *LCUpdaterSyncAssessPassword(NSString *_Nullable
 /// normalization under a decomposed password still open.
 NSString *_Nullable LCUpdaterSyncNormalizedPassword(NSString *_Nullable password);
 
-/// Encrypts `plaintext` into a JSON-compatible envelope dictionary:
-///   { v: 1, kdf: "PBKDF2-HMAC-SHA256", iter: 600000,
-///     salt: <base64 16 bytes>, iv: <base64 16 bytes>,
-///     data: <base64 ciphertext>, mac: <base64 32 bytes>,
-///     updatedAt: <epoch seconds>, device: <string> }
-/// A fresh random salt and IV are generated per call. 64 bytes are
-/// derived with PBKDF2-HMAC-SHA256 and split into independent
-/// encryption and MAC keys. The MAC covers every header field
-/// (v, kdf, iter, salt, iv, updatedAt, device) and the ciphertext,
-/// length-prefixed so field boundaries cannot be shifted.
-/// The password must satisfy LCUpdaterSyncAssessPassword.
-NSDictionary<NSString *, id> *_Nullable LCUpdaterSyncEncryptData(
-    NSData *plaintext, NSString *password, NSString *device, NSDate *updatedAt,
-    NSError *_Nullable *_Nullable error);
-
-/// As above with an explicit iteration count (validated against
-/// LCUpdaterSyncMin/MaxPBKDF2Iterations). Exists for tests and for
-/// a future iteration-count bump; production callers should use
-/// LCUpdaterSyncEncryptData.
+/// Encrypt with an explicit iteration count (validated against
+/// LCUpdaterSyncMin/MaxPBKDF2Iterations). Test-only: production
+/// derives key data once and calls
+/// LCUpdaterSyncEncryptDataWithKeyData.
 NSDictionary<NSString *, id> *_Nullable LCUpdaterSyncEncryptDataWithIterations(
     NSData *plaintext, NSString *password, NSString *device, NSDate *updatedAt,
     NSUInteger iterations, NSError *_Nullable *_Nullable error);
@@ -110,6 +95,7 @@ NSDictionary<NSString *, id> *_Nullable LCUpdaterSyncEncryptDataWithIterations(
 BOOL LCUpdaterSyncValidateEnvelope(NSDictionary<NSString *, id> *_Nullable envelope,
                                    NSError *_Nullable *_Nullable error);
 
+/// Test-only: production decrypts via LCUpdaterSyncDecryptEnvelopeWithKeyData; kept as the password-level tested entry.
 /// Verifies the MAC in constant time before decrypting; on any
 /// mismatch returns nil with LCUpdaterSyncCryptoErrorAuthenticationFailed
 /// and never touches the cipher. Password strength is not enforced

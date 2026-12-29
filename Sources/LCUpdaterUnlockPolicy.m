@@ -711,6 +711,3 @@ BOOL LCUpdaterParseUnlockResponseWithStatus(NSData *data,
     return success;
 }
 
-BOOL LCUpdaterParseUnlockResponse(NSData *data, NSString **message) {
-    return LCUpdaterParseUnlockResponseWithStatus(data, 200, message);
-}
