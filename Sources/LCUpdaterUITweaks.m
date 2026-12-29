@@ -9389,9 +9389,18 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     config.cornerStyle = UIButtonConfigurationCornerStyleFixed;
     config.background.cornerRadius = 14;
     config.title = title;
+    // Font through the configuration: titleLabel.font is
+    // overwritten whenever UIKit reapplies it.
+    config.titleTextAttributesTransformer =
+        ^NSDictionary<NSAttributedStringKey, id> *
+        (NSDictionary<NSAttributedStringKey, id> *attributes) {
+            NSMutableDictionary<NSAttributedStringKey, id> *updated =
+                [attributes mutableCopy];
+            updated[NSFontAttributeName] =
+                LCScaledFont(16, UIFontWeightSemibold);
+            return updated;
+        };
     button.configuration = config;
-    button.titleLabel.font = [UIFont systemFontOfSize:16
-                                               weight:UIFontWeightSemibold];
     button.titleLabel.adjustsFontForContentSizeCategory = YES;
     [button.heightAnchor constraintGreaterThanOrEqualToConstant:LCScaledValue(48)].active = YES;
     [button addTarget:self action:action

@@ -2076,7 +2076,7 @@ UIView *LCUpdaterMakeSelfUpdateBanner(UIViewController *host, CGFloat width) {
     icon.tintColor = [UIColor systemBlueColor];
     icon.contentMode = UIViewContentModeScaleAspectFit;
     icon.backgroundColor = [[UIColor systemBlueColor] colorWithAlphaComponent:0.12];
-    icon.layer.cornerRadius = 11;
+    icon.layer.cornerRadius = 12;
     icon.layer.cornerCurve = kCACornerCurveContinuous;
     icon.clipsToBounds = YES;
     UILabel *title = [[UILabel alloc] init];

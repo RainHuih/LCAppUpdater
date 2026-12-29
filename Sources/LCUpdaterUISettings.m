@@ -10,6 +10,26 @@
 void LCUpdaterDownloadsRefreshCompactSummary(
     void (^completion)(void));
 
+/// Settings header-card action: 40x40 visual, 44x44 hit.
+/// ExpandedHitButton only grows height; this card's
+/// neighbours leave room on every side (text gap 10,
+/// card margin 16, room inside the card vertically), so
+/// growing width by 2pt a side steals nothing. The
+/// grouped-capsule buttons keep height-only expansion
+/// (0.5pt separators there).
+@interface LCUpdaterHeaderActionButton : LCUpdaterExpandedHitButton
+@end
+@implementation LCUpdaterHeaderActionButton
+- (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event {
+    CGFloat extraX = MAX(0.0,
+        (44.0 - CGRectGetWidth(self.bounds)) / 2.0);
+    CGFloat extraY = MAX(0.0,
+        (44.0 - CGRectGetHeight(self.bounds)) / 2.0);
+    return CGRectContainsPoint(
+        CGRectInset(self.bounds, -extraX, -extraY), point);
+}
+@end
+
 /// Export staging: a per-export UUID directory under the
 /// temporary directory, keeping the display file name inside
 /// it. Fixed names left the last diagnostics/backup snapshot
@@ -2075,7 +2095,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         // circle + white download glyph; version in the
         // accessibility label below. 40pt to match this card's
         // Check circle so the card does not jump between states.
-        action = [UIButton buttonWithType:UIButtonTypeCustom];
+        action = [LCUpdaterHeaderActionButton buttonWithType:UIButtonTypeCustom];
         UIButtonConfiguration *cfg =
             [UIButtonConfiguration filledButtonConfiguration];
         cfg.background.backgroundColor = [UIColor systemBlueColor];
@@ -2093,7 +2113,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
             [action.heightAnchor constraintEqualToConstant:40]
         ]];
     } else {
-        action = [UIButton buttonWithType:UIButtonTypeCustom];
+        action = [LCUpdaterHeaderActionButton buttonWithType:UIButtonTypeCustom];
         UIButtonConfiguration *cfg =
             [UIButtonConfiguration plainButtonConfiguration];
         cfg.image = [UIImage systemImageNamed:@"arrow.clockwise"

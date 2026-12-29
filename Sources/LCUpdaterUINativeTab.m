@@ -1419,10 +1419,19 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
     _tabCapsuleView.accessibilityElementsHidden = hide;
     // Scroll-hide slides fully away (+64 clears the host
     // bar); detail/batch keep the shorter fade-slide.
-    CGAffineTransform transform = hide
+    // Reduce Motion: alpha-only, no slide (snap any
+    // in-flight translation back before fading).
+    BOOL reduceMotion = UIAccessibilityIsReduceMotionEnabled();
+    CGAffineTransform transform = hide && !reduceMotion
         ? CGAffineTransformMakeTranslation(
               0, scrollDriven ? 64 : 16)
         : CGAffineTransformIdentity;
+    if (reduceMotion) {
+        // Kill any in-flight slide so BeginFromCurrentState
+        // cannot keep animating the translation back.
+        [_tabCapsuleView.layer removeAllAnimations];
+        _tabCapsuleView.transform = CGAffineTransformIdentity;
+    }
     if (!animated) {
         _tabCapsuleView.alpha = hide ? 0 : 1;
         _tabCapsuleView.transform = transform;
@@ -1642,6 +1651,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
     BOOL indexChanged = _tabCapsulePillIndex != selected;
     _tabCapsulePillIndex = selected;
     if (animated && indexChanged &&
+        !UIAccessibilityIsReduceMotionEnabled() &&
         !CGRectIsEmpty(_tabCapsulePillView.frame)) {
         [UIView animateWithDuration:0.28
                               delay:0
@@ -1721,6 +1731,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
                 badge.layer.cornerRadius = bh / 2;
             }
             if (animated &&
+                !UIAccessibilityIsReduceMotionEnabled() &&
                 !CGRectIsEmpty(badge.frame) &&
                 !CGRectEqualToRect(badge.frame, frame)) {
                 [UIView animateWithDuration:0.28
@@ -1852,7 +1863,8 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
     [self layoutTabCapsuleBadgesAnimated:NO];
     [self->_pageSwitcher layoutIfNeeded];
     };
-    if (selectionChanged) {
+    if (selectionChanged &&
+        !UIAccessibilityIsReduceMotionEnabled()) {
         [UIView animateWithDuration:0.28
                               delay:0
              usingSpringWithDamping:0.85

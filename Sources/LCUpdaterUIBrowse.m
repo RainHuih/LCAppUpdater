@@ -905,9 +905,16 @@ static NSUInteger LCUpdaterBrowseKeysHash(
         (NSDictionary<NSAttributedStringKey, id> *attributes) {
             NSMutableDictionary<NSAttributedStringKey, id> *updated =
                 [attributes mutableCopy];
+            // Capped: the pill height is pinned at 36pt
+            // (hit-expansion geometry), so AX sizes must
+            // not scale the line height past the insets.
             updated[NSFontAttributeName] =
-                [UIFont systemFontOfSize:13
-                                  weight:UIFontWeightSemibold];
+                [[UIFontMetrics
+                    metricsForTextStyle:UIFontTextStyleBody]
+                    scaledFontForFont:
+                        [UIFont systemFontOfSize:13
+                                          weight:UIFontWeightSemibold]
+                    maximumPointSize:19];
             return updated;
         };
     _errorRetryButton.configuration = retryConfig;

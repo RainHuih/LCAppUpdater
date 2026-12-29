@@ -15045,7 +15045,7 @@ UIView *LCMakeAppSummaryHeader(CGFloat width,
     // light blue, Reinstall light orange.
     UIButton *primaryButton = nil;
     if (primaryHandler && primaryTitle.length) {
-        primaryButton = [UIButton buttonWithType:UIButtonTypeCustom];
+        primaryButton = [LCUpdaterExpandedHitButton buttonWithType:UIButtonTypeCustom];
         primaryButton.translatesAutoresizingMaskIntoConstraints = NO;
         // Style/a11y follow the single-version resolution the
         // title was derived from, not the aggregate (another
@@ -15098,7 +15098,7 @@ UIView *LCMakeAppSummaryHeader(CGFloat width,
     }
     UIButton *manageButton = nil;
     if (manageHandler) {
-        manageButton = [UIButton buttonWithType:UIButtonTypeCustom];
+        manageButton = [LCUpdaterExpandedHitButton buttonWithType:UIButtonTypeCustom];
         manageButton.translatesAutoresizingMaskIntoConstraints = NO;
         // Icon-only 32x32 circle (plan A); the "Manage" name
         // lives in the accessibility label.
