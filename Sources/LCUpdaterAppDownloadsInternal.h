@@ -271,7 +271,6 @@ NSArray<LCUpdaterInstalledAppMarker *> *LCUpdaterInstalledAppMarkers(
 - (void)restoreInFlightExemptionsOnQueue;
 - (NSDictionary<NSString *, NSNumber *> *)pendingOutcomePathDatesAtDate:(NSDate *)now;
 - (NSDictionary<NSString *, NSNumber *> *)pendingOutcomeArchivePathDatesAtDate:(NSDate *)now;
-- (NSDictionary<NSString *, NSNumber *> *)pendingOutcomeBackupPathDatesAtDate:(NSDate *)now;
 /// Queue-only unified exemption map (standardized path ->
 /// LCUpdaterArchiveExemptionReason mask) every deleter reads:
 /// prune and backup auto-delete honor every bit; explicit
@@ -289,7 +288,6 @@ NSArray<LCUpdaterInstalledAppMarker *> *LCUpdaterInstalledAppMarkers(
             expiredExemption:(nullable BOOL *)expiredExemption;
 - (NSDictionary<NSString *, NSNumber *> *)
     exemptArchivePathsAtDate:(NSDate *)now;
-- (nullable NSDate *)nextExemptionExpiryAtDate:(NSDate *)now;
 /// Queue-only: alias recording still owed for this handoff
 /// (narrow predicate; finished/completed does not end the
 /// record's retention, only its file exemption).

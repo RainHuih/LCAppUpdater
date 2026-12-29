@@ -237,13 +237,6 @@ typedef NS_ENUM(NSInteger, LCUpdaterAppDownloadState) {
 /// failed downloads outlive the rebuilt manager UI).
 - (void)relocalizeDownloadErrorMessages;
 
-/// Start (or resume) a download. The returned object is tracked until it
-/// finishes, fails, or is cancelled; completion runs on the main queue.
-/// If the exact version is already archived, completion is called at
-/// once with the archived file and no network. A second call for the
-/// same URL while one is in flight attaches to the running download.
-- (LCUpdaterAppDownload *)downloadApp:(LCUpdaterAppDownloadRequest *)request
-                           completion:(void (^)(LCUpdaterAppDownload *download, NSURL * _Nullable archivedFileURL, NSError * _Nullable error))completion;
 /// Async form: never waits on the manager queue (a busy
 /// SHA/prune froze the tap). onStarted (main queue, before
 /// any completion) receives the tracked download.

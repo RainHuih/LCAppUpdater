@@ -5880,18 +5880,6 @@ UIButton *LCMakeCTAButton(NSString *title) {
     return LCMakeSizedPill(title, LCPillStylePrimary, 132.0, 36.0, 18.0);
 }
 
-static UIColor *LCTypeBadgeTint(BOOL github) {
-    if (github) {
-        return [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *traits) {
-            if (traits.userInterfaceStyle == UIUserInterfaceStyleDark) {
-                return [UIColor colorWithRed:0.55 green:0.76 blue:0.74 alpha:1.0];
-            }
-            return [UIColor colorWithRed:0.16 green:0.47 blue:0.50 alpha:1.0];
-        }];
-    }
-    return [UIColor systemIndigoColor];
-}
-
 void LCStyleCurrentBadge(UILabel *badge) {
     badge.text = LCLocalized(@"Current");
     badge.font = LCScaledFont(11, UIFontWeightSemibold);

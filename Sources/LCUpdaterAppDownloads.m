@@ -636,7 +636,6 @@ static BOOL LCUpdaterActualIdentityMatchesDeclared(
 /// Resume-data file name in Caches/LCAppUpdaterResumeData, or nil.
 @property (nonatomic, copy, nullable) NSString *resumeFileName;
 /// Last progress notification, for throttling.
-@property (nonatomic, strong, nullable) NSDate *lastProgressNote;
 /// Temp location handed over by didFinishDownloadingToURL, verified and
 /// moved to the archive there; nil until the download finishes.
 @property (nonatomic, copy, nullable) NSString *verifiedArchivePath;
@@ -1392,15 +1391,6 @@ static NSDictionary *LCUpdaterArchiveFileFingerprint(NSString *path);
     return seconds;
 }
 
-- (NSDate *)nextExemptionExpiryAtDate:(NSDate *)now {
-    NSDate *next = nil;
-    [self exemptArchivePathsAtDate:now
-                     finishedPaths:nil
-                        nextExpiry:&next
-                  expiredExemption:NULL];
-    return next;
-}
-
 /// Queue-only: pending background-download outcome paths
 /// (standardized) with creation times, for prune exemptions.
 - (NSDictionary<NSString *, NSNumber *> *)
@@ -1434,13 +1424,6 @@ static NSDictionary *LCUpdaterArchiveFileFingerprint(NSString *path);
     pendingOutcomeArchivePathDatesAtDate:(NSDate *)now {
     return [self standardizedPendingDates:
         LCUpdaterPendingOutcomeArchivePathDates(
-            [self pendingOutcomeRecords],
-            now.timeIntervalSince1970)];
-}
-- (NSDictionary<NSString *, NSNumber *> *)
-    pendingOutcomeBackupPathDatesAtDate:(NSDate *)now {
-    return [self standardizedPendingDates:
-        LCUpdaterPendingOutcomeBackupPathDates(
             [self pendingOutcomeRecords],
             now.timeIntervalSince1970)];
 }
@@ -5709,7 +5692,6 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
 /// trailing post so the final progress still lands.
 - (void)postProgressNotificationForDownload:(LCUpdaterAppDownload *)download {
     NSDate *now = [NSDate date];
-    download.lastProgressNote = now;
     [_cacheLock lock];
     NSTimeInterval since = _lastProgressPostDate
         ? [now timeIntervalSinceDate:_lastProgressPostDate]
@@ -5846,15 +5828,6 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
     });
 }
 
-- (LCUpdaterAppDownload *)downloadApp:(LCUpdaterAppDownloadRequest *)request
-                           completion:(void (^)(LCUpdaterAppDownload *download, NSURL * _Nullable archivedFileURL, NSError * _Nullable error))completion {
-    __block LCUpdaterAppDownload *result = nil;
-    dispatch_sync(_queue, ^{
-        result = [self downloadAppOnQueue:request completion:completion];
-    });
-    return result;
-}
-
 - (void)downloadAppAsync:(LCUpdaterAppDownloadRequest *)request
                onStarted:(void (^)(LCUpdaterAppDownload *))onStarted
               completion:(void (^)(LCUpdaterAppDownload *, NSURL *,
@@ -5900,7 +5873,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
     });
 }
 
-/// Queue-private core of downloadApp:. Must be called on _queue (the
+/// Queue-private download core.. Must be called on _queue (the
 /// public method wraps it in dispatch_sync).
 - (LCUpdaterAppDownload *)downloadAppOnQueue:(LCUpdaterAppDownloadRequest *)request
                                   completion:(void (^)(LCUpdaterAppDownload *download, NSURL * _Nullable archivedFileURL, NSError * _Nullable error))completion {
@@ -7622,7 +7595,7 @@ didReceiveResponse:(NSURLResponse *)response
         download.pausing = NO;
         // Re-register: failed downloads left _byURL in completeDownload:,
         // and a resumed download must be findable again (a second
-        // downloadApp: for the same URL attaches instead of duplicating).
+        // downloadAppAsync: for the same URL attaches instead of duplicating).
         NSString *key = [self provenanceKeyForIdentity:[self identityForDownload:download]];
         if (key.length) {
             download.provenanceKey = key;
