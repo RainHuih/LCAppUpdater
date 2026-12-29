@@ -2670,14 +2670,18 @@ void LCUpdaterArmManualRefreshWatchdog(
             !*inFlight) { return; }
         NSTimeInterval elapsed =
             [[NSDate date] timeIntervalSinceDate:startedAt];
-        if (elapsed < 240 && serviceRefreshing()) {
-            rearm(MIN(30.0, 240 - elapsed), NO);
+        BOOL busy = serviceRefreshing();
+        NSTimeInterval rearmDelay =
+            LCUpdaterManualRefreshWatchdogRearmDelay(
+                elapsed, busy, graceRechecked);
+        if (rearmDelay >= 0) {
+            rearm(rearmDelay, busy ? NO : YES);
             return;
         }
-        if (elapsed < 240 && !graceRechecked) {
-            rearm(MIN(2.0, 240 - elapsed), YES);
-            return;
-        }
+        LCLogWarn(@"Manual refresh watchdog expired after "
+                  @"%.0fs (serviceBusy=%d); spinner ended, "
+                  @"check continues in background",
+                  elapsed, busy);
         *inFlight = NO;
         onExpire();
     });

@@ -2182,7 +2182,7 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
 /// Watchdog mirroring Browse: never strand the refresh
 /// control spinning, but never kill it mid-refresh
 /// either. Re-arm while the service reports a refresh in
-/// flight, capped at 240 s total, with one 2 s grace
+/// flight, capped at 90 s total, with one 2 s grace
 /// recheck on a quiet service (chained builds flip
 /// refreshInFlight NO then YES between them).
 - (void)armManualRefreshWatchdogGeneration:(NSUInteger)generation
@@ -2222,7 +2222,7 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
         ^(NSUInteger generation) {
             [self armManualRefreshWatchdogGeneration:generation
                                            startedAt:[NSDate date]
-                                               delay:90
+                                               delay:60
                                      graceRechecked:NO];
         });
 }

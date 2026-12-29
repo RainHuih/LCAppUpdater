@@ -133,6 +133,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterRefreshMode) {
                              completions:(NSArray *)completions
                            coalescingKey:(NSString * _Nullable)key;
 - (void)refreshAllSettledAttemptsLeft:(NSUInteger)attemptsLeft
+                            startedAt:(NSDate *)startedAt
                            completion:(void (^)(LCUpdaterSnapshot *snapshot))completion;
 - (BOOL)gitHubSuccessRecordedSince:(NSDate * _Nullable)fetchStart;
 - (void)checkReleasesForCandidates:
@@ -7776,10 +7777,13 @@ static NSString *LCStripQueryMarker(NSString *text) {
 }
 
 - (void)refreshAllSettledWithCompletion:(void (^)(LCUpdaterSnapshot *snapshot))completion {
-    [self refreshAllSettledAttemptsLeft:3 completion:completion];
+    [self refreshAllSettledAttemptsLeft:3
+                              startedAt:[NSDate date]
+                             completion:completion];
 }
 
 - (void)refreshAllSettledAttemptsLeft:(NSUInteger)attemptsLeft
+                            startedAt:(NSDate *)startedAt
                            completion:(void (^)(LCUpdaterSnapshot *snapshot))completion {
     __weak typeof(self) weakSelf = self;
     [self refreshAllWithCompletion:^(LCUpdaterSnapshot *snapshot) {
@@ -7794,10 +7798,24 @@ static NSString *LCStripQueryMarker(NSString *text) {
             service.refreshInFlight,
             snapshot.stateGeneration,
             [service stateGeneration]);
-        if (settled || attemptsLeft == 0) {
+        NSTimeInterval elapsed =
+            [[NSDate date] timeIntervalSinceDate:startedAt];
+        if (!LCUpdaterRefreshSettledShouldRejoin(
+                settled, attemptsLeft, elapsed)) {
+            if (!settled) {
+                LCLogWarn(@"Settled refresh fallback after "
+                          @"%.0fs (attemptsLeft=%lu, "
+                          @"refreshInFlight=%d)",
+                          elapsed, (unsigned long)attemptsLeft,
+                          service.refreshInFlight);
+            }
             if (completion) { completion(latest ?: snapshot); }
             return;
         }
+        LCLogInfo(@"Settled refresh rejoin after %.0fs "
+                  @"(attemptsLeft=%lu, refreshInFlight=%d)",
+                  elapsed, (unsigned long)attemptsLeft,
+                  service.refreshInFlight);
         // Early-released base (or a publish a state change
         // already moved past): re-join instead of handing
         // the caller stale data to plan/spin down from.
@@ -7805,6 +7823,7 @@ static NSString *LCStripQueryMarker(NSString *text) {
         // the caller forever; the fallback above then
         // delivers the freshest published snapshot.
         [service refreshAllSettledAttemptsLeft:attemptsLeft - 1
+                                     startedAt:startedAt
                                     completion:completion];
     }];
 }
@@ -7910,10 +7929,19 @@ static NSString *LCStripQueryMarker(NSString *text) {
                 [self publishSnapshot:partial];
             }
         };
+        NSDate *buildStartedAt = [NSDate date];
         LCUpdaterSnapshot *snapshot = mode == LCUpdaterRefreshModeCacheOnly
             ? [self buildCacheOnlySnapshot]
             : [self buildSnapshotForced:mode == LCUpdaterRefreshModeForced
                                progress:progress];
+        LCLogInfo(@"Refresh build mode=%ld took %.1fs "
+                  @"(json=%lu github=%lu library=%lu)",
+                  (long)mode,
+                  [[NSDate date]
+                      timeIntervalSinceDate:buildStartedAt],
+                  (unsigned long)snapshot.jsonStatuses.count,
+                  (unsigned long)snapshot.gitHubStatuses.count,
+                  (unsigned long)snapshot.library.count);
         // Publish atomically on the main queue under
         // _persistLock, exactly like the single-source
         // merge: check + assign as one step. Checking the

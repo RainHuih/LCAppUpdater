@@ -2057,7 +2057,7 @@ static NSUInteger LCUpdaterBrowseKeysHash(
 /// was still refreshing — spinner stopped and the empty
 /// state flipped from Loading to "Sources are empty" under
 /// a live refresh. Re-arm while the service reports a
-/// refresh in flight, capped at 240 s total so a truly lost
+/// refresh in flight, capped at 90 s total so a truly lost
 /// completion still releases the control. One 2 s grace
 /// recheck before expiring on a quiet service: between two
 /// chained builds refreshInFlight flips NO then YES on the
@@ -2116,7 +2116,7 @@ static NSUInteger LCUpdaterBrowseKeysHash(
     }
     [self armManualRefreshWatchdogGeneration:generation
                                    startedAt:[NSDate date]
-                                       delay:90
+                                       delay:60
                              graceRechecked:NO];
     __weak typeof(self) weakSelf = self;
     // Settled: an early-released base must not end the

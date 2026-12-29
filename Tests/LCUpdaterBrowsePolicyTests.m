@@ -476,6 +476,36 @@ int main(void) {
         !LCUpdaterRefreshResultSettled(NO, NO, 7, 7),
         @"unpublished or superseded result does not settle");
 
+    // Settled rejoin is time-bounded too: attempts alone
+    // chained up to four forced builds behind one spinner.
+    failures += LCCheck(
+        LCUpdaterRefreshSettledShouldRejoin(NO, 3, 10) &&
+        LCUpdaterRefreshSettledShouldRejoin(NO, 1, 59),
+        @"unsettled result rejoins inside the time bound");
+    failures += LCCheck(
+        !LCUpdaterRefreshSettledShouldRejoin(NO, 3, 60) &&
+        !LCUpdaterRefreshSettledShouldRejoin(NO, 3, 300),
+        @"unsettled result past 60s falls back, never rejoins");
+    failures += LCCheck(
+        !LCUpdaterRefreshSettledShouldRejoin(YES, 3, 10) &&
+        !LCUpdaterRefreshSettledShouldRejoin(NO, 0, 10),
+        @"settled or attempts-exhausted result never rejoins");
+
+    // Watchdog: re-arm while busy to a 90s cap, one grace
+    // recheck when quiet, then expire.
+    failures += LCCheck(
+        LCUpdaterManualRefreshWatchdogRearmDelay(60, YES, NO) == 30 &&
+        LCUpdaterManualRefreshWatchdogRearmDelay(85, YES, NO) == 5,
+        @"busy watchdog rearms to the 90s cap");
+    failures += LCCheck(
+        LCUpdaterManualRefreshWatchdogRearmDelay(90, YES, NO) == -1 &&
+        LCUpdaterManualRefreshWatchdogRearmDelay(300, YES, NO) == -1,
+        @"watchdog expires at the cap even while busy");
+    failures += LCCheck(
+        LCUpdaterManualRefreshWatchdogRearmDelay(60, NO, NO) == 2 &&
+        LCUpdaterManualRefreshWatchdogRearmDelay(62, NO, YES) == -1,
+        @"quiet watchdog grace-rechecks once then expires");
+
     // Sources empty state: configured-but-unshown reads as
     // Loading only while the snapshot is absent,
     // provisional, or stale; a settled empty snapshot is

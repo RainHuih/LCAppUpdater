@@ -368,6 +368,24 @@ BOOL LCUpdaterRefreshResultSettled(
         snapshotGeneration == currentGeneration;
 }
 
+BOOL LCUpdaterRefreshSettledShouldRejoin(
+    BOOL settled, NSUInteger attemptsLeft,
+    NSTimeInterval elapsed) {
+    return !settled && attemptsLeft > 0 && elapsed < 60;
+}
+
+NSTimeInterval LCUpdaterManualRefreshWatchdogRearmDelay(
+    NSTimeInterval elapsed, BOOL serviceBusy,
+    BOOL graceRechecked) {
+    if (elapsed < 90 && serviceBusy) {
+        return MIN(30.0, 90 - elapsed);
+    }
+    if (elapsed < 90 && !graceRechecked) {
+        return MIN(2.0, 90 - elapsed);
+    }
+    return -1;
+}
+
 BOOL LCUpdaterSourcesEmptyStateIsLoading(
     BOOL hasSnapshot,
     BOOL provisional,

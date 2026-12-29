@@ -358,12 +358,12 @@ static CGFloat LCUpdaterFixedAppRowHeight(void) {
     // only if a later applySnapshot happened to run, so a
     // lost/superseded publish spun it forever. Arm the
     // same bounded watchdog shape as manual refresh
-    // (re-arm while the service is busy, 240 s cap, one
+    // (re-arm while the service is busy, 90 s cap, one
     // grace recheck); it never ends a manual spinner.
     NSUInteger generation = ++_sourcesChangedGeneration;
     [self armSourcesChangedWatchdogGeneration:generation
                                     startedAt:[NSDate date]
-                                        delay:90
+                                        delay:60
                               graceRechecked:NO];
     if (![self notificationWorkCanRun]) {
         _pendingSourcesChanged = YES;
@@ -401,23 +401,22 @@ static CGFloat LCUpdaterFixedAppRowHeight(void) {
         }
         NSTimeInterval elapsed =
             [[NSDate date] timeIntervalSinceDate:startedAt];
-        if (elapsed < 240 &&
-            ([LCUpdaterService sharedService].refreshInFlight ||
-             [LCUpdaterService sharedService]
-                 .singleSourceRefreshInFlight)) {
+        BOOL busy =
+            [LCUpdaterService sharedService].refreshInFlight ||
+            [LCUpdaterService sharedService]
+                .singleSourceRefreshInFlight;
+        NSTimeInterval rearmDelay =
+            LCUpdaterManualRefreshWatchdogRearmDelay(
+                elapsed, busy, graceRechecked);
+        if (rearmDelay >= 0) {
             [controller armSourcesChangedWatchdogGeneration:generation
                                                   startedAt:startedAt
-                                                      delay:MIN(30.0, 240 - elapsed)
-                                            graceRechecked:NO];
+                                                      delay:rearmDelay
+                                            graceRechecked:busy ? NO : YES];
             return;
         }
-        if (elapsed < 240 && !graceRechecked) {
-            [controller armSourcesChangedWatchdogGeneration:generation
-                                                  startedAt:startedAt
-                                                      delay:MIN(2.0, 240 - elapsed)
-                                            graceRechecked:YES];
-            return;
-        }
+        LCLogWarn(@"Sources spinner watchdog expired after "
+                  @"%.0fs (serviceBusy=%d)", elapsed, busy);
         [controller endRefreshingUnlessManualRefreshInFlight];
     });
 }
@@ -551,7 +550,7 @@ static CGFloat LCUpdaterFixedAppRowHeight(void) {
 }
 
 /// Watchdog mirroring Browse: re-arm while the service
-/// reports a refresh in flight, capped at 240 s, one
+/// reports a refresh in flight, capped at 90 s, one
 /// 2 s grace recheck on a quiet service.
 - (void)armManualRefreshWatchdogGeneration:(NSUInteger)generation
                                  startedAt:(NSDate *)startedAt
@@ -584,7 +583,7 @@ static CGFloat LCUpdaterFixedAppRowHeight(void) {
         ^(NSUInteger generation) {
             [self armManualRefreshWatchdogGeneration:generation
                                            startedAt:[NSDate date]
-                                               delay:90
+                                               delay:60
                                      graceRechecked:NO];
         });
 }
@@ -1675,7 +1674,7 @@ static NSUInteger LCUpdaterDisplayedAppsHash(
         ^(NSUInteger generation) {
             [self armManualRefreshWatchdogGeneration:generation
                                            startedAt:[NSDate date]
-                                               delay:90
+                                               delay:60
                                      graceRechecked:NO];
         });
 }

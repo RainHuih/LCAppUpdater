@@ -168,6 +168,30 @@ FOUNDATION_EXPORT BOOL LCUpdaterRefreshResultSettled(
     NSUInteger snapshotGeneration,
     NSUInteger currentGeneration);
 
+/// Whether an unsettled forced-refresh completion re-joins
+/// for another build: bounded by attempts AND wall time.
+/// Attempts alone let one manual pull chain up to four
+/// forced builds (each waiting out the 45 s fetch
+/// deadline when a source hangs), holding the spinner
+/// for minutes after results already showed; past the
+/// time bound the caller gets the freshest published
+/// snapshot, exactly like the attempts-exhausted fallback.
+FOUNDATION_EXPORT BOOL LCUpdaterRefreshSettledShouldRejoin(
+    BOOL settled, NSUInteger attemptsLeft,
+    NSTimeInterval elapsed);
+
+/// Manual-refresh watchdog decision: seconds to re-arm
+/// for, or -1 to expire (end the spinner). Re-arms while
+/// the service is busy, capped at 90 s total — the old
+/// 240 s cap read as a stuck spinner (device report
+/// 2026-12-30: results shown, spinner still turning);
+/// one 2 s grace recheck on a quiet service covers
+/// chained builds flipping busy NO then YES.
+FOUNDATION_EXPORT NSTimeInterval
+LCUpdaterManualRefreshWatchdogRearmDelay(
+    NSTimeInterval elapsed, BOOL serviceBusy,
+    BOOL graceRechecked);
+
 /// Whether an empty Sources section reads as Loading
 /// rather than "no sources": configured sources exist but
 /// none is shown yet because no snapshot landed, the
