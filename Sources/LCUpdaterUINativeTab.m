@@ -56,7 +56,7 @@ static void LCUpdaterInstallHitchWatchdog(void) {
                         return;
                     }
                     lastLog = now;
-                    LCUpdaterLog(
+                    LCLogDebug(
                         @"Hitch %.0fms%@%@",
                         dur * 1000,
                         LCUpdaterHitchBreadcrumb
@@ -232,7 +232,7 @@ static void LCUpdaterPublishCapsuleTopWindowY(
         // Audit line: overlap input vs actual capsule
         // frame — the pair whose disagreement (container
         // bottom != window bottom) caused the overlap.
-        LCUpdaterLog(
+        LCLogDebug(
             @"CapsuleTop publish top=%.1f overlap=%.1f "
             @"reason=%@ containerInWindow=%@ "
             @"capsuleFrame=%@",
@@ -247,7 +247,7 @@ static void LCUpdaterClearCapsuleTop(id publisher,
                                      NSString *reason) {
     if (LCUpdaterCapsuleTopPublisher == publisher &&
         isfinite(LCUpdaterPublishedCapsuleTopWindowY)) {
-        LCUpdaterLog(@"CapsuleTop clear reason=%@ top=%.1f",
+        LCLogDebug(@"CapsuleTop clear reason=%@ top=%.1f",
                      reason,
                      LCUpdaterPublishedCapsuleTopWindowY);
         LCUpdaterPublishedCapsuleTopWindowY = NAN;
@@ -263,7 +263,7 @@ static void LCUpdaterRetainCapsuleTop(id publisher) {
         isfinite(LCUpdaterPublishedCapsuleTopWindowY) &&
         LCUpdaterCapsuleTopPublisherVisible) {
         LCUpdaterCapsuleTopPublisherVisible = NO;
-        LCUpdaterLog(
+        LCLogDebug(
             @"CapsuleTop retain reason=host-tab-switch "
             @"top=%.1f",
             LCUpdaterPublishedCapsuleTopWindowY);
@@ -1504,7 +1504,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
         }
         _frameTimingScrollView = nil;
         if (_frameTimingFrames >= 10) {
-            LCUpdaterLog(
+            LCLogDebug(
                 @"FrameTiming page=%ld frames=%lu slow16=%lu "
                 @"slow33=%lu max=%.1fms",
                 (long)_frameTimingPage,
@@ -1595,7 +1595,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
     }
     _tabCapsuleScrollHidden =
         action == LCUpdaterTabCapsuleScrollActionHide;
-    LCUpdaterLog(@"Tab capsule scroll-%@ (page %ld)",
+    LCLogDebug(@"Tab capsule scroll-%@ (page %ld)",
                  _tabCapsuleScrollHidden ? @"hide" : @"show",
                  (long)_tabCapsuleSyncedIndex);
     LCUpdaterSetTabCapsuleScrollHidden(_tabCapsuleScrollHidden);
@@ -2904,7 +2904,7 @@ static void *LCUpdaterPluginTabsKVOContext =
             installed = YES;
         }
     } @catch (__unused NSException *exception) {
-        LCUpdaterLog(@"Native tab setTabs raised; treating as not kept");
+        LCLogDebug(@"Native tab setTabs raised; treating as not kept");
         installed = NO;
     } @finally {
         _nativeTabSuppressReaddDepth--;
@@ -3205,7 +3205,7 @@ static void *LCUpdaterPluginTabsKVOContext =
             [safeTabTitles addObject:
                 [self nativeTabDiagTitle:title]];
         }
-        LCUpdaterLog(@"Native tab host titles items=%@ tabs=%@",
+        LCLogDebug(@"Native tab host titles items=%@ tabs=%@",
             [itemTitles componentsJoinedByString:@"|"],
             [safeTabTitles componentsJoinedByString:@"|"]);
     });
@@ -3222,7 +3222,7 @@ static void *LCUpdaterPluginTabsKVOContext =
         return;
     }
     _lastNativeTabEarlyExitLog = now;
-    LCUpdaterLog(@"Native tab host diag: early-exit %@", reason);
+    LCLogDebug(@"Native tab host diag: early-exit %@", reason);
 }
 
 - (UITabBarController *)findNativeHostTabBarController {
@@ -3461,7 +3461,7 @@ static void *LCUpdaterPluginTabsKVOContext =
     _lastNativeTabDiagLog = now;
     if (![signature isEqualToString:_lastNativeTabDiagSignature]) {
         _lastNativeTabDiagSignature = signature;
-        LCUpdaterLog(@"Native tab host diag: %@", signature);
+        LCLogDebug(@"Native tab host diag: %@", signature);
     }
     }
     return best;
@@ -3699,7 +3699,7 @@ static void *LCUpdaterPluginTabsKVOContext =
     [self embedPluginTabsInNativeContainer:container];
     [container.view setNeedsLayout];
     LCUpdaterRefreshToastBottomConstant();
-    LCUpdaterLog(@"Official tab rebuilt in place "
+    LCLogDebug(@"Official tab rebuilt in place "
                  @"page=%lu", (unsigned long)internalIndex);
 }
 
@@ -3864,7 +3864,7 @@ static void *LCUpdaterPluginTabsKVOContext =
     [self closeEmbeddedNativeTab];
     if (_sourcesOverlayAttached) {
         if (![self selectHostTabAwayFromSources]) {
-            LCUpdaterLog(@"Install handoff: could not leave "
+            LCLogError(@"Install handoff: could not leave "
                          @"Sources tab");
             LCUpdaterShowToastGlobal(
                 LCLocalized(@"Couldn't switch tabs. Tap the "
@@ -3878,7 +3878,7 @@ static void *LCUpdaterPluginTabsKVOContext =
         // install UI behind our tab with no feedback.
         if (!LCUpdaterSelectHostAppsTab() &&
             ![self selectHostTabAwayFromOfficialTab]) {
-            LCUpdaterLog(@"Install handoff: selectTab apps "
+            LCLogInfo(@"Install handoff: selectTab apps "
                          @"rejected, direct select failed");
             LCUpdaterShowToastGlobal(
                 LCLocalized(@"Couldn't switch tabs. Tap the "
@@ -4497,7 +4497,7 @@ static void *LCUpdaterPluginTabsKVOContext =
     }
     _lastSourcesOverlayDiagLog = now;
     _lastSourcesOverlayDiagSignature = signature;
-    LCUpdaterLog(@"Sources overlay diag: %@", signature);
+    LCLogDebug(@"Sources overlay diag: %@", signature);
 }
 
 /// Never attach to our own controllers, the modal manager,
@@ -4989,7 +4989,7 @@ static void *LCUpdaterPluginTabsKVOContext =
             ((void (*)(id, SEL, id, id))objc_msgSend)(
                 helper, sel, value, @"lcappupdater");
         } @catch (NSException *exception) {
-            LCUpdaterLog(@"BadgeOverlay path=official "
+            LCLogDebug(@"BadgeOverlay path=official "
                          @"setBadge failed: %@, overlay "
                          @"fallback", exception);
             _officialBadgeApplied = NO;
@@ -4998,7 +4998,7 @@ static void *LCUpdaterPluginTabsKVOContext =
         }
         _officialBadgeApplied = YES;
         _officialBadgeAppliedValue = value;
-        LCUpdaterLog(@"BadgeOverlay path=official "
+        LCLogDebug(@"BadgeOverlay path=official "
                      @"value=%@", value ?: @"<nil>");
     }
     _hostTabBadge.hidden = YES;
@@ -5180,7 +5180,7 @@ static void *LCUpdaterPluginTabsKVOContext =
     void (^badgeLog)(NSString *) = ^(NSString *line) {
         if (![line isEqualToString:lastBadgeLog]) {
             lastBadgeLog = [line copy];
-            LCUpdaterLog(@"BadgeOverlay %@", line);
+            LCLogDebug(@"BadgeOverlay %@", line);
         }
     };
     _lastHostBadgeSync =
@@ -5923,7 +5923,7 @@ static void *LCUpdaterPluginTabsKVOContext =
         if (!container.pluginTabs) {
             [self embedPluginTabsInNativeContainer:container];
         }
-        LCUpdaterLog(
+        LCLogDebug(
             @"Sources overlay attached: host=%@ title=%@",
             NSStringFromClass([candidate class]),
             [self nativeTabDiagTitle:
@@ -5981,7 +5981,7 @@ static void *LCUpdaterPluginTabsKVOContext =
     _sourcesOverlayHostController = nil;
     _nativePreparedForSelection = NO;
     if (wasAttached) {
-        LCUpdaterLog(@"Sources overlay detached");
+        LCLogDebug(@"Sources overlay detached");
     }
 }
 
@@ -6103,7 +6103,7 @@ static void *LCUpdaterPluginTabsKVOContext =
         return;
     }
     _lastHideTweaksLog = now;
-    LCUpdaterLog(@"%@", message);
+    LCLogDebug(@"%@", message);
 }
 - (void)reconcileOverlayTweaksTabForHost:
     (UITabBarController *)host {
@@ -6429,7 +6429,7 @@ static void *LCUpdaterPluginTabsKVOContext =
         _sourcesOverlayMissingSince = 0;
         if (_sourcesOverlayFallbackActive) {
             _sourcesOverlayFallbackActive = NO;
-            LCUpdaterLog(
+            LCLogDebug(
                 @"Sources overlay fallback off: host found");
         }
         [self attachSourcesOverlayToController:candidate
@@ -6461,7 +6461,7 @@ static void *LCUpdaterPluginTabsKVOContext =
     }
     // No Sources page controller right now.
     if (_sourcesOverlayAttached) {
-        LCUpdaterLog(
+        LCLogDebug(
             @"Sources overlay host lost (rebuild?), detaching");
         [self detachSourcesOverlay];
     }
@@ -6489,7 +6489,7 @@ static void *LCUpdaterPluginTabsKVOContext =
         ? now - _sourcesOverlayMissingSince : 0;
     BOOL fallback = fallbackEligible && missingFor > 2.5;
     if (fallback && !_sourcesOverlayFallbackActive) {
-        LCUpdaterLog(
+        LCLogDebug(
             @"Sources overlay fallback on: host=%@ "
             @"sources=%@ selected=%ld missing=%.1fs",
             host ? NSStringFromClass([host class]) : @"none",
@@ -6803,7 +6803,7 @@ static void *LCUpdaterPluginTabsKVOContext =
         [root.view bringSubviewToFront:_dockButton];
     }
     [self updateBadgeLabel];
-    LCUpdaterLog(@"Native tab dock overlay opened");
+    LCLogInfo(@"Native tab dock overlay opened");
 }
 
 - (void)closeEmbeddedNativeTab {
@@ -6835,7 +6835,7 @@ static void *LCUpdaterPluginTabsKVOContext =
     LCUpdaterClearCapsuleTop(_nativeTabContainer,
                              @"dock-close");
     LCUpdaterRefreshToastBottomConstant();
-    LCUpdaterLog(@"Native tab dock overlay closed");
+    LCLogInfo(@"Native tab dock overlay closed");
 }
 
 /// Host tab switch while embedded: selected UITab/item/
@@ -6940,7 +6940,7 @@ static void *LCUpdaterPluginTabsKVOContext =
         now - _lastDockDiagLog >= 5.0) {
         _lastDockDiagLog = now;
         _lastDockDiagReason = reason;
-        LCUpdaterLog(@"Native tab dock: %@ (embedded=%d)",
+        LCLogDebug(@"Native tab dock: %@ (embedded=%d)",
                      reason, _embeddedOpen);
     }
     if (_embeddedOpen && root && _embeddedRootViewController &&
@@ -7069,7 +7069,7 @@ static void *LCUpdaterPluginTabsKVOContext =
         // verifiably did not move must not read as a dead
         // button.
         if (![self selectHostTabAwayFromSources]) {
-            LCUpdaterLog(@"Close: could not leave Sources tab");
+            LCLogError(@"Close: could not leave Sources tab");
             LCUpdaterShowToastGlobal(
                 LCLocalized(@"Couldn't switch tabs. Tap the "
                             @"Apps tab to continue."),
@@ -7091,7 +7091,7 @@ static void *LCUpdaterPluginTabsKVOContext =
                                           completion:nil];
             return;
         }
-        LCUpdaterLog(@"Close: selectTab apps rejected, "
+        LCLogWarn(@"Close: selectTab apps rejected, "
                      @"direct select failed");
         LCUpdaterShowToastGlobal(
             LCLocalized(@"Couldn't switch tabs. Tap the "
@@ -7112,7 +7112,7 @@ static void *LCUpdaterPluginTabsKVOContext =
     } else {
         // Nothing presented and no host tab to leave to:
         // dismiss would be a silent no-op.
-        LCUpdaterLog(@"Close: no presenter and no host tab");
+        LCLogDebug(@"Close: no presenter and no host tab");
         LCUpdaterShowToastGlobal(
             LCLocalized(@"Couldn't switch tabs. Tap the "
                         @"Apps tab to continue."),
@@ -7188,10 +7188,10 @@ static void *LCUpdaterPluginTabsKVOContext =
         [self syncHostTabBadge];
         if ([self officialHostTabBadgeSupported]) {
             [self stopVisibilityTimer];
-            LCUpdaterLog(@"BadgeOverlay path=official "
+            LCLogDebug(@"BadgeOverlay path=official "
                          @"timer=off");
         } else {
-            LCUpdaterLog(@"BadgeOverlay path=overlay "
+            LCLogDebug(@"BadgeOverlay path=overlay "
                          @"timer=on");
             [self startVisibilityTimer];
         }
@@ -7546,7 +7546,7 @@ static void *LCUpdaterPluginTabsKVOContext =
         // host calls builders on main in practice; log
         // loudly rather than build off-main if it ever
         // does not.
-        LCUpdaterLog(@"Official tab builder called "
+        LCLogDebug(@"Official tab builder called "
                      @"off-main; building anyway");
     }
     NSUInteger preservedIndex = 0;

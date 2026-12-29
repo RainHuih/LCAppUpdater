@@ -1170,7 +1170,7 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
     [self rebuildItems];
     [self refreshWarningHeader];
     [self reloadContent];
-    LCUpdaterLog(@"Installed snapshot applied: %lu items, "
+    LCLogInfo(@"Installed snapshot applied: %lu items, "
                  @"manualRefresh=%d",
                  (unsigned long)_items.count,
                  _manualRefreshInFlight);
@@ -2556,7 +2556,7 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
     page.sourceDisplayMap = _displayMap;
     page.appDescription = match.sourceApp.appDescription;
     page.appSubtitle = match.sourceApp.subtitle;
-    LCUpdaterLog(@"DetailTiming installed-tap-to-push: %.1fms",
+    LCLogInfo(@"DetailTiming installed-tap-to-push: %.1fms",
         ([NSDate timeIntervalSinceReferenceDate] -
          detailTapStart) * 1000.0);
     [self.navigationController pushViewController:page animated:YES];
@@ -2567,7 +2567,7 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
     LCUpdaterInstalledManageViewController *page =
         [[LCUpdaterInstalledManageViewController alloc] initWithApp:app match:match];
     page.sourceDisplayMap = _displayMap;
-    LCUpdaterLog(@"ManageTiming installed-tap-to-push: %.1fms",
+    LCLogInfo(@"ManageTiming installed-tap-to-push: %.1fms",
         ([NSDate timeIntervalSinceReferenceDate] -
          manageTapStart) * 1000.0);
     [self.navigationController pushViewController:page animated:YES];
@@ -3403,7 +3403,7 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
 
 - (void)logManageTiming:(NSString *)stage {
     if (_manageTimingStart > 0) {
-        LCUpdaterLog(@"ManageTiming %@: %.1fms", stage,
+        LCLogDebug(@"ManageTiming %@: %.1fms", stage,
             ([NSDate timeIntervalSinceReferenceDate] -
              _manageTimingStart) * 1000.0);
     }

@@ -184,7 +184,7 @@ static void LCUpdaterPushChoiceAttempt(UIViewController *host, NSString *title,
                            dispatch_get_main_queue(), ^{
                 UIViewController *retryHost = weakHost;
                 if (!retryHost) {
-                    LCUpdaterLog(@"Choice not presented (host gone): %@",
+                    LCLogDebug(@"Choice not presented (host gone): %@",
                                  title);
                     return;
                 }
@@ -193,7 +193,7 @@ static void LCUpdaterPushChoiceAttempt(UIViewController *host, NSString *title,
                                            attempt + 1, maxAttempts);
             });
         } else {
-            LCUpdaterLog(@"Choice not presented (host busy): %@", title);
+            LCLogDebug(@"Choice not presented (host busy): %@", title);
         }
         return;
     }
@@ -2823,7 +2823,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)displayIndexPath {
     [tableView deselectRowAtIndexPath:displayIndexPath animated:YES];
     NSIndexPath *indexPath = [self settingsLogicalIndexPath:displayIndexPath];
-    LCUpdaterLog(@"Settings tap page=%ld display=%ld,%ld logical=%ld,%ld nav=%@ top=%@ transition=%@",
+    LCLogDebug(@"Settings tap page=%ld display=%ld,%ld logical=%ld,%ld nav=%@ top=%@ transition=%@",
         (long)_settingsPage, (long)displayIndexPath.section,
         (long)displayIndexPath.row, (long)indexPath.section,
         (long)indexPath.row,
@@ -3693,7 +3693,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
             value = LCUpdaterSanitizedTweakSources(value,
                                                    &dropped);
             if (dropped) {
-                LCUpdaterLog(@"Config backup export: dropped "
+                LCLogWarn(@"Config backup export: dropped "
                              @"%lu tweak source(s) that failed "
                              @"sanitization (credential-bearing "
                              @"URL, schema, or unsafe path)",
@@ -3960,7 +3960,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
             value = LCUpdaterSanitizedTweakSources(value,
                                                    &dropped);
             if (dropped) {
-                LCUpdaterLog(@"Config restore: dropped %lu "
+                LCLogWarn(@"Config restore: dropped %lu "
                              @"tweak source(s) that failed "
                              @"sanitization (credential-bearing "
                              @"URL, schema, or unsafe path)",

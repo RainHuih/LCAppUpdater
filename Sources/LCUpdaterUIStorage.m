@@ -1804,7 +1804,7 @@ static UIImageView *LCStorageIcon(UITableViewCell *cell, NSInteger tag) {
                     // too so the freed space matches what is shown.
                     [[LCUpdaterIconLoader sharedLoader] clearMemoryCache];
                 }
-                LCUpdaterLog(@"Storage clean (%@): %lld bytes freed",
+                LCLogDebug(@"Storage clean (%@): %lld bytes freed",
                              [controller titleForCategory:category],
                              (long long)freed);
             }
@@ -2005,7 +2005,7 @@ static void LCUpdaterStartPluginInstall(UIViewController *host,
             UIViewController *top = LCUpdaterHostTopViewController() ?: presenter;
             if (success && needsRestart) {
                 if (!LCUpdaterShowRestartPrompt(top, message)) {
-                    LCUpdaterLog(@"Restart prompt not shown (host busy) after plugin self-update: %@", message);
+                    LCLogDebug(@"Restart prompt not shown (host busy) after plugin self-update: %@", message);
                 }
                 return;
             }

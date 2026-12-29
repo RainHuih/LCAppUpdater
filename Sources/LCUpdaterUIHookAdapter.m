@@ -40,7 +40,7 @@ static void LCUpdaterLogHookExceptionOnce(const char *site,
     if (index < 0 || index >= 6) { return; }
     if (atomic_exchange_explicit(&logged[index], 1,
                                  memory_order_relaxed)) { return; }
-    LCUpdaterLog(@"Hook guard exception at %s: %@", site + 1,
+    LCLogError(@"Hook guard exception at %s: %@", site + 1,
                  exception.reason ?: exception.name);
 }
 
@@ -416,11 +416,11 @@ void LCUpdaterInstallSelectionGuardForHostClass(Class hostClass) {
             // IMP-owning class per selector: diagnostics show
             // whether setTabs:/selection setters live on the
             // SwiftUI subclass (base swizzle bypassed) or base.
-            LCUpdaterLog(@"Native tab host class %@ selection overrides: %@",
+            LCLogDebug(@"Native tab host class %@ selection overrides: %@",
                 NSStringFromClass(hostClass),
                 overrides.count ? [overrides componentsJoinedByString:@", "]
                                 : @"none");
-            LCUpdaterLog(@"Native tab setTabs IMP class: %@",
+            LCLogDebug(@"Native tab setTabs IMP class: %@",
                 setTabsOverrides.count
                     ? [setTabsOverrides componentsJoinedByString:@", "]
                     : @"UITabBarController (base)");

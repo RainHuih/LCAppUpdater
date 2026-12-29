@@ -4598,7 +4598,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
                 if ([[LCUpdaterTweakManager sharedManager] setItem:item enabled:enabled error:&itemError]) {
                     [changedItems addObject:item];
                 } else {
-                    LCUpdaterLog(@"Batch %@ failed for %@: %@",
+                    LCLogError(@"Batch %@ failed for %@: %@",
                                  enabled ? @"enable" : @"disable",
                                  item.relativePath,
                                  itemError.localizedDescription);
@@ -4724,7 +4724,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
         dispatch_async(dispatch_get_main_queue(), ^{
             LCUpdaterTweaksViewController *controller = weakSelf;
             if (!controller) {
-                LCUpdaterLog(@"Back Up All finished with no page to report to: %lu ok, %lu failed",
+                LCLogError(@"Back Up All finished with no page to report to: %lu ok, %lu failed",
                              (unsigned long)count, (unsigned long)failed);
                 return;
             }
@@ -5106,7 +5106,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
                     recordSourceError:errors[key] forRelativePath:key];
             }
             if (errors.count) {
-                LCUpdaterLog(@"Check-all finished with %lu failure(s), no page to report to",
+                LCLogInfo(@"Check-all finished with %lu failure(s), no page to report to",
                              (unsigned long)errors.count);
             }
             LCUpdaterToastEndProgress(@"tweak-check-all");
@@ -5281,7 +5281,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
                 [controller reload];
                 if (success && needsRestart) {
                     if (!LCUpdaterShowRestartPrompt(controller, message)) {
-                        LCUpdaterLog(@"Restart prompt not shown (host busy) after tweak update: %@", message);
+                        LCLogDebug(@"Restart prompt not shown (host busy) after tweak update: %@", message);
                     }
                     return;
                 }
@@ -7278,7 +7278,7 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
 void LCUpdaterOpenTweakGitHubImport(id<LCUpdaterPageContainer> tabs,
                                            NSString *repo) {
     if (!tabs || tabs.viewControllers.count <= 2) {
-        LCUpdaterLog(@"Unified GitHub import: no Tweaks tab to open");
+        LCLogDebug(@"Unified GitHub import: no Tweaks tab to open");
         return;
     }
     tabs.selectedIndex = 2; // Tweaks
@@ -9075,7 +9075,7 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
                 [controller refreshFromDisk];
                 if (success && needsRestart) {
                     if (!LCUpdaterShowRestartPrompt(controller, message)) {
-                        LCUpdaterLog(@"Restart prompt not shown (host busy) after tweak update: %@", message);
+                        LCLogDebug(@"Restart prompt not shown (host busy) after tweak update: %@", message);
                     }
                     return;
                 }
@@ -9141,7 +9141,7 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
                 [controller refreshFromDisk];
                 if (success && needsRestart) {
                     if (!LCUpdaterShowRestartPrompt(controller, message)) {
-                        LCUpdaterLog(@"Restart prompt not shown (host busy) after rollback: %@", message);
+                        LCLogDebug(@"Restart prompt not shown (host busy) after rollback: %@", message);
                     }
                     return;
                 }
