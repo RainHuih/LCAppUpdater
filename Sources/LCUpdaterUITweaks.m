@@ -860,59 +860,78 @@ static void LCUpdaterScanFoldersWithCounts(
     });
 }
 
-static void LCUpdaterPresentTweakMovePicker(UIViewController *host,
-                                            LCUpdaterTweakItem *item,
-                                            void (^onDone)(LCUpdaterTweakItem *)) {
-    if (!host || !item || item.isFolder || item.isTweakLoader) {
-        return;
-    }
-    __weak UIViewController *weakHost = host;
-    LCUpdaterScanFoldersWithCounts(
-        ^(NSArray<LCUpdaterTweakItem *> *folders,
-          NSDictionary<NSString *, NSNumber *> *counts) {
-    UIViewController *presenter = weakHost;
-    if (!presenter) {
-        return;
-    }
+/// Shared folder-choice sheet (move-to-folder + install-to-
+/// folder pickers): Global + existing folders with counts,
+/// ⚠ UIAddOns, New Folder… (create + failure alert), Cancel.
+/// The pickers differ only in title/message, which folder
+/// carries the ✓ (and whether the marked row is disabled),
+/// what choosing / creating does, and dismissal handling:
+/// onDismissWithoutChoice nil presents plainly (move);
+/// non-nil resolves every presentation through
+/// PresentFromHostWithResolution / interactive-dismiss so a
+/// dropped sheet finishes instead of wedging the caller
+/// (install, route-C M10).
+static void LCUpdaterPresentFolderChoiceSheet(
+        UIViewController *presenter,
+        NSArray<LCUpdaterTweakItem *> *folders,
+        NSDictionary<NSString *, NSNumber *> *counts,
+        NSString *title, NSString *message,
+        NSString *globalFolder, NSString *markedFolder,
+        BOOL disableMarked,
+        void (^onChoose)(NSString *folder),
+        void (^onNewFolderCreated)(NSString *relativePath),
+        void (^ _Nullable onDismissWithoutChoice)(void)) {
     LCUpdaterTweakManager *manager = [LCUpdaterTweakManager sharedManager];
-    NSString *parent = [item.relativePath stringByDeletingLastPathComponent];
+    BOOL newHost = LCUpdaterHostTabAPIPresent();
+    void (^dismissHandler)(UIAlertAction *) =
+        onDismissWithoutChoice
+            ? ^(__unused UIAlertAction *action) {
+                  onDismissWithoutChoice();
+              }
+            : nil;
+    void (^present)(UIAlertController *) =
+        ^(UIAlertController *alert) {
+        if (onDismissWithoutChoice) {
+            LCUpdaterResolveOnInteractiveDismiss(
+                alert, ^{ onDismissWithoutChoice(); });
+            LCUpdaterPresentFromHostWithResolution(
+                presenter, alert, ^(BOOL presented) {
+                    if (!presented) { onDismissWithoutChoice(); }
+                });
+        } else {
+            LCUpdaterPresentFromHost(presenter, alert);
+        }
+    };
     UIAlertController *sheet = [UIAlertController
-        alertControllerWithTitle:LCLocalized(@"Move to Folder")
-        message:item.displayName
+        alertControllerWithTitle:title
+        message:message
         preferredStyle:UIAlertControllerStyleActionSheet];
-    void (^addChoice)(NSString *, NSString *) = ^(NSString *title, NSString *folder) {
-        BOOL current = [parent.lowercaseString
+    void (^addChoice)(NSString *, NSString *) = ^(NSString *choiceTitle, NSString *folder) {
+        BOOL marked = [(markedFolder ?: @"").lowercaseString
             isEqualToString:(folder ?: @"").lowercaseString];
         UIAlertAction *action = [UIAlertAction
-            actionWithTitle:current
-                ? [NSString stringWithFormat:@"✓ %@", title] : title
+            actionWithTitle:marked
+                ? [NSString stringWithFormat:@"✓ %@", choiceTitle] : choiceTitle
             style:UIAlertActionStyleDefault
             handler:^(__unused UIAlertAction *a) {
-                LCUpdaterConfirmTweakMove(presenter, item, folder, onDone);
+                onChoose(folder);
             }];
-        action.enabled = !current;
+        action.enabled = !disableMarked || !marked;
         [sheet addAction:action];
     };
     // Global is global/ on new LC (root dylibs never
-    // load there), the Tweaks root on old LC. Current
-    // location compares the item's parent folder, so a
-    // global/ item checks this row and a root stray
-    // does not.
-    addChoice(LCLocalized(@"Global Tweaks"),
-              LCUpdaterGlobalMoveTargetFolder(
-                  LCUpdaterHostTabAPIPresent()));
+    // load there), the Tweaks root on old LC.
+    addChoice(LCLocalized(@"Global Tweaks"), globalFolder);
     for (LCUpdaterTweakItem *folderItem in folders) {
         if ([folderItem.relativePath.lowercaseString
                 isEqualToString:@"uiaddons"] ||
-            (LCUpdaterHostTabAPIPresent() &&
-             LCUpdaterIsGlobalTweakFolderName(
+            (newHost && LCUpdaterIsGlobalTweakFolderName(
                 folderItem.relativePath))) {
             // UIAddOns is added separately below; on new
             // LC global is the Global Tweaks row above,
             // never a duplicate folder row. On old LC a
             // plain "global" folder is an ordinary folder
-            // and must stay reachable (route-C m22; the
-            // install picker already lists it there).
+            // and must stay reachable (route-C m22).
             continue;
         }
         NSUInteger count =
@@ -922,7 +941,8 @@ static void LCUpdaterPresentTweakMovePicker(UIViewController *host,
                   folderItem.relativePath);
     }
     // UIAddOns separate, with warning marker. The folder
-    // is created by the move when missing.
+    // is created by the move/install when missing;
+    // installing there loads as a host plugin after restart.
     addChoice([NSString stringWithFormat:@"⚠ UIAddOns"], @"UIAddOns");
     [sheet addAction:[UIAlertAction
         actionWithTitle:LCLocalized(@"New Folder…")
@@ -939,7 +959,8 @@ static void LCUpdaterPresentTweakMovePicker(UIViewController *host,
             }];
             [alert addAction:[UIAlertAction
                 actionWithTitle:LCLocalized(@"Cancel")
-                style:UIAlertActionStyleCancel handler:nil]];
+                style:UIAlertActionStyleCancel
+                handler:dismissHandler]];
             [alert addAction:[UIAlertAction
                 actionWithTitle:LCLocalized(@"Create")
                 style:UIAlertActionStyleDefault
@@ -955,22 +976,56 @@ static void LCUpdaterPresentTweakMovePicker(UIViewController *host,
                             preferredStyle:UIAlertControllerStyleAlert];
                         [fail addAction:[UIAlertAction
                             actionWithTitle:LCLocalized(@"OK")
-                            style:UIAlertActionStyleDefault handler:nil]];
-                        LCUpdaterPresentFromHost(presenter, fail);
+                            style:UIAlertActionStyleDefault
+                            handler:dismissHandler]];
+                        present(fail);
                         return;
                     }
-                    LCUpdaterConfirmTweakMove(presenter, item,
-                                              created.relativePath, onDone);
+                    onNewFolderCreated(created.relativePath);
                 }]];
-            LCUpdaterPresentFromHost(presenter, alert);
+            present(alert);
         }]];
     [sheet addAction:[UIAlertAction actionWithTitle:LCLocalized(@"Cancel")
-        style:UIAlertActionStyleCancel handler:nil]];
+        style:UIAlertActionStyleCancel
+        handler:dismissHandler]];
     sheet.popoverPresentationController.sourceView = presenter.view;
     sheet.popoverPresentationController.sourceRect =
         CGRectMake(CGRectGetMidX(presenter.view.bounds),
                    CGRectGetMidY(presenter.view.bounds), 1, 1);
-    LCUpdaterPresentFromHost(presenter, sheet);
+    present(sheet);
+}
+
+static void LCUpdaterPresentTweakMovePicker(UIViewController *host,
+                                            LCUpdaterTweakItem *item,
+                                            void (^onDone)(LCUpdaterTweakItem *)) {
+    if (!host || !item || item.isFolder || item.isTweakLoader) {
+        return;
+    }
+    __weak UIViewController *weakHost = host;
+    LCUpdaterScanFoldersWithCounts(
+        ^(NSArray<LCUpdaterTweakItem *> *folders,
+          NSDictionary<NSString *, NSNumber *> *counts) {
+    UIViewController *presenter = weakHost;
+    if (!presenter) {
+        return;
+    }
+    // Current location compares the item's parent folder,
+    // so a global/ item checks the Global row and a root
+    // stray does not; the current row is disabled.
+    NSString *parent = [item.relativePath stringByDeletingLastPathComponent];
+    LCUpdaterPresentFolderChoiceSheet(presenter, folders, counts,
+        LCLocalized(@"Move to Folder"), item.displayName,
+        LCUpdaterGlobalMoveTargetFolder(
+            LCUpdaterHostTabAPIPresent()),
+        parent, YES,
+        ^(NSString *folder) {
+            LCUpdaterConfirmTweakMove(presenter, item, folder, onDone);
+        },
+        ^(NSString *relativePath) {
+            LCUpdaterConfirmTweakMove(presenter, item,
+                                      relativePath, onDone);
+        },
+        nil);
     });
 }
 
@@ -1019,7 +1074,6 @@ static void LCUpdaterPresentInstallFolderPicker(
         finish(nil);
         return;
     }
-    LCUpdaterTweakManager *manager = [LCUpdaterTweakManager sharedManager];
     BOOL newHost = LCUpdaterHostTabAPIPresent();
     NSMutableArray<NSString *> *folderNames = [NSMutableArray array];
     for (LCUpdaterTweakItem *candidate in folders) {
@@ -1029,113 +1083,18 @@ static void LCUpdaterPresentInstallFolderPicker(
         [[NSUserDefaults standardUserDefaults]
             stringForKey:LCUpdaterLastInstallFolderKey],
         folderNames, newHost);
-    UIAlertController *sheet = [UIAlertController
-        alertControllerWithTitle:LCLocalized(@"Install to Folder")
-        message:message
-        preferredStyle:UIAlertControllerStyleActionSheet];
-    void (^addChoice)(NSString *, NSString *) = ^(NSString *title, NSString *folder) {
-        BOOL marked = [highlight.lowercaseString
-            isEqualToString:folder.lowercaseString];
-        [sheet addAction:[UIAlertAction
-            actionWithTitle:marked
-                ? [NSString stringWithFormat:@"✓ %@", title] : title
-            style:UIAlertActionStyleDefault
-            handler:^(__unused UIAlertAction *a) {
-                finish(folder);
-            }]];
-    };
-    addChoice(LCLocalized(@"Global Tweaks"),
-              LCUpdaterInstallFolderGlobalChoice(newHost));
-    for (LCUpdaterTweakItem *folderItem in folders) {
-        if ([folderItem.relativePath.lowercaseString
-                isEqualToString:@"uiaddons"] ||
-            (newHost && LCUpdaterIsGlobalTweakFolderName(
-                folderItem.relativePath))) {
-            // UIAddOns is added separately below; on new
-            // LC global is the Global Tweaks row above,
-            // never a duplicate folder row. On old LC a
-            // plain "global" folder stays listed.
-            continue;
-        }
-        NSUInteger count =
-            counts[folderItem.relativePath].unsignedIntegerValue;
-        addChoice(LCLocalizedFormat(@"%@ (Tweaks: %lu)",
-                      folderItem.displayName, (unsigned long)count),
-                  folderItem.relativePath);
-    }
-    // UIAddOns separate, with warning marker: installing
-    // there loads as a host plugin after restart. The
-    // folder is created by the import when missing.
-    addChoice([NSString stringWithFormat:@"⚠ UIAddOns"], @"UIAddOns");
-    [sheet addAction:[UIAlertAction
-        actionWithTitle:LCLocalized(@"New Folder…")
-        style:UIAlertActionStyleDefault
-        handler:^(__unused UIAlertAction *a) {
-            UIAlertController *alert = [UIAlertController
-                alertControllerWithTitle:LCLocalized(@"New Folder")
-                message:LCLocalized(@"Folder names cannot contain / and cannot start with .")
-                preferredStyle:UIAlertControllerStyleAlert];
-            [alert addTextFieldWithConfigurationHandler:^(UITextField *textField) {
-                textField.placeholder = LCLocalized(@"Folder Name");
-                textField.clearButtonMode = UITextFieldViewModeWhileEditing;
-                textField.autocapitalizationType = UITextAutocapitalizationTypeNone;
-            }];
-            [alert addAction:[UIAlertAction
-                actionWithTitle:LCLocalized(@"Cancel")
-                style:UIAlertActionStyleCancel
-                handler:^(__unused UIAlertAction *cancel) {
-                    finish(nil);
-                }]];
-            [alert addAction:[UIAlertAction
-                actionWithTitle:LCLocalized(@"Create")
-                style:UIAlertActionStyleDefault
-                handler:^(__unused UIAlertAction *create) {
-                    NSError *error = nil;
-                    LCUpdaterTweakItem *created = [manager
-                        createFolderWithName:alert.textFields.firstObject.text
-                                       error:&error];
-                    if (!created) {
-                        UIAlertController *fail = [UIAlertController
-                            alertControllerWithTitle:LCLocalized(@"Operation Failed")
-                            message:error.localizedDescription ?: LCLocalized(@"Unknown Error")
-                            preferredStyle:UIAlertControllerStyleAlert];
-                        [fail addAction:[UIAlertAction
-                            actionWithTitle:LCLocalized(@"OK")
-                            style:UIAlertActionStyleDefault
-                            handler:^(__unused UIAlertAction *ok) {
-                                finish(nil);
-                            }]];
-                        LCUpdaterResolveOnInteractiveDismiss(
-                            fail, ^{ finish(nil); });
-                        LCUpdaterPresentFromHostWithResolution(
-                            presenter, fail, ^(BOOL presented) {
-                                if (!presented) { finish(nil); }
-                            });
-                        return;
-                    }
-                    finish(created.relativePath);
-                }]];
-            LCUpdaterResolveOnInteractiveDismiss(
-                alert, ^{ finish(nil); });
-            LCUpdaterPresentFromHostWithResolution(
-                presenter, alert, ^(BOOL presented) {
-                    if (!presented) { finish(nil); }
-                });
-        }]];
-    [sheet addAction:[UIAlertAction actionWithTitle:LCLocalized(@"Cancel")
-        style:UIAlertActionStyleCancel
-        handler:^(__unused UIAlertAction *a) {
+    LCUpdaterPresentFolderChoiceSheet(presenter, folders, counts,
+        LCLocalized(@"Install to Folder"), message,
+        LCUpdaterInstallFolderGlobalChoice(newHost),
+        highlight, NO,
+        ^(NSString *folder) {
+            finish(folder);
+        },
+        ^(NSString *relativePath) {
+            finish(relativePath);
+        },
+        ^{
             finish(nil);
-        }]];
-    sheet.popoverPresentationController.sourceView = presenter.view;
-    sheet.popoverPresentationController.sourceRect =
-        CGRectMake(CGRectGetMidX(presenter.view.bounds),
-                   CGRectGetMidY(presenter.view.bounds), 1, 1);
-    LCUpdaterResolveOnInteractiveDismiss(
-        sheet, ^{ finish(nil); });
-    LCUpdaterPresentFromHostWithResolution(
-        presenter, sheet, ^(BOOL presented) {
-            if (!presented) { finish(nil); }
         });
     });
 }

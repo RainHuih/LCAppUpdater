@@ -1201,6 +1201,137 @@ void LCUpdaterToggleFollowApp(UIViewController * _Nullable host,
 - (void)expandAnimated:(BOOL)animated;
 @end
 
+/// Shared snapshot-apply gate state (Browse / Installed /
+/// Sources list / SourceDetail): progressive publishes land
+/// ~every 150ms during a refresh, and each apply rebuilds
+/// menu/header + reloads the list. Landing one mid push/pop
+/// (or under a pushed detail page / modal) re-laid-out the
+/// covered list inside the transition — garbled overlap —
+/// and back-to-back reloads during pull-refresh ghosted
+/// rows. Defer to the latest snapshot only: stash while a
+/// transition runs, while covered, or off-window (repeat
+/// paints), coalesce bursts to >=400ms, flush on transition
+/// completion / viewDidAppear / timer. First paint (no
+/// snapshot yet, off-window, no transition) still applies
+/// synchronously so header metrics exist before first
+/// layout. Each page keeps one gate struct as an ivar and
+/// supplies its own busy inputs + apply/end-refreshing
+/// actions; provisionalBypassesThrottle is YES only on the
+/// Sources list (its provisional cold paint on a settled
+/// visible page applies synchronously).
+typedef struct {
+    LCUpdaterSnapshot * _Nullable pending;
+    BOOL pendingProvisional;
+    BOOL scheduled;
+    BOOL applying;
+    NSDate * _Nullable lastApplyAt;
+} LCUpdaterSnapshotApplyGate;
+BOOL LCUpdaterSnapshotApplyCanRun(UIViewController *host);
+void LCUpdaterSnapshotGateScheduleFlush(
+    UIViewController *host, LCUpdaterSnapshotApplyGate *gate,
+    NSTimeInterval delay, void (^flush)(void));
+void LCUpdaterSnapshotGateFlush(
+    UIViewController *host, LCUpdaterSnapshotApplyGate *gate,
+    BOOL busy, BOOL provisionalBypassesThrottle,
+    void (^apply)(LCUpdaterSnapshot *pending, BOOL provisional),
+    void (^flush)(void));
+/// Returns YES when the snapshot was stashed for later.
+BOOL LCUpdaterSnapshotGateDefer(
+    UIViewController *host, LCUpdaterSnapshotApplyGate *gate,
+    LCUpdaterSnapshot * _Nullable snapshot, BOOL provisional,
+    BOOL hasSnapshot, BOOL manualRefreshInFlight, BOOL scrolling,
+    BOOL provisionalBypassesThrottle,
+    void (^endRefreshing)(void), void (^flush)(void));
+
+/// Shared manual-refresh watchdog: never strand the refresh
+/// control spinning, but never kill it mid-refresh either.
+/// Re-arm while the service reports a refresh in flight,
+/// capped at 240 s total, with one 2 s grace recheck on a
+/// quiet service (chained builds flip refreshInFlight NO
+/// then YES between them). inFlight/generation point at the
+/// host's ivars and are only dereferenced while the host is
+/// alive; rearm/onExpire must capture the host weakly.
+void LCUpdaterArmManualRefreshWatchdog(
+    UIViewController *host, BOOL *inFlight,
+    NSUInteger *generation, NSUInteger generationValue,
+    NSDate *startedAt, NSTimeInterval delay, BOOL graceRechecked,
+    BOOL (^serviceRefreshing)(void), void (^onExpire)(void),
+    void (^rearm)(NSTimeInterval delay, BOOL graceRechecked));
+/// Take spinner ownership: set in-flight, bump + return the
+/// generation, arm the watchdog (90 s) via the block. The
+/// completion clears the flag only if it still owns the
+/// spinner (a newer manual refresh supersedes an older one).
+NSUInteger LCUpdaterBeginManualRefreshOwnership(
+    BOOL *inFlight, NSUInteger *generation,
+    void (^arm)(NSUInteger generation));
+
+/// Shared search-bar delegate handling (Browse / Installed /
+/// SourceDetail). Each page supplies its own apply action
+/// (applyFilter / rebuild+reload) and generation ivar; the
+/// debounce apply block must capture the host weakly.
+void LCUpdaterSearchBarTextDidChange(UISearchBar *searchBar,
+                                    UISearchBar * _Nullable embeddedBar,
+                                    void (^applyQueryChange)(void));
+void LCUpdaterSearchBarDidBeginEditing(UISearchBar *searchBar,
+                                      UISearchBar * _Nullable embeddedBar);
+void LCUpdaterSearchBarDidEndEditing(UISearchBar *searchBar,
+                                    UISearchBar * _Nullable embeddedBar);
+void LCUpdaterSearchBarCancelClicked(UISearchBar *searchBar,
+                                    UISearchBar * _Nullable embeddedBar,
+                                    UISearchController * _Nullable search,
+                                    NSUInteger *generation,
+                                    void (^apply)(void));
+void LCUpdaterSearchBarSearchClicked(UISearchBar *searchBar,
+                                    UISearchController * _Nullable search);
+void LCUpdaterSearchControllerDidDismiss(
+    UISearchController *searchController,
+    UISearchController * _Nullable search);
+void LCUpdaterSearchControllerDidSelectSuggestion(
+    UISearchController *searchController,
+    UISearchSuggestionItem *searchSuggestion,
+    void (^updateResults)(UISearchController *searchController))
+    API_AVAILABLE(ios(16.0));
+/// Debounce typing (0.25s, generation-guarded); clearing
+/// the query applies immediately.
+void LCUpdaterDebouncedSearchApply(NSString * _Nullable queryText,
+                                  NSUInteger *generation,
+                                  BOOL (^isCurrent)(NSUInteger generation),
+                                  void (^apply)(void));
+/// Blank-area tap resigns the search bar; a tap on a real
+/// row/item does not. The empty-state row counts as blank
+/// (it has no navigation of its own; its action buttons
+/// still fire: this tap never consumes touches).
+void LCUpdaterHandleSearchBlankTap(UITapGestureRecognizer *tap,
+                                  UISearchBar * _Nullable searchBar);
+
+/// Shared app-list chrome (Browse / Installed): menu button,
+/// search/controls top stack with collapser, table +
+/// collection surfaces with refresh controls, blank-tap
+/// resign, and their constraints. Layout values are the
+/// pages' existing ones; the few that differ (controls-row
+/// spacing, estimated row height, section header height,
+/// Browse's extra error row) are parameters, passed
+/// literally by each page. Host must implement
+/// manualRefresh / handleBlankTap: and conform to the
+/// table/collection data-source + delegate protocols.
+UIButton *LCUpdaterMakeAppListMenuButton(NSString *accessibilityLabel,
+                                        NSString *accessibilityHint);
+void LCUpdaterInstallAppListTopStack(
+    UIViewController *host, BOOL nativeEmbedded,
+    UISearchBar *searchBar, UIButton *menuButton,
+    UIView *sortLayoutControl, UIButton * _Nullable addButton,
+    UIView *headerContainer, UIView * _Nullable extraRow,
+    CGFloat controlsRowSpacing,
+    UIStackView * _Nullable * _Nullable outTopStack,
+    LCUpdaterTopBarCollapser * _Nullable * _Nullable outCollapser);
+void LCUpdaterInstallAppListSurfaces(
+    UIViewController *host, UIStackView *topStack,
+    CGFloat estimatedRowHeight, CGFloat sectionHeaderHeight,
+    UITableView * _Nullable * _Nullable outTableView,
+    UICollectionView * _Nullable * _Nullable outCollectionView,
+    UIRefreshControl * _Nullable * _Nullable outTableRefresh,
+    UIRefreshControl * _Nullable * _Nullable outCollectionRefresh);
+
 
 @interface LCUpdaterInstalledManageViewController : UITableViewController
 - (instancetype)initWithApp:(LCInstalledApp * _Nonnull)app match:(LCAppUpdateMatch * _Nullable)match;
@@ -1208,10 +1339,33 @@ void LCUpdaterToggleFollowApp(UIViewController * _Nullable host,
 @property (nonatomic, copy, nullable) NSDictionary<NSString *, LCUpdaterSourceDisplayIdentity *> *sourceDisplayMap;
 @end
 
-@interface LCUpdaterIgnoredAppsViewController : UITableViewController
+/// Shared bundle-identifier list page (Ignored / Followed
+/// apps): gated reload, remove-all confirmation, empty
+/// state, swipe-to-remove. Subclasses supply only the
+/// strings, symbols, colors and service actions below.
+@interface LCUpdaterBundleListViewController : UITableViewController
+- (NSString *)bundleListTitle;
+- (NSDictionary<NSString *, NSDictionary *> *)bundleListEntries;
+- (NSString *)bundleListRemoveAllTitle;
+- (NSString *)bundleListConfirmTitle;
+- (NSString *)bundleListConfirmMessageForCount:(NSUInteger)count;
+- (void (^)(void))bundleListRemoveAllAction;
+- (void (^)(void))bundleListAfterRemoveAllAction;
+- (NSString *)bundleListEmptySymbol;
+- (NSString *)bundleListEmptyTitle;
+- (NSString *)bundleListCellReuseIdentifier;
+- (NSString *)bundleListIconSymbol;
+- (UIColor *)bundleListIconColor;
+- (NSString *)bundleListSwipeTitle;
+- (UIColor *)bundleListSwipeColor;
+- (NSString *)bundleListSwipeSymbol;
+- (void (^)(NSString *bundleIdentifier))bundleListRemoveEntryAction;
 @end
 
-@interface LCUpdaterFollowedAppsViewController : UITableViewController
+@interface LCUpdaterIgnoredAppsViewController : LCUpdaterBundleListViewController
+@end
+
+@interface LCUpdaterFollowedAppsViewController : LCUpdaterBundleListViewController
 @end
 
 BOOL LCUpdaterAppNeedsUnlock(LCSourceApp * _Nullable app);

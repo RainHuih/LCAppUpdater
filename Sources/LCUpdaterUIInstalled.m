@@ -333,11 +333,7 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
     BOOL _provisionalSnapshot;
     BOOL _contentLoadInFlight;
     NSDate *_lastContentLoadCompletion;
-    LCUpdaterSnapshot *_pendingSnapshotApply;
-    BOOL _pendingSnapshotProvisional;
-    BOOL _snapshotApplyScheduled;
-    BOOL _applyingPendingSnapshot;
-    NSDate *_lastSnapshotApplyAt;
+    LCUpdaterSnapshotApplyGate _snapshotGate;
     NSString *_lastWarningHeaderSignature;
     // Async search rebuild token + hashes precomputed
     // off-main for the exact items/metrics they describe.
@@ -399,150 +395,43 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
     // Status-filter dropdown + sort/layout control live on the
     // search row (Hui 2026-12-25, same as Browse); counts are
     // in the dropdown menu. Modal mode keeps a controls-only row.
-    _filterMenuButton =
-        [LCUpdaterExpandedHitButton buttonWithType:UIButtonTypeSystem];
-    _filterMenuButton.translatesAutoresizingMaskIntoConstraints = NO;
-    _filterMenuButton.showsMenuAsPrimaryAction = YES;
-    _filterMenuButton.titleLabel.numberOfLines = 1;
-    _filterMenuButton.titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
-    [_filterMenuButton setContentHuggingPriority:UILayoutPriorityRequired
-                                        forAxis:UILayoutConstraintAxisHorizontal];
-    _filterMenuButton.accessibilityLabel =
-        LCLocalized(@"Filter and Sort");
-    _filterMenuButton.accessibilityHint =
-        LCLocalized(@"Opens filter and sort options");
-
+    _filterMenuButton = LCUpdaterMakeAppListMenuButton(
+        LCLocalized(@"Filter and Sort"),
+        LCLocalized(@"Opens filter and sort options"));
     _sortLayoutControl = [[LCUpdaterSortLayoutControl alloc] init];
-
-    [_filterMenuButton.heightAnchor constraintEqualToConstant:32].active = YES;
-    [_filterMenuButton.widthAnchor constraintEqualToConstant:36].active = YES;
     [self refreshFilterMenu];
-    NSMutableArray<UIView *> *topRows = [NSMutableArray array];
-    UIStackView *searchRow = nil;
+    UIButton *addButton = nil;
     if (nativeEmbedded) {
         // No navigation bar in native mode (blank title row);
         // search + filter/sort controls share the header row.
-        UIButton *addButton = LCUpdaterMakeGroupedPlusButton(
+        addButton = LCUpdaterMakeGroupedPlusButton(
             [NSString stringWithFormat:@"%@ / %@",
                 LCLocalized(@"Download IPA from URL"),
                 LCLocalized(@"Import IPA from File")]);
         _directDownloadButton = addButton;
         addButton.menu = [self directImportMenu];
         addButton.showsMenuAsPrimaryAction = YES;
-        searchRow = [[UIStackView alloc]
-            initWithArrangedSubviews:@[_searchBar,
-                LCUpdaterGroupedIconCapsule(@[_filterMenuButton,
-                    _sortLayoutControl, addButton])]];
-        searchRow.axis = UILayoutConstraintAxisHorizontal;
-        searchRow.alignment = UIStackViewAlignmentCenter;
-        searchRow.spacing = 8;
-        searchRow.directionalLayoutMargins =
-            NSDirectionalEdgeInsetsMake(0, 8, 0, 16);
-        searchRow.layoutMarginsRelativeArrangement = YES;
-        searchRow.translatesAutoresizingMaskIntoConstraints = NO;
-        [_searchBar setContentCompressionResistancePriority:UILayoutPriorityDefaultLow
-                                                   forAxis:UILayoutConstraintAxisHorizontal];
-        [_searchBar setContentHuggingPriority:UILayoutPriorityDefaultLow
-                                      forAxis:UILayoutConstraintAxisHorizontal];
-        [searchRow.heightAnchor constraintEqualToConstant:52].active = YES;
-        [topRows addObject:searchRow];
-    } else {
-        UIStackView *controlsRow = [[UIStackView alloc]
-            initWithArrangedSubviews:@[LCUpdaterFlexibleSpacer(),
-                LCUpdaterGroupedIconCapsule(@[_filterMenuButton,
-                    _sortLayoutControl])]];
-        controlsRow.axis = UILayoutConstraintAxisHorizontal;
-        controlsRow.alignment = UIStackViewAlignmentCenter;
-        controlsRow.spacing = 8;
-        controlsRow.directionalLayoutMargins =
-            NSDirectionalEdgeInsetsMake(0, 16, 0, 16);
-        controlsRow.layoutMarginsRelativeArrangement = YES;
-        controlsRow.translatesAutoresizingMaskIntoConstraints = NO;
-        [controlsRow.heightAnchor constraintEqualToConstant:36].active = YES;
-        [topRows addObject:controlsRow];
     }
-    [topRows addObject:_headerContainer];
-    UIStackView *topStack = [[UIStackView alloc]
-        initWithArrangedSubviews:topRows];
-    topStack.axis = UILayoutConstraintAxisVertical;
-    topStack.spacing = 4;
-    topStack.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.view addSubview:topStack];
-    _topCollapser = [[LCUpdaterTopBarCollapser alloc] initWithStack:topStack hostView:self.view
-        collapsibleSearchRow:searchRow];
-
-    _tableView = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStyleInsetGrouped];
-    _tableView.translatesAutoresizingMaskIntoConstraints = NO;
-    _tableView.dataSource = self;
-    _tableView.delegate = self;
-    _tableView.prefetchDataSource = self;
-    _tableView.backgroundColor = [UIColor systemGroupedBackgroundColor];
-    _tableView.rowHeight = UITableViewAutomaticDimension;
-    _tableView.estimatedRowHeight = 68;
-    _tableView.sectionHeaderHeight = 24;
-    _tableView.sectionFooterHeight = 12;
-    _tableView.estimatedSectionHeaderHeight = 24;
-    _tableView.estimatedSectionFooterHeight = 12;
-    _tableView.tableHeaderView = nil;
-    [_tableView registerClass:[LCUpdaterAppCell class] forCellReuseIdentifier:@"app"];
-    [_tableView registerClass:[LCUpdaterEmptyCell class] forCellReuseIdentifier:@"empty"];
-    _tableRefresh = [[UIRefreshControl alloc] init];
-    [_tableRefresh addTarget:self action:@selector(manualRefresh) forControlEvents:UIControlEventValueChanged];
-    _tableView.refreshControl = _tableRefresh;
-    [self.view addSubview:_tableView];
-
-    UICollectionViewFlowLayout *flow = [[UICollectionViewFlowLayout alloc] init];
-    flow.sectionInset = UIEdgeInsetsMake(12, 16, 16, 16);
-    flow.minimumLineSpacing = 10;
-    flow.minimumInteritemSpacing = 10;
-    flow.headerReferenceSize = CGSizeZero;
-    flow.footerReferenceSize = CGSizeZero;
-    _collectionView = [[UICollectionView alloc] initWithFrame:CGRectZero collectionViewLayout:flow];
-    _collectionView.translatesAutoresizingMaskIntoConstraints = NO;
-    _collectionView.dataSource = self;
-    _collectionView.delegate = self;
-    _collectionView.prefetchDataSource = self;
-    _collectionView.backgroundColor = [UIColor systemGroupedBackgroundColor];
-    _collectionView.alwaysBounceVertical = YES;
-    [_collectionView registerClass:[LCUpdaterBrowseGridCell class] forCellWithReuseIdentifier:@"grid"];
-    _collectionRefresh = [[UIRefreshControl alloc] init];
-    [_collectionRefresh addTarget:self action:@selector(manualRefresh) forControlEvents:UIControlEventValueChanged];
-    _collectionView.refreshControl = _collectionRefresh;
-    [self.view addSubview:_collectionView];
-    // Three-way keyboard dismissal, same as Tweaks:
-    // drag-scroll (OnDrag), blank-area tap, and Cancel.
-    // Was None, so only the search key resigned and the
-    // keyboard trapped the list.
-    _tableView.keyboardDismissMode =
-        UIScrollViewKeyboardDismissModeOnDrag;
-    _collectionView.keyboardDismissMode =
-        UIScrollViewKeyboardDismissModeOnDrag;
-    for (UIScrollView *scrollView in
-         @[_tableView, _collectionView]) {
-        UITapGestureRecognizer *blankTap =
-            [[UITapGestureRecognizer alloc]
-                initWithTarget:self
-                        action:@selector(handleBlankTap:)];
-        blankTap.cancelsTouchesInView = NO;
-        blankTap.delegate = self;
-        [scrollView addGestureRecognizer:blankTap];
-    }
-
-
-    UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
-    [NSLayoutConstraint activateConstraints:@[
-        [topStack.topAnchor constraintEqualToAnchor:safe.topAnchor constant:2],
-        [topStack.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
-        [topStack.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
-        [_tableView.topAnchor constraintEqualToAnchor:safe.topAnchor],
-        [_tableView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
-        [_tableView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
-        [_tableView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
-        [_collectionView.topAnchor constraintEqualToAnchor:safe.topAnchor],
-        [_collectionView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
-        [_collectionView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
-        [_collectionView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor]
-    ]];
+    // Local temps: out-params are __autoreleasing, ivars are
+    // __strong; passing &_tableView directly is an ARC error.
+    UIStackView *topStack = nil;
+    LCUpdaterTopBarCollapser *topCollapser = nil;
+    LCUpdaterInstallAppListTopStack(self, nativeEmbedded, _searchBar,
+        _filterMenuButton, _sortLayoutControl, addButton,
+        _headerContainer, nil, 8,
+        &topStack, &topCollapser);
+    _topCollapser = topCollapser;
+    UITableView *tableView = nil;
+    UICollectionView *collectionView = nil;
+    UIRefreshControl *tableRefresh = nil;
+    UIRefreshControl *collectionRefresh = nil;
+    LCUpdaterInstallAppListSurfaces(self, topStack, 68, 24,
+        &tableView, &collectionView,
+        &tableRefresh, &collectionRefresh);
+    _tableView = tableView;
+    _collectionView = collectionView;
+    _tableRefresh = tableRefresh;
+    _collectionRefresh = collectionRefresh;
     [self refreshControlMenus];
     [self applySnapshot:[LCUpdaterService sharedService].latestSnapshot];
     // Overlay header: floats above content, which scrolls under it.
@@ -808,14 +697,14 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
     // the appearance frame (rebuild + reload there landed
     // in the pop transition's last frames). The flush's
     // own gates re-check visibility/scroll on arrival.
-    if (_pendingSnapshotApply && !_snapshotApplyScheduled) {
-        _snapshotApplyScheduled = YES;
+    if (_snapshotGate.pending && !_snapshotGate.scheduled) {
+        _snapshotGate.scheduled = YES;
         __weak typeof(self) weakSelf = self;
         dispatch_async(dispatch_get_main_queue(), ^{
             LCUpdaterInstalledViewController *controller =
                 weakSelf;
             if (!controller) { return; }
-            controller->_snapshotApplyScheduled = NO;
+            controller->_snapshotGate.scheduled = NO;
             [controller flushPendingSnapshotApply];
         });
     }
@@ -986,128 +875,47 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
     [self applySnapshot:snapshot provisional:YES];
 }
 
-/// Snapshot-apply gate (2026-12-25 video): progressive
-/// publishes land ~every 150ms during a refresh, and each
-/// apply rebuilds filter menu/header + reloads the list. Landing
-/// one mid push/pop (or under a pushed detail page / modal)
-/// re-laid-out the covered list inside the transition —
-/// both pages visible, garbled overlap — and back-to-back
-/// reloads during pull-refresh ghosted rows. Defer to the
-/// latest snapshot only: stash while a transition runs,
-/// while covered, or off-window (repeat paints), coalesce
-/// bursts to >=400ms, flush on transition completion /
-/// viewDidAppear / timer. First paint (no snapshot yet,
-/// off-window, no transition) still applies synchronously
-/// so header metrics exist before first layout.
+/// Snapshot-apply gate: shared implementation in
+/// LCUpdaterUI.m (LCUpdaterSnapshotGate*); this page only
+/// supplies its busy inputs and apply action.
 - (BOOL)snapshotApplyCanRun {
-    return self.isViewLoaded && self.view.window &&
-        LCUpdaterHostIsVisibleTop(self) &&
-        !LCUpdaterHostTransitionCoordinator(self);
+    return LCUpdaterSnapshotApplyCanRun(self);
 }
 - (void)scheduleSnapshotApplyFlushAfter:(NSTimeInterval)delay {
-    if (_snapshotApplyScheduled) { return; }
-    _snapshotApplyScheduled = YES;
     __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                                 (int64_t)(delay * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        __strong typeof(weakSelf) controller = weakSelf;
-        if (!controller) { return; }
-        controller->_snapshotApplyScheduled = NO;
-        [controller flushPendingSnapshotApply];
+    LCUpdaterSnapshotGateScheduleFlush(self, &_snapshotGate, delay, ^{
+        [weakSelf flushPendingSnapshotApply];
     });
 }
 - (void)flushPendingSnapshotApply {
-    if (!_pendingSnapshotApply) { return; }
-    // Same gate as Browse (Hui 2026-12-25: Browse fixed,
-    // Installed still ghosted — this page kept the old
-    // path): no apply while a manual refresh owns the
-    // spinner or the list is dragging/decelerating, or the
-    // rebuild+reload lands mid-rebound.
-    if (_manualRefreshInFlight ||
-        _tableView.isDragging || _tableView.isDecelerating ||
-        _tableView.isTracking ||
-        _collectionView.isDragging || _collectionView.isDecelerating ||
-        _collectionView.isTracking) {
-        [self scheduleSnapshotApplyFlushAfter:0.3];
-        return;
-    }
-    if (![self snapshotApplyCanRun]) {
-        // Covered by a settled detail/modal: no appearance
-        // hook fires for this page until it is uncovered;
-        // re-check on a short timer while in a window.
-        // Off-window (other tab) waits for viewDidAppear.
-        if (self.isViewLoaded && self.view.window) {
-            [self scheduleSnapshotApplyFlushAfter:0.45];
-        }
-        return;
-    }
-    NSTimeInterval since = _lastSnapshotApplyAt
-        ? -[_lastSnapshotApplyAt timeIntervalSinceNow] : 1.0;
-    if (since < 0.4) {
-        [self scheduleSnapshotApplyFlushAfter:0.4 - since];
-        return;
-    }
-    LCUpdaterSnapshot *pending = _pendingSnapshotApply;
-    BOOL provisional = _pendingSnapshotProvisional;
-    _pendingSnapshotApply = nil;
-    _lastSnapshotApplyAt = [NSDate date];
-    _applyingPendingSnapshot = YES;
-    [self applySnapshot:pending provisional:provisional];
-    _applyingPendingSnapshot = NO;
+    __weak typeof(self) weakSelf = self;
+    LCUpdaterSnapshotGateFlush(self, &_snapshotGate,
+        _manualRefreshInFlight ||
+            _tableView.isDragging || _tableView.isDecelerating ||
+            _tableView.isTracking ||
+            _collectionView.isDragging ||
+            _collectionView.isDecelerating ||
+            _collectionView.isTracking,
+        NO,
+        ^(LCUpdaterSnapshot *pending, BOOL provisional) {
+            [self applySnapshot:pending provisional:provisional];
+        }, ^{
+            [weakSelf flushPendingSnapshotApply];
+        });
 }
 /// Returns YES when the snapshot was stashed for later.
 - (BOOL)deferSnapshotApplyIfNeeded:(LCUpdaterSnapshot *)snapshot
                        provisional:(BOOL)provisional {
-    if (_applyingPendingSnapshot || !self.isViewLoaded) {
-        return NO;
-    }
-    BOOL firstPaint = !_snapshot && !self.view.window &&
-        !LCUpdaterHostTransitionCoordinator(self);
-    if (firstPaint) {
-        _lastSnapshotApplyAt = [NSDate date];
-        return NO;
-    }
-    NSTimeInterval since = _lastSnapshotApplyAt
-        ? -[_lastSnapshotApplyAt timeIntervalSinceNow] : 1.0;
-    // Progressive publishes during a manual pull-refresh
-    // stash latest-only (see Browse); the settled final
-    // snapshot applies once after the in-flight flag clears.
-    // Scrolling counts as busy too (Browse parity): a
-    // progressive publish landing mid-fling rebuilt items +
-    // filter menu + reload on the main thread in scroll
-    // frames. Stash latest; flush settles it.
+    __weak typeof(self) weakSelf = self;
     BOOL scrolling = _tableView.isDragging ||
         _tableView.isDecelerating || _tableView.isTracking ||
         _collectionView.isDragging ||
         _collectionView.isDecelerating || _collectionView.isTracking;
-    if (!_manualRefreshInFlight && !scrolling &&
-        [self snapshotApplyCanRun] && since >= 0.4) {
-        _lastSnapshotApplyAt = [NSDate date];
-        return NO;
-    }
-    _pendingSnapshotApply = snapshot;
-    _pendingSnapshotProvisional = provisional;
-    // Visible page: spinner ends in the deferred apply,
-    // after its reload — ending it here started the
-    // bounce-back that the deferred reload then fought.
-    // Covered/off-window ends now so it cannot stick.
-    if (![self snapshotApplyCanRun]) {
-        [self endRefreshingUnlessManualRefreshInFlight];
-    }
-    id<UIViewControllerTransitionCoordinator> coordinator =
-        LCUpdaterHostTransitionCoordinator(self);
-    if (coordinator) {
-        __weak typeof(self) weakSelf = self;
-        [coordinator animateAlongsideTransition:nil
-                                     completion:^(
-            __unused id<UIViewControllerTransitionCoordinatorContext> ctx) {
-            [weakSelf flushPendingSnapshotApply];
-        }];
-    }
-    [self scheduleSnapshotApplyFlushAfter:
-        [self snapshotApplyCanRun] ? MAX(0.05, 0.4 - since) : 0.45];
-    return YES;
+    return LCUpdaterSnapshotGateDefer(self, &_snapshotGate,
+        snapshot, provisional, _snapshot != nil,
+        _manualRefreshInFlight, scrolling, NO,
+        ^{ [self endRefreshingUnlessManualRefreshInFlight]; },
+        ^{ [weakSelf flushPendingSnapshotApply]; });
 }
 - (void)applySnapshot:(LCUpdaterSnapshot *)snapshot
           provisional:(BOOL)provisional {
@@ -1132,7 +940,7 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
     if (!provisional &&
         !LCUpdaterSnapshotIsPublished(snapshot, latest)) {
         if (!latest) {
-            _pendingSnapshotApply = nil;
+            _snapshotGate.pending = nil;
             [_topCollapser refreshMetrics];
             [self rebuildItems];
             [self refreshWarningHeader];
@@ -1143,7 +951,7 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
         }
         snapshot = latest;
     }
-    _pendingSnapshotApply = nil;
+    _snapshotGate.pending = nil;
     BOOL wasProvisional = _provisionalSnapshot;
     _provisionalSnapshot = provisional;
     NSString *signature = LCUpdaterSnapshotDisplaySignatureCached(snapshot);
@@ -2315,21 +2123,12 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
 }
 - (void)searchBar:(UISearchBar *)searchBar
     textDidChange:(NSString *)searchText {
-    // Embedded plain bar only; the search controller path
-    // already routes through updateSearchResultsForSearchController:.
-    if (searchBar == _embeddedSearchBar) {
+    LCUpdaterSearchBarTextDidChange(searchBar, _embeddedSearchBar, ^{
         [self applySearchQueryChange];
-    }
+    });
 }
 - (void)searchBarTextDidEndEditing:(UISearchBar *)searchBar {
-    if (searchBar == _embeddedSearchBar) {
-        [searchBar setShowsCancelButton:NO animated:YES];
-    }
-    // Record in both modes (deduped in the recorder):
-    // modal blank-tap / Search-key resign used to skip
-    // this and only record on search dismissal, which a
-    // following Cancel cleared first.
-    LCUpdaterRecordSearchQuery(searchBar.text);
+    LCUpdaterSearchBarDidEndEditing(searchBar, _embeddedSearchBar);
 }
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
     shouldRecognizeSimultaneouslyWithGestureRecognizer:
@@ -2338,76 +2137,30 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
     return YES; // blank tap only resigns, never consumes
 }
 - (void)handleBlankTap:(UITapGestureRecognizer *)tap {
-    if (!_searchBar.isFirstResponder) {
-        return;
-    }
-    UIView *view = tap.view;
-    CGPoint point = [tap locationInView:view];
-    BOOL onRow = NO;
-    if ([view isKindOfClass:[UITableView class]]) {
-        UITableView *tableView = (UITableView *)view;
-        NSIndexPath *indexPath =
-            [tableView indexPathForRowAtPoint:point];
-        // The empty-state row is a row, so it used to count
-        // as onRow and tapping "No matching apps" never
-        // resigned. It has no navigation of its own (its
-        // action buttons still fire: this tap never
-        // consumes touches), so treat it as blank area.
-        onRow = indexPath != nil &&
-            ![[tableView cellForRowAtIndexPath:indexPath]
-                isKindOfClass:[LCUpdaterEmptyCell class]];
-    } else if ([view isKindOfClass:[UICollectionView class]]) {
-        onRow = [(UICollectionView *)view
-            indexPathForItemAtPoint:point] != nil;
-    }
-    if (!onRow) {
-        [_searchBar resignFirstResponder];
-    }
+    LCUpdaterHandleSearchBlankTap(tap, _searchBar);
 }
 - (void)searchBarTextDidBeginEditing:(UISearchBar *)searchBar {
-    if (searchBar == _embeddedSearchBar) {
-        [searchBar setShowsCancelButton:YES animated:YES];
-    }
+    LCUpdaterSearchBarDidBeginEditing(searchBar, _embeddedSearchBar);
 }
 - (void)searchBarCancelButtonClicked:(UISearchBar *)searchBar {
-    _searchGeneration++;
-    searchBar.text = nil;
-    if (searchBar == _embeddedSearchBar) {
-        [self rebuildItemsForSearchAndReload];
-        [searchBar resignFirstResponder];
-    } else if (_search) {
-        _search.active = NO;
-        [self rebuildItemsForSearchAndReload];
-    }
+    LCUpdaterSearchBarCancelClicked(searchBar, _embeddedSearchBar,
+        _search, &_searchGeneration, ^{
+            [self rebuildItemsForSearchAndReload];
+        });
 }
-
 - (void)searchBarSearchButtonClicked:(UISearchBar *)searchBar {
-    LCUpdaterRecordSearchQuery(searchBar.text);
-    if (_search) {
-        LCUpdaterApplySearchSuggestions(_search);
-    }
-    // Both modes: modal (search controller) used to keep
-    // the keyboard up on the Search key, unlike embedded
-    // here and SourceDetail. Resigning keeps the search
-    // active with its query; only the keyboard goes.
-    [searchBar resignFirstResponder];
+    LCUpdaterSearchBarSearchClicked(searchBar, _search);
 }
 - (void)didDismissSearchController:(UISearchController *)searchController {
-    LCUpdaterRecordSearchQuery(searchController.searchBar.text);
-    LCUpdaterApplySearchSuggestions(_search);
+    LCUpdaterSearchControllerDidDismiss(searchController, _search);
 }
 - (void)searchController:(UISearchController *)searchController
     didSelectSearchSuggestion:(UISearchSuggestionItem *)searchSuggestion
     API_AVAILABLE(ios(16.0)) {
-    NSString *query = searchSuggestion.representedObject;
-    if ([query isKindOfClass:[NSString class]]) {
-        searchController.searchBar.text = query;
-        [self updateSearchResultsForSearchController:searchController];
-        // Picking a suggestion is a finished search, like
-        // the Search key: record it and drop the keyboard.
-        LCUpdaterRecordSearchQuery(query);
-        [searchController.searchBar resignFirstResponder];
-    }
+    LCUpdaterSearchControllerDidSelectSuggestion(searchController,
+        searchSuggestion, ^(UISearchController *controller) {
+            [self updateSearchResultsForSearchController:controller];
+        });
 }
 - (void)updateSearchResultsForSearchController:(UISearchController *)searchController {
     [self applySearchQueryChange];
@@ -2416,20 +2169,15 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
 /// clearing the query applies immediately. Rebuilding items
 /// + reloading per keystroke churned the list mid-typing.
 - (void)applySearchQueryChange {
-    NSUInteger generation = ++_searchGeneration;
-    if (LCUpdaterNormalizeBrowseQuery(_searchBar.text).length == 0) {
-        [self rebuildItemsForSearchAndReload];
-        return;
-    }
     __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                                 (int64_t)(0.25 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        LCUpdaterInstalledViewController *controller = weakSelf;
-        if (controller && controller->_searchGeneration == generation) {
-            [controller rebuildItemsForSearchAndReload];
-        }
-    });
+    LCUpdaterDebouncedSearchApply(_searchBar.text, &_searchGeneration,
+        ^BOOL(NSUInteger generation) {
+            LCUpdaterInstalledViewController *controller = weakSelf;
+            return controller &&
+                controller->_searchGeneration == generation;
+        }, ^{
+            [weakSelf rebuildItemsForSearchAndReload];
+        });
 }
 /// Watchdog mirroring Browse: never strand the refresh
 /// control spinning, but never kill it mid-refresh
@@ -2442,37 +2190,26 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
                                      delay:(NSTimeInterval)delay
                            graceRechecked:(BOOL)graceRechecked {
     __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-        (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        LCUpdaterInstalledViewController *controller = weakSelf;
-        if (!controller ||
-            controller->_manualRefreshGeneration != generation ||
-            !controller->_manualRefreshInFlight) { return; }
-        NSTimeInterval elapsed =
-            [[NSDate date] timeIntervalSinceDate:startedAt];
-        if (elapsed < 240 &&
-            [LCUpdaterService sharedService].refreshInFlight) {
-            [controller armManualRefreshWatchdogGeneration:generation
-                                                 startedAt:startedAt
-                                                     delay:MIN(30.0, 240 - elapsed)
-                                           graceRechecked:NO];
-            return;
-        }
-        if (elapsed < 240 && !graceRechecked) {
-            [controller armManualRefreshWatchdogGeneration:generation
-                                                 startedAt:startedAt
-                                                     delay:MIN(2.0, 240 - elapsed)
-                                           graceRechecked:YES];
-            return;
-        }
-        controller->_manualRefreshInFlight = NO;
-        if (controller->_pendingSnapshotApply) {
-            [controller flushPendingSnapshotApply];
-            return;
-        }
-        [controller endRefreshControls];
-        [controller reloadContent];
-    });
+    LCUpdaterArmManualRefreshWatchdog(self,
+        &_manualRefreshInFlight, &_manualRefreshGeneration,
+        generation, startedAt, delay, graceRechecked,
+        ^{ return [LCUpdaterService sharedService].refreshInFlight; },
+        ^{
+            LCUpdaterInstalledViewController *controller = weakSelf;
+            if (!controller) { return; }
+            if (controller->_snapshotGate.pending) {
+                [controller flushPendingSnapshotApply];
+                return;
+            }
+            [controller endRefreshControls];
+            [controller reloadContent];
+        },
+        ^(NSTimeInterval rearmDelay, BOOL rearmGraceRechecked) {
+            [weakSelf armManualRefreshWatchdogGeneration:generation
+                                               startedAt:startedAt
+                                                   delay:rearmDelay
+                                         graceRechecked:rearmGraceRechecked];
+        });
 }
 
 /// Take spinner ownership for a refresh this page starts;
@@ -2480,13 +2217,14 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
 /// flag only if it still owns the spinner (a newer
 /// manual refresh supersedes an older completion).
 - (NSUInteger)beginManualRefreshOwnership {
-    _manualRefreshInFlight = YES;
-    NSUInteger generation = ++_manualRefreshGeneration;
-    [self armManualRefreshWatchdogGeneration:generation
-                                   startedAt:[NSDate date]
-                                       delay:90
-                             graceRechecked:NO];
-    return generation;
+    return LCUpdaterBeginManualRefreshOwnership(
+        &_manualRefreshInFlight, &_manualRefreshGeneration,
+        ^(NSUInteger generation) {
+            [self armManualRefreshWatchdogGeneration:generation
+                                           startedAt:[NSDate date]
+                                               delay:90
+                                     graceRechecked:NO];
+        });
 }
 
 - (void)manualRefresh {
@@ -5440,9 +5178,9 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
 
 @end
 
-#pragma mark - Ignored apps list
+#pragma mark - Ignored / Followed apps lists
 
-@implementation LCUpdaterIgnoredAppsViewController {
+@implementation LCUpdaterBundleListViewController {
     NSArray<NSString *> *_bundleIdentifiers;
     NSDictionary<NSString *, NSDictionary *> *_entries;
     NSString *_entriesLanguage;
@@ -5451,7 +5189,7 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.title = LCLocalized(@"Ignored Apps");
+    self.title = [self bundleListTitle];
     self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
     self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
     [self.tableView registerClass:[LCUpdaterEmptyCell class]
@@ -5481,9 +5219,9 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
     // Title set once in viewDidLoad goes stale on a
     // covered language change; rows/right button already
     // re-derive below under the language gate.
-    self.title = LCLocalized(@"Ignored Apps");
+    self.title = [self bundleListTitle];
     NSDictionary<NSString *, NSDictionary *> *entries =
-        [[LCUpdaterService sharedService] ignoredApps];
+        [self bundleListEntries];
     NSString *language = [NSString stringWithFormat:@"%@|%@",
         [[NSUserDefaults standardUserDefaults]
             stringForKey:LCUpdaterLanguageDefaultsKey] ?: @"",
@@ -5517,28 +5255,30 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
             return [nameA localizedStandardCompare:nameB];
         }];
     self.navigationItem.rightBarButtonItem = _bundleIdentifiers.count
-        ? [[UIBarButtonItem alloc] initWithTitle:LCLocalized(@"Restore All")
+        ? [[UIBarButtonItem alloc] initWithTitle:[self bundleListRemoveAllTitle]
                                           style:UIBarButtonItemStylePlain
                                          target:self
-                                         action:@selector(confirmRestoreAll)]
+                                         action:@selector(confirmRemoveAllEntries)]
         : nil;
     [self.tableView reloadData];
 }
-- (void)confirmRestoreAll {
+- (void)confirmRemoveAllEntries {
     UIAlertController *alert = [UIAlertController
-        alertControllerWithTitle:LCLocalized(@"Stop Ignoring All Apps?")
-        message:LCLocalizedFormat(@"Ignored apps: %lu",
-            (unsigned long)_bundleIdentifiers.count)
+        alertControllerWithTitle:[self bundleListConfirmTitle]
+        message:[self bundleListConfirmMessageForCount:
+            _bundleIdentifiers.count]
         preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"Cancel")
         style:UIAlertActionStyleCancel handler:nil]];
     __weak typeof(self) weakSelf = self;
-    [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"Restore All")
+    void (^removeAll)(void) = [self bundleListRemoveAllAction];
+    void (^afterRemoveAll)(void) = [self bundleListAfterRemoveAllAction];
+    [alert addAction:[UIAlertAction actionWithTitle:[self bundleListRemoveAllTitle]
         style:UIAlertActionStyleDestructive
         handler:^(__unused UIAlertAction *action) {
-            [[LCUpdaterService sharedService] removeAllIgnoredApps];
+            removeAll();
             LCUpdaterNotifyHaptic(YES);
-            LCUpdaterRefreshAfterIgnoreChange();
+            afterRemoveAll();
             [weakSelf reloadEntries];
         }]];
     LCUpdaterPresentFromHost(self, alert);
@@ -5554,19 +5294,21 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
         LCUpdaterEmptyCell *empty =
             [tableView dequeueReusableCellWithIdentifier:@"empty"
                                             forIndexPath:indexPath];
-        [empty configureSymbol:@"bell.slash"
-                         title:LCLocalized(@"No Ignored Apps")
+        [empty configureSymbol:[self bundleListEmptySymbol]
+                         title:[self bundleListEmptyTitle]
                         detail:nil
                    actionTitle:nil];
         return empty;
     }
-    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"ignored"];
+    NSString *reuseIdentifier = [self bundleListCellReuseIdentifier];
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:reuseIdentifier];
     if (!cell) {
         cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
-                                      reuseIdentifier:@"ignored"];
+                                      reuseIdentifier:reuseIdentifier];
     }
     LCUpdaterStyleSettingsCell(cell);
-    LCUpdaterSetCellIconTile(cell, @"bell.slash", [UIColor systemOrangeColor]);
+    LCUpdaterSetCellIconTile(cell, [self bundleListIconSymbol],
+                             [self bundleListIconColor]);
     NSString *bundleID = _bundleIdentifiers[indexPath.row];
     NSDictionary *entry = _entries[bundleID];
     cell.textLabel.text = entry[@"appName"] ?: bundleID;
@@ -5581,180 +5323,110 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
     }
     NSString *bundleID = _bundleIdentifiers[indexPath.row];
     __weak typeof(self) weakSelf = self;
-    UIContextualAction *restore = [UIContextualAction
+    void (^removeEntry)(NSString *) = [self bundleListRemoveEntryAction];
+    UIContextualAction *remove = [UIContextualAction
         contextualActionWithStyle:UIContextualActionStyleNormal
-                            title:LCLocalized(@"Restore")
+                            title:[self bundleListSwipeTitle]
                           handler:^(__unused UIContextualAction *action,
                                     __unused UIView *sourceView,
                                     void (^completionHandler)(BOOL)) {
-            LCUpdaterRestoreIgnoredBundle(bundleID);
+            removeEntry(bundleID);
             [weakSelf reloadEntries];
             completionHandler(YES);
         }];
-    restore.backgroundColor = [UIColor systemGreenColor];
-    restore.image = [UIImage systemImageNamed:@"bell"];
-    return [UISwipeActionsConfiguration configurationWithActions:@[restore]];
+    remove.backgroundColor = [self bundleListSwipeColor];
+    remove.image = [UIImage systemImageNamed:[self bundleListSwipeSymbol]];
+    return [UISwipeActionsConfiguration configurationWithActions:@[remove]];
+}
+// Subclass hooks; the base page is never shown directly.
+- (NSString *)bundleListTitle { return @""; }
+- (NSDictionary<NSString *, NSDictionary *> *)bundleListEntries { return @{}; }
+- (NSString *)bundleListRemoveAllTitle { return @""; }
+- (NSString *)bundleListConfirmTitle { return @""; }
+- (NSString *)bundleListConfirmMessageForCount:(__unused NSUInteger)count { return @""; }
+- (void (^)(void))bundleListRemoveAllAction { return ^{}; }
+- (void (^)(void))bundleListAfterRemoveAllAction { return ^{}; }
+- (NSString *)bundleListEmptySymbol { return @""; }
+- (NSString *)bundleListEmptyTitle { return @""; }
+- (NSString *)bundleListCellReuseIdentifier { return @""; }
+- (NSString *)bundleListIconSymbol { return @""; }
+- (UIColor *)bundleListIconColor { return [UIColor clearColor]; }
+- (NSString *)bundleListSwipeTitle { return @""; }
+- (UIColor *)bundleListSwipeColor { return [UIColor clearColor]; }
+- (NSString *)bundleListSwipeSymbol { return @""; }
+- (void (^)(NSString *))bundleListRemoveEntryAction {
+    return ^(__unused NSString *bundleIdentifier) {};
 }
 @end
 
-#pragma mark - Followed apps list
-
-@implementation LCUpdaterFollowedAppsViewController {
-    NSArray<NSString *> *_bundleIdentifiers;
-    NSDictionary<NSString *, NSDictionary *> *_entries;
-    NSString *_entriesLanguage;
-    BOOL _entriesLoaded;
-    BOOL _pendingEntriesReload;
+@implementation LCUpdaterIgnoredAppsViewController
+- (NSString *)bundleListTitle { return LCLocalized(@"Ignored Apps"); }
+- (NSDictionary<NSString *, NSDictionary *> *)bundleListEntries {
+    return [[LCUpdaterService sharedService] ignoredApps];
 }
-- (void)viewDidLoad {
-    [super viewDidLoad];
-    self.title = LCLocalized(@"Followed Apps");
-    self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
-    self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
-    [self.tableView registerClass:[LCUpdaterEmptyCell class]
-           forCellReuseIdentifier:@"empty"];
-    self.tableView.rowHeight = UITableViewAutomaticDimension;
-    self.tableView.estimatedRowHeight = 44;
-    [[NSNotificationCenter defaultCenter] addObserver:self
-        selector:@selector(reloadEntries)
-            name:LCUpdaterSnapshotDidRefreshNotification object:nil];
-    [self reloadEntries];
+- (NSString *)bundleListRemoveAllTitle { return LCLocalized(@"Restore All"); }
+- (NSString *)bundleListConfirmTitle {
+    return LCLocalized(@"Stop Ignoring All Apps?");
 }
-- (void)dealloc {
-    [[NSNotificationCenter defaultCenter] removeObserver:self];
+- (NSString *)bundleListConfirmMessageForCount:(NSUInteger)count {
+    return LCLocalizedFormat(@"Ignored apps: %lu", (unsigned long)count);
 }
-- (void)viewWillAppear:(BOOL)animated {
-    [super viewWillAppear:animated];
-    [self reloadEntries];
+- (void (^)(void))bundleListRemoveAllAction {
+    return ^{ [[LCUpdaterService sharedService] removeAllIgnoredApps]; };
 }
-- (void)viewDidAppear:(BOOL)animated {
-    [super viewDidAppear:animated];
-    if (_pendingEntriesReload) {
-        _pendingEntriesReload = NO;
-        [self reloadEntries];
-    }
+- (void (^)(void))bundleListAfterRemoveAllAction {
+    return ^{ LCUpdaterRefreshAfterIgnoreChange(); };
 }
-- (void)reloadEntries {
-    self.title = LCLocalized(@"Followed Apps");
-    NSDictionary<NSString *, NSDictionary *> *entries =
-        [[LCUpdaterService sharedService] followedApps];
-    NSString *language = [NSString stringWithFormat:@"%@|%@",
-        [[NSUserDefaults standardUserDefaults]
-            stringForKey:LCUpdaterLanguageDefaultsKey] ?: @"",
-        LCUpdaterUILocale().localeIdentifier ?: @""];
-    // Same gate as Ignored: dedupe unchanged, park a
-    // real change while covered/transitioning/dragging
-    // until viewDidAppear instead of unconditional
-    // reloadData on every snapshot notification.
-    if (_entriesLoaded && [entries isEqual:_entries] &&
-        [language isEqualToString:_entriesLanguage]) {
-        return;
-    }
-    if (_entriesLoaded && self.isViewLoaded &&
-        self.view.window &&
-        (!LCUpdaterHostIsVisibleTop(self) ||
-         LCUpdaterHostTransitionCoordinator(self) ||
-         self.tableView.isDragging ||
-         self.tableView.isDecelerating ||
-         self.tableView.isTracking)) {
-        _pendingEntriesReload = YES;
-        return;
-    }
-    _entries = entries;
-    _entriesLanguage = language;
-    _entriesLoaded = YES;
-    _bundleIdentifiers = [_entries.allKeys sortedArrayUsingComparator:
-        ^NSComparisonResult(NSString *a, NSString *b) {
-            NSString *nameA = _entries[a][@"appName"] ?: a;
-            NSString *nameB = _entries[b][@"appName"] ?: b;
-            return [nameA localizedStandardCompare:nameB];
-        }];
-    self.navigationItem.rightBarButtonItem = _bundleIdentifiers.count
-        ? [[UIBarButtonItem alloc] initWithTitle:LCLocalized(@"Unfollow All")
-                                          style:UIBarButtonItemStylePlain
-                                         target:self
-                                         action:@selector(confirmUnfollowAll)]
-        : nil;
-    [self.tableView reloadData];
-}
-- (void)confirmUnfollowAll {
-    UIAlertController *alert = [UIAlertController
-        alertControllerWithTitle:LCLocalized(@"Unfollow All Apps?")
-        message:LCLocalizedFormat(@"Followed apps: %lu",
-            (unsigned long)_bundleIdentifiers.count)
-        preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"Cancel")
-        style:UIAlertActionStyleCancel handler:nil]];
-    __weak typeof(self) weakSelf = self;
-    [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"Unfollow All")
-        style:UIAlertActionStyleDestructive
-        handler:^(__unused UIAlertAction *action) {
-            [[LCUpdaterService sharedService] removeAllFollowedApps];
-            LCUpdaterNotifyHaptic(YES);
-            [weakSelf reloadEntries];
-        }]];
-    LCUpdaterPresentFromHost(self, alert);
-}
-- (NSInteger)tableView:(UITableView *)tableView
- numberOfRowsInSection:(NSInteger)section {
-    return _bundleIdentifiers.count > 0
-        ? (NSInteger)_bundleIdentifiers.count : 1;
-}
-- (UITableViewCell *)tableView:(UITableView *)tableView
-         cellForRowAtIndexPath:(NSIndexPath *)indexPath {
-    if (_bundleIdentifiers.count == 0) {
-        LCUpdaterEmptyCell *empty =
-            [tableView dequeueReusableCellWithIdentifier:@"empty"
-                                            forIndexPath:indexPath];
-        [empty configureSymbol:@"star"
-                         title:LCLocalized(@"No Followed Apps")
-                        detail:nil
-                   actionTitle:nil];
-        return empty;
-    }
-    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"followed"];
-    if (!cell) {
-        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
-                                      reuseIdentifier:@"followed"];
-    }
-    LCUpdaterStyleSettingsCell(cell);
-    LCUpdaterSetCellIconTile(cell, @"star.fill", [UIColor systemYellowColor]);
-    NSString *bundleID = _bundleIdentifiers[indexPath.row];
-    NSDictionary *entry = _entries[bundleID];
-    cell.textLabel.text = entry[@"appName"] ?: bundleID;
-    cell.detailTextLabel.text = bundleID;
-    cell.selectionStyle = UITableViewCellSelectionStyleNone;
-    return cell;
-}
-- (UISwipeActionsConfiguration *)tableView:(UITableView *)tableView
-    trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath {
-    if (indexPath.row >= (NSInteger)_bundleIdentifiers.count) {
-        return nil;
-    }
-    NSString *bundleID = _bundleIdentifiers[indexPath.row];
-    __weak typeof(self) weakSelf = self;
-    UIContextualAction *unfollow = [UIContextualAction
-        contextualActionWithStyle:UIContextualActionStyleNormal
-                            title:LCLocalized(@"Unfollow")
-                          handler:^(__unused UIContextualAction *action,
-                                    __unused UIView *sourceView,
-                                    void (^completionHandler)(BOOL)) {
-            // Swipe unfollows the app, not just this row's
-            // identity: binding equivalents recorded as a dual
-            // follow go together, baselines included.
-            [[LCUpdaterService sharedService]
-                removeFollowedAppsForBundleIdentifiers:
-                    LCUpdaterFollowEquivalentKeysForBundle(
-                        bundleID,
-                        [LCUpdaterService sharedService]
-                            .latestSnapshot)];
-            LCUpdaterNotifyHaptic(YES);
-            [weakSelf reloadEntries];
-            completionHandler(YES);
-        }];
-    unfollow.backgroundColor = [UIColor systemOrangeColor];
-    unfollow.image = [UIImage systemImageNamed:@"star.slash"];
-    return [UISwipeActionsConfiguration configurationWithActions:@[unfollow]];
+- (NSString *)bundleListEmptySymbol { return @"bell.slash"; }
+- (NSString *)bundleListEmptyTitle { return LCLocalized(@"No Ignored Apps"); }
+- (NSString *)bundleListCellReuseIdentifier { return @"ignored"; }
+- (NSString *)bundleListIconSymbol { return @"bell.slash"; }
+- (UIColor *)bundleListIconColor { return [UIColor systemOrangeColor]; }
+- (NSString *)bundleListSwipeTitle { return LCLocalized(@"Restore"); }
+- (UIColor *)bundleListSwipeColor { return [UIColor systemGreenColor]; }
+- (NSString *)bundleListSwipeSymbol { return @"bell"; }
+- (void (^)(NSString *))bundleListRemoveEntryAction {
+    return ^(NSString *bundleIdentifier) {
+        LCUpdaterRestoreIgnoredBundle(bundleIdentifier);
+    };
 }
 @end
 
+@implementation LCUpdaterFollowedAppsViewController
+- (NSString *)bundleListTitle { return LCLocalized(@"Followed Apps"); }
+- (NSDictionary<NSString *, NSDictionary *> *)bundleListEntries {
+    return [[LCUpdaterService sharedService] followedApps];
+}
+- (NSString *)bundleListRemoveAllTitle { return LCLocalized(@"Unfollow All"); }
+- (NSString *)bundleListConfirmTitle {
+    return LCLocalized(@"Unfollow All Apps?");
+}
+- (NSString *)bundleListConfirmMessageForCount:(NSUInteger)count {
+    return LCLocalizedFormat(@"Followed apps: %lu", (unsigned long)count);
+}
+- (void (^)(void))bundleListRemoveAllAction {
+    return ^{ [[LCUpdaterService sharedService] removeAllFollowedApps]; };
+}
+- (NSString *)bundleListEmptySymbol { return @"star"; }
+- (NSString *)bundleListEmptyTitle { return LCLocalized(@"No Followed Apps"); }
+- (NSString *)bundleListCellReuseIdentifier { return @"followed"; }
+- (NSString *)bundleListIconSymbol { return @"star.fill"; }
+- (UIColor *)bundleListIconColor { return [UIColor systemYellowColor]; }
+- (NSString *)bundleListSwipeTitle { return LCLocalized(@"Unfollow"); }
+- (UIColor *)bundleListSwipeColor { return [UIColor systemOrangeColor]; }
+- (NSString *)bundleListSwipeSymbol { return @"star.slash"; }
+- (void (^)(NSString *))bundleListRemoveEntryAction {
+    return ^(NSString *bundleIdentifier) {
+        // Swipe unfollows the app, not just this row's
+        // identity: binding equivalents recorded as a dual
+        // follow go together, baselines included.
+        [[LCUpdaterService sharedService]
+            removeFollowedAppsForBundleIdentifiers:
+                LCUpdaterFollowEquivalentKeysForBundle(
+                    bundleIdentifier,
+                    [LCUpdaterService sharedService]
+                        .latestSnapshot)];
+        LCUpdaterNotifyHaptic(YES);
+    };
+}
+@end

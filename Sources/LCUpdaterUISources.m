@@ -162,11 +162,7 @@ static CGFloat LCUpdaterFixedAppRowHeight(void) {
     BOOL _provisionalSnapshot;
     NSUInteger _sourcesChangedGeneration;
     // Snapshot-apply gate state, mirroring Browse.
-    LCUpdaterSnapshot *_pendingSnapshotApply;
-    BOOL _pendingSnapshotProvisional;
-    BOOL _snapshotApplyScheduled;
-    BOOL _applyingPendingSnapshot;
-    NSDate *_lastSnapshotApplyAt;
+    LCUpdaterSnapshotApplyGate _snapshotGate;
     CGFloat _cachedRowHeight;
     NSString *_cachedRowHeightCategory;
     // Notification-path work (sourcesChanged /
@@ -230,13 +226,13 @@ static CGFloat LCUpdaterFixedAppRowHeight(void) {
     [super viewDidAppear:animated];
     // Deferred snapshot flush on the next runloop turn,
     // not inside the appearance frame (Browse parity).
-    if (_pendingSnapshotApply && !_snapshotApplyScheduled) {
-        _snapshotApplyScheduled = YES;
+    if (_snapshotGate.pending && !_snapshotGate.scheduled) {
+        _snapshotGate.scheduled = YES;
         __weak typeof(self) weakSelf = self;
         dispatch_async(dispatch_get_main_queue(), ^{
             LCUpdaterSourcesViewController *controller = weakSelf;
             if (!controller) { return; }
-            controller->_snapshotApplyScheduled = NO;
+            controller->_snapshotGate.scheduled = NO;
             [controller flushPendingSnapshotApply];
             [controller flushPendingNotificationWork];
         });
@@ -562,45 +558,35 @@ static CGFloat LCUpdaterFixedAppRowHeight(void) {
                                      delay:(NSTimeInterval)delay
                            graceRechecked:(BOOL)graceRechecked {
     __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-        (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        LCUpdaterSourcesViewController *controller = weakSelf;
-        if (!controller ||
-            controller->_manualRefreshGeneration != generation ||
-            !controller->_manualRefreshInFlight) { return; }
-        NSTimeInterval elapsed =
-            [[NSDate date] timeIntervalSinceDate:startedAt];
-        if (elapsed < 240 &&
-            ([LCUpdaterService sharedService].refreshInFlight ||
-             [LCUpdaterService sharedService]
-                 .singleSourceRefreshInFlight)) {
-            [controller armManualRefreshWatchdogGeneration:generation
-                                                 startedAt:startedAt
-                                                     delay:MIN(30.0, 240 - elapsed)
-                                           graceRechecked:NO];
-            return;
-        }
-        if (elapsed < 240 && !graceRechecked) {
-            [controller armManualRefreshWatchdogGeneration:generation
-                                                 startedAt:startedAt
-                                                     delay:MIN(2.0, 240 - elapsed)
-                                           graceRechecked:YES];
-            return;
-        }
-        controller->_manualRefreshInFlight = NO;
-        [controller->_refresh endRefreshing];
-        [controller.tableView reloadData];
-    });
+    LCUpdaterArmManualRefreshWatchdog(self,
+        &_manualRefreshInFlight, &_manualRefreshGeneration,
+        generation, startedAt, delay, graceRechecked,
+        ^{ return [LCUpdaterService sharedService].refreshInFlight ||
+            [LCUpdaterService sharedService]
+                .singleSourceRefreshInFlight; },
+        ^{
+            LCUpdaterSourcesViewController *controller = weakSelf;
+            if (!controller) { return; }
+            [controller->_refresh endRefreshing];
+            [controller.tableView reloadData];
+        },
+        ^(NSTimeInterval rearmDelay, BOOL rearmGraceRechecked) {
+            [weakSelf armManualRefreshWatchdogGeneration:generation
+                                               startedAt:startedAt
+                                                   delay:rearmDelay
+                                         graceRechecked:rearmGraceRechecked];
+        });
 }
 
 - (NSUInteger)beginManualRefreshOwnership {
-    _manualRefreshInFlight = YES;
-    NSUInteger generation = ++_manualRefreshGeneration;
-    [self armManualRefreshWatchdogGeneration:generation
-                                   startedAt:[NSDate date]
-                                       delay:90
-                             graceRechecked:NO];
-    return generation;
+    return LCUpdaterBeginManualRefreshOwnership(
+        &_manualRefreshInFlight, &_manualRefreshGeneration,
+        ^(NSUInteger generation) {
+            [self armManualRefreshWatchdogGeneration:generation
+                                           startedAt:[NSDate date]
+                                               delay:90
+                                     graceRechecked:NO];
+        });
 }
 
 /// Display copy reconciled with the configured source
@@ -742,107 +728,45 @@ static CGFloat LCUpdaterFixedAppRowHeight(void) {
     [self applySnapshot:snapshot provisional:NO];
 }
 
-/// Snapshot-apply gate, mirroring Browse: progressive
-/// publishes during a refresh must not reload this list
-/// mid push/pop, under a pushed detail/modal, off-window
-/// (other tab), mid-scroll, or during a manual refresh;
-/// bursts coalesce to >=400ms, latest snapshot only.
-/// First paint (no snapshot, off-window, no transition)
-/// and the provisional cold paint on a settled visible
-/// page still apply synchronously.
+/// Snapshot-apply gate: shared implementation in
+/// LCUpdaterUI.m (LCUpdaterSnapshotGate*); this page only
+/// supplies its busy inputs and apply action. Provisional
+/// cold paint bypasses the 400ms throttle here (settled
+/// visible page applies synchronously).
 - (BOOL)snapshotApplyCanRun {
-    return self.isViewLoaded && self.view.window &&
-        LCUpdaterHostIsVisibleTop(self) &&
-        !LCUpdaterHostTransitionCoordinator(self);
+    return LCUpdaterSnapshotApplyCanRun(self);
 }
 - (void)scheduleSnapshotApplyFlushAfter:(NSTimeInterval)delay {
-    if (_snapshotApplyScheduled) { return; }
-    _snapshotApplyScheduled = YES;
     __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                                 (int64_t)(delay * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        LCUpdaterSourcesViewController *controller = weakSelf;
-        if (!controller) { return; }
-        controller->_snapshotApplyScheduled = NO;
-        [controller flushPendingSnapshotApply];
+    LCUpdaterSnapshotGateScheduleFlush(self, &_snapshotGate, delay, ^{
+        [weakSelf flushPendingSnapshotApply];
     });
 }
 - (void)flushPendingSnapshotApply {
-    if (!_pendingSnapshotApply) { return; }
-    if (_manualRefreshInFlight ||
-        self.tableView.isDragging ||
-        self.tableView.isDecelerating ||
-        self.tableView.isTracking) {
-        [self scheduleSnapshotApplyFlushAfter:0.3];
-        return;
-    }
-    if (![self snapshotApplyCanRun]) {
-        // Covered in-window: re-check on a timer (no
-        // appearance hook until uncovered). Off-window
-        // waits for viewDidAppear.
-        if (self.isViewLoaded && self.view.window) {
-            [self scheduleSnapshotApplyFlushAfter:0.45];
-        }
-        return;
-    }
-    NSTimeInterval since = _lastSnapshotApplyAt
-        ? -[_lastSnapshotApplyAt timeIntervalSinceNow] : 1.0;
-    if (since < 0.4 && !_pendingSnapshotProvisional) {
-        [self scheduleSnapshotApplyFlushAfter:0.4 - since];
-        return;
-    }
-    LCUpdaterSnapshot *pending = _pendingSnapshotApply;
-    BOOL provisional = _pendingSnapshotProvisional;
-    _pendingSnapshotApply = nil;
-    _lastSnapshotApplyAt = [NSDate date];
-    _applyingPendingSnapshot = YES;
-    [self applySnapshot:pending provisional:provisional];
-    _applyingPendingSnapshot = NO;
+    __weak typeof(self) weakSelf = self;
+    LCUpdaterSnapshotGateFlush(self, &_snapshotGate,
+        _manualRefreshInFlight ||
+            self.tableView.isDragging ||
+            self.tableView.isDecelerating ||
+            self.tableView.isTracking,
+        YES,
+        ^(LCUpdaterSnapshot *pending, BOOL provisional) {
+            [self applySnapshot:pending provisional:provisional];
+        }, ^{
+            [weakSelf flushPendingSnapshotApply];
+        });
 }
 /// Returns YES when the snapshot was stashed for later.
 - (BOOL)deferSnapshotApplyIfNeeded:(LCUpdaterSnapshot *)snapshot
                        provisional:(BOOL)provisional {
-    if (_applyingPendingSnapshot || !self.isViewLoaded) {
-        return NO;
-    }
-    BOOL firstPaint = !_snapshot && !self.view.window &&
-        !LCUpdaterHostTransitionCoordinator(self);
-    if (firstPaint) {
-        _lastSnapshotApplyAt = [NSDate date];
-        return NO;
-    }
-    NSTimeInterval since = _lastSnapshotApplyAt
-        ? -[_lastSnapshotApplyAt timeIntervalSinceNow] : 1.0;
+    __weak typeof(self) weakSelf = self;
     BOOL scrolling = self.tableView.isDragging ||
         self.tableView.isDecelerating || self.tableView.isTracking;
-    if (!_manualRefreshInFlight && !scrolling &&
-        [self snapshotApplyCanRun] &&
-        (provisional || since >= 0.4)) {
-        _lastSnapshotApplyAt = [NSDate date];
-        return NO;
-    }
-    _pendingSnapshotApply = snapshot;
-    _pendingSnapshotProvisional = provisional;
-    // Visible page: keep the spinner until the deferred
-    // apply lands and ends it. Covered/off-window ends
-    // now so the control cannot stick.
-    if (![self snapshotApplyCanRun]) {
-        [self endRefreshingUnlessManualRefreshInFlight];
-    }
-    id<UIViewControllerTransitionCoordinator> coordinator =
-        LCUpdaterHostTransitionCoordinator(self);
-    if (coordinator) {
-        __weak typeof(self) weakSelf = self;
-        [coordinator animateAlongsideTransition:nil
-                                     completion:^(
-            __unused id<UIViewControllerTransitionCoordinatorContext> ctx) {
-            [weakSelf flushPendingSnapshotApply];
-        }];
-    }
-    [self scheduleSnapshotApplyFlushAfter:
-        [self snapshotApplyCanRun] ? MAX(0.05, 0.4 - since) : 0.45];
-    return YES;
+    return LCUpdaterSnapshotGateDefer(self, &_snapshotGate,
+        snapshot, provisional, _snapshot != nil,
+        _manualRefreshInFlight, scrolling, YES,
+        ^{ [self endRefreshingUnlessManualRefreshInFlight]; },
+        ^{ [weakSelf flushPendingSnapshotApply]; });
 }
 
 - (void)applySnapshot:(LCUpdaterSnapshot *)snapshot
@@ -853,7 +777,7 @@ static CGFloat LCUpdaterFixedAppRowHeight(void) {
     }
     // This apply substitutes the latest published
     // snapshot, so any stashed progressive is superseded.
-    _pendingSnapshotApply = nil;
+    _snapshotGate.pending = nil;
     // Only the published snapshot may be shown, mirroring
     // Browse: substitute the published one for an
     // unpublished/superseded completion; with nothing
@@ -1503,10 +1427,7 @@ static NSUInteger LCUpdaterDisplayedAppsHash(
     BOOL _manualRefreshInFlight;
     NSUInteger _manualRefreshGeneration;
     // Snapshot-apply gate state, mirroring Browse.
-    LCUpdaterSnapshot *_pendingSnapshotApply;
-    BOOL _snapshotApplyScheduled;
-    BOOL _applyingPendingSnapshot;
-    NSDate *_lastSnapshotApplyAt;
+    LCUpdaterSnapshotApplyGate _snapshotGate;
     // Async rebuild installed while covered/scrolling:
     // reload deferred until settled; rows untappable
     // meanwhile (they still show the previous list).
@@ -1630,7 +1551,7 @@ static NSUInteger LCUpdaterDisplayedAppsHash(
     // viewDidAppear (next runloop) and rebuilds+reloads
     // then; rebuilding/reloading here would land inside
     // the pop transition this gate exists to avoid.
-    if (_pendingSnapshotApply) {
+    if (_snapshotGate.pending) {
         if (bindingChanged) {
             [self manualRefresh];
         }
@@ -1657,14 +1578,14 @@ static NSUInteger LCUpdaterDisplayedAppsHash(
     [super viewDidAppear:animated];
     // Deferred snapshot/reload flush on the next runloop
     // turn, not inside the appearance frame.
-    if ((_pendingSnapshotApply || _pendingDisplayedReload) &&
-        !_snapshotApplyScheduled) {
-        _snapshotApplyScheduled = YES;
+    if ((_snapshotGate.pending || _pendingDisplayedReload) &&
+        !_snapshotGate.scheduled) {
+        _snapshotGate.scheduled = YES;
         __weak typeof(self) weakSelf = self;
         dispatch_async(dispatch_get_main_queue(), ^{
             LCUpdaterSourceDetailViewController *controller = weakSelf;
             if (!controller) { return; }
-            controller->_snapshotApplyScheduled = NO;
+            controller->_snapshotGate.scheduled = NO;
             [controller flushPendingSnapshotApply];
             [controller flushPendingDisplayedReload];
         });
@@ -1728,137 +1649,73 @@ static NSUInteger LCUpdaterDisplayedAppsHash(
                                      delay:(NSTimeInterval)delay
                            graceRechecked:(BOOL)graceRechecked {
     __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-        (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        LCUpdaterSourceDetailViewController *controller = weakSelf;
-        if (!controller ||
-            controller->_manualRefreshGeneration != generation ||
-            !controller->_manualRefreshInFlight) { return; }
-        NSTimeInterval elapsed =
-            [[NSDate date] timeIntervalSinceDate:startedAt];
-        if (elapsed < 240 &&
-            ([LCUpdaterService sharedService].refreshInFlight ||
-             [LCUpdaterService sharedService]
-                 .singleSourceRefreshInFlight)) {
-            [controller armManualRefreshWatchdogGeneration:generation
-                                                 startedAt:startedAt
-                                                     delay:MIN(30.0, 240 - elapsed)
-                                           graceRechecked:NO];
-            return;
-        }
-        if (elapsed < 240 && !graceRechecked) {
-            [controller armManualRefreshWatchdogGeneration:generation
-                                                 startedAt:startedAt
-                                                     delay:MIN(2.0, 240 - elapsed)
-                                           graceRechecked:YES];
-            return;
-        }
-        controller->_manualRefreshInFlight = NO;
-        [controller->_refresh endRefreshing];
-        [controller.tableView reloadData];
-    });
+    LCUpdaterArmManualRefreshWatchdog(self,
+        &_manualRefreshInFlight, &_manualRefreshGeneration,
+        generation, startedAt, delay, graceRechecked,
+        ^{ return [LCUpdaterService sharedService].refreshInFlight ||
+            [LCUpdaterService sharedService]
+                .singleSourceRefreshInFlight; },
+        ^{
+            LCUpdaterSourceDetailViewController *controller = weakSelf;
+            if (!controller) { return; }
+            [controller->_refresh endRefreshing];
+            [controller.tableView reloadData];
+        },
+        ^(NSTimeInterval rearmDelay, BOOL rearmGraceRechecked) {
+            [weakSelf armManualRefreshWatchdogGeneration:generation
+                                               startedAt:startedAt
+                                                   delay:rearmDelay
+                                         graceRechecked:rearmGraceRechecked];
+        });
 }
 
 - (NSUInteger)beginManualRefreshOwnership {
-    _manualRefreshInFlight = YES;
-    NSUInteger generation = ++_manualRefreshGeneration;
-    [self armManualRefreshWatchdogGeneration:generation
-                                   startedAt:[NSDate date]
-                                       delay:90
-                             graceRechecked:NO];
-    return generation;
+    return LCUpdaterBeginManualRefreshOwnership(
+        &_manualRefreshInFlight, &_manualRefreshGeneration,
+        ^(NSUInteger generation) {
+            [self armManualRefreshWatchdogGeneration:generation
+                                           startedAt:[NSDate date]
+                                               delay:90
+                                     graceRechecked:NO];
+        });
 }
 
-/// Snapshot-apply gate, mirroring Browse: progressive
-/// publishes must not rebuild+reload this list mid
-/// push/pop, under a pushed page/modal, off-window,
-/// mid-scroll, or during a manual refresh/retry; bursts
-/// coalesce to >=400ms, latest snapshot only. First
-/// paint (no snapshot, off-window, no transition) still
-/// applies synchronously so the page renders on push.
+/// Snapshot-apply gate: shared implementation in
+/// LCUpdaterUI.m (LCUpdaterSnapshotGate*); this page only
+/// supplies its busy inputs and apply action.
 - (BOOL)snapshotApplyCanRun {
-    return self.isViewLoaded && self.view.window &&
-        LCUpdaterHostIsVisibleTop(self) &&
-        !LCUpdaterHostTransitionCoordinator(self);
+    return LCUpdaterSnapshotApplyCanRun(self);
 }
 - (void)scheduleSnapshotApplyFlushAfter:(NSTimeInterval)delay {
-    if (_snapshotApplyScheduled) { return; }
-    _snapshotApplyScheduled = YES;
     __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                                 (int64_t)(delay * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        LCUpdaterSourceDetailViewController *controller = weakSelf;
-        if (!controller) { return; }
-        controller->_snapshotApplyScheduled = NO;
-        [controller flushPendingSnapshotApply];
+    LCUpdaterSnapshotGateScheduleFlush(self, &_snapshotGate, delay, ^{
+        [weakSelf flushPendingSnapshotApply];
     });
 }
 - (void)flushPendingSnapshotApply {
-    if (!_pendingSnapshotApply) { return; }
-    if (_manualRefreshInFlight ||
-        self.tableView.isDragging ||
-        self.tableView.isDecelerating ||
-        self.tableView.isTracking) {
-        [self scheduleSnapshotApplyFlushAfter:0.3];
-        return;
-    }
-    if (![self snapshotApplyCanRun]) {
-        if (self.isViewLoaded && self.view.window) {
-            [self scheduleSnapshotApplyFlushAfter:0.45];
-        }
-        return;
-    }
-    NSTimeInterval since = _lastSnapshotApplyAt
-        ? -[_lastSnapshotApplyAt timeIntervalSinceNow] : 1.0;
-    if (since < 0.4) {
-        [self scheduleSnapshotApplyFlushAfter:0.4 - since];
-        return;
-    }
-    LCUpdaterSnapshot *pending = _pendingSnapshotApply;
-    _pendingSnapshotApply = nil;
-    _lastSnapshotApplyAt = [NSDate date];
-    _applyingPendingSnapshot = YES;
-    [self applySnapshot:pending];
-    _applyingPendingSnapshot = NO;
+    __weak typeof(self) weakSelf = self;
+    LCUpdaterSnapshotGateFlush(self, &_snapshotGate,
+        _manualRefreshInFlight ||
+            self.tableView.isDragging ||
+            self.tableView.isDecelerating ||
+            self.tableView.isTracking,
+        NO,
+        ^(LCUpdaterSnapshot *pending, __unused BOOL provisional) {
+            [self applySnapshot:pending];
+        }, ^{
+            [weakSelf flushPendingSnapshotApply];
+        });
 }
 /// Returns YES when the snapshot was stashed for later.
 - (BOOL)deferSnapshotApplyIfNeeded:(LCUpdaterSnapshot *)snapshot {
-    if (_applyingPendingSnapshot || !self.isViewLoaded) {
-        return NO;
-    }
-    BOOL firstPaint = !_snapshot && !self.view.window &&
-        !LCUpdaterHostTransitionCoordinator(self);
-    if (firstPaint) {
-        _lastSnapshotApplyAt = [NSDate date];
-        return NO;
-    }
-    NSTimeInterval since = _lastSnapshotApplyAt
-        ? -[_lastSnapshotApplyAt timeIntervalSinceNow] : 1.0;
+    __weak typeof(self) weakSelf = self;
     BOOL scrolling = self.tableView.isDragging ||
         self.tableView.isDecelerating || self.tableView.isTracking;
-    if (!_manualRefreshInFlight && !scrolling &&
-        [self snapshotApplyCanRun] && since >= 0.4) {
-        _lastSnapshotApplyAt = [NSDate date];
-        return NO;
-    }
-    _pendingSnapshotApply = snapshot;
-    if (![self snapshotApplyCanRun]) {
-        [self endRefreshingUnlessManualRefreshInFlight];
-    }
-    id<UIViewControllerTransitionCoordinator> coordinator =
-        LCUpdaterHostTransitionCoordinator(self);
-    if (coordinator) {
-        __weak typeof(self) weakSelf = self;
-        [coordinator animateAlongsideTransition:nil
-                                     completion:^(
-            __unused id<UIViewControllerTransitionCoordinatorContext> ctx) {
-            [weakSelf flushPendingSnapshotApply];
-        }];
-    }
-    [self scheduleSnapshotApplyFlushAfter:
-        [self snapshotApplyCanRun] ? MAX(0.05, 0.4 - since) : 0.45];
-    return YES;
+    return LCUpdaterSnapshotGateDefer(self, &_snapshotGate,
+        snapshot, NO, _snapshot != nil,
+        _manualRefreshInFlight, scrolling, NO,
+        ^{ [self endRefreshingUnlessManualRefreshInFlight]; },
+        ^{ [weakSelf flushPendingSnapshotApply]; });
 }
 /// Deferred reload for an async rebuild that installed
 /// while covered/scrolling (see _pendingDisplayedReload).
@@ -1923,7 +1780,7 @@ static NSUInteger LCUpdaterDisplayedAppsHash(
     if ([self deferSnapshotApplyIfNeeded:snapshot]) {
         return;
     }
-    _pendingSnapshotApply = nil;
+    _snapshotGate.pending = nil;
     // Published-only, mirroring Browse: substitute the
     // published snapshot; with nothing published, keep
     // the current page (apps rebuilt from the status
@@ -2342,75 +2199,46 @@ static NSUInteger LCUpdaterDisplayedAppsHash(
     return YES;
 }
 - (void)handleBlankTap:(UITapGestureRecognizer *)tap {
-    if (!_search.searchBar.isFirstResponder) {
-        return;
-    }
-    CGPoint point = [tap locationInView:self.tableView];
-    NSIndexPath *indexPath =
-        [self.tableView indexPathForRowAtPoint:point];
-    // The empty-state row ("No matching apps") is a row,
-    // so it used to count as on-row and never resigned;
-    // it has no navigation of its own (its Retry button
-    // still fires: this tap never consumes touches).
-    if (!indexPath ||
-        [[self.tableView cellForRowAtIndexPath:indexPath]
-            isKindOfClass:[LCUpdaterEmptyCell class]]) {
-        [_search.searchBar resignFirstResponder];
-    }
+    LCUpdaterHandleSearchBlankTap(tap, _search.searchBar);
 }
 - (void)searchBarCancelButtonClicked:(UISearchBar *)searchBar {
-    _searchGeneration++;
-    searchBar.text = nil;
-    _search.active = NO;
-    [self rebuildDisplayedApps];
-    [self reloadAfterRebuild];
+    LCUpdaterSearchBarCancelClicked(searchBar, nil,
+        _search, &_searchGeneration, ^{
+            [self rebuildDisplayedApps];
+            [self reloadAfterRebuild];
+        });
 }
 - (void)searchBarTextDidEndEditing:(UISearchBar *)searchBar {
-    // Same as Installed/Browse: blank-tap / Search-key
-    // resign records the query (deduped in the recorder)
-    // instead of waiting for search dismissal, which a
-    // following Cancel clears first.
-    LCUpdaterRecordSearchQuery(searchBar.text);
+    LCUpdaterSearchBarDidEndEditing(searchBar, nil);
 }
 - (void)searchBarSearchButtonClicked:(UISearchBar *)searchBar {
-    LCUpdaterRecordSearchQuery(searchBar.text);
-    LCUpdaterApplySearchSuggestions(_search);
-    [searchBar resignFirstResponder];
+    LCUpdaterSearchBarSearchClicked(searchBar, _search);
 }
 - (void)didDismissSearchController:(UISearchController *)searchController {
-    LCUpdaterRecordSearchQuery(searchController.searchBar.text);
-    LCUpdaterApplySearchSuggestions(_search);
+    LCUpdaterSearchControllerDidDismiss(searchController, _search);
 }
 - (void)searchController:(UISearchController *)searchController
     didSelectSearchSuggestion:(UISearchSuggestionItem *)searchSuggestion
     API_AVAILABLE(ios(16.0)) {
-    NSString *query = searchSuggestion.representedObject;
-    if ([query isKindOfClass:[NSString class]]) {
-        searchController.searchBar.text = query;
-        [self updateSearchResultsForSearchController:searchController];
-        // Picking a suggestion is a finished search, like
-        // the Search key: record it and drop the keyboard.
-        LCUpdaterRecordSearchQuery(query);
-        [searchController.searchBar resignFirstResponder];
-    }
+    LCUpdaterSearchControllerDidSelectSuggestion(searchController,
+        searchSuggestion, ^(UISearchController *controller) {
+            [self updateSearchResultsForSearchController:controller];
+        });
 }
 - (void)updateSearchResultsForSearchController:(UISearchController *)searchController {
-    // Debounce typing; clearing the query applies immediately.
-    NSUInteger generation = ++_searchGeneration;
-    if (LCUpdaterNormalizeBrowseQuery(_search.searchBar.text).length == 0) {
-        [self rebuildDisplayedApps];
-        [self reloadAfterRebuild];
-        return;
-    }
     __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        LCUpdaterSourceDetailViewController *controller = weakSelf;
-        if (controller && controller->_searchGeneration == generation) {
+    LCUpdaterDebouncedSearchApply(_search.searchBar.text,
+        &_searchGeneration,
+        ^BOOL(NSUInteger generation) {
+            LCUpdaterSourceDetailViewController *controller = weakSelf;
+            return controller &&
+                controller->_searchGeneration == generation;
+        }, ^{
+            LCUpdaterSourceDetailViewController *controller = weakSelf;
+            if (!controller) { return; }
             [controller rebuildDisplayedApps];
             [controller reloadAfterRebuild];
-        }
-    });
+        });
 }
 - (void)refreshRepo {
     if (_status.isGitHub) {
