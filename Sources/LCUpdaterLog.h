@@ -15,8 +15,12 @@ NS_ASSUME_NONNULL_BEGIN
 
 /// Log levels. Channel floors are compile-time (build.sh):
 /// dev = DEBUG (all), beta = INFO, release = WARN.
-/// Calls below the floor are macro-eliminated, so their
-/// format strings and arguments leave the binary entirely.
+/// Calls below the floor expand to a dead `if (0)` branch:
+/// the optimizer drops the format strings and arguments from
+/// the binary, but identifiers stay referenced so variables
+/// used only by an eliminated log line do not trip
+/// -Wunused-variable/-Wunused-parameter under -Werror
+/// (beta/release channels). Arguments are not evaluated.
 typedef NS_ENUM(NSInteger, LCUpdaterLogLevel) {
     LCUpdaterLogLevelDebug = 0,
     LCUpdaterLogLevelInfo = 1,
@@ -34,17 +38,17 @@ void LCUpdaterLog(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);
 #if LC_LOG_MIN_LEVEL <= 0
 #define LCLogDebug(...) LCUpdaterLogAtLevel(LCUpdaterLogLevelDebug, __VA_ARGS__)
 #else
-#define LCLogDebug(...) ((void)0)
+#define LCLogDebug(...) do { if (0) LCUpdaterLogAtLevel(LCUpdaterLogLevelDebug, __VA_ARGS__); } while (0)
 #endif
 #if LC_LOG_MIN_LEVEL <= 1
 #define LCLogInfo(...) LCUpdaterLogAtLevel(LCUpdaterLogLevelInfo, __VA_ARGS__)
 #else
-#define LCLogInfo(...) ((void)0)
+#define LCLogInfo(...) do { if (0) LCUpdaterLogAtLevel(LCUpdaterLogLevelInfo, __VA_ARGS__); } while (0)
 #endif
 #if LC_LOG_MIN_LEVEL <= 2
 #define LCLogWarn(...) LCUpdaterLogAtLevel(LCUpdaterLogLevelWarn, __VA_ARGS__)
 #else
-#define LCLogWarn(...) ((void)0)
+#define LCLogWarn(...) do { if (0) LCUpdaterLogAtLevel(LCUpdaterLogLevelWarn, __VA_ARGS__); } while (0)
 #endif
 #define LCLogError(...) LCUpdaterLogAtLevel(LCUpdaterLogLevelError, __VA_ARGS__)
 /// The log file URL (Caches/LCAppUpdater.log), creating nothing.
