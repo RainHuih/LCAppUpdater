@@ -15,8 +15,9 @@
 //
 // Protection semantics: while an update (or rollback) install is
 // pending, the designated backup is exempt from per-app keep-count
-// pruning, the global size cap, and Clear All. Manual deletion of
-// that one file stays available. Protection ends only when the
+// pruning and the global size cap. Explicit user deletion — the
+// file alone, Clear All, Storage Clean Selected — still deletes
+// it; the flag guards against automatic deletion only. Protection ends only when the
 // install is confirmed successful (verified usable, uniquely
 // attributed — see LCUpdaterArchivePolicy); a finished-but-failed
 // signing, a cancelled handoff, or an ambiguous overlap keeps it.

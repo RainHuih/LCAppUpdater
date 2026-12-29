@@ -273,9 +273,10 @@ NSArray<LCUpdaterInstalledAppMarker *> *LCUpdaterInstalledAppMarkers(
 - (NSDictionary<NSString *, NSNumber *> *)pendingOutcomeArchivePathDatesAtDate:(NSDate *)now;
 - (NSDictionary<NSString *, NSNumber *> *)pendingOutcomeBackupPathDatesAtDate:(NSDate *)now;
 /// Queue-only unified exemption map (standardized path ->
-/// LCUpdaterArchiveExemptionReason mask) every automatic
-/// deleter honors: prune, Clear All, Storage bulk clean and
-/// backup auto-delete. `finishedPaths` (marker-proven finished
+/// LCUpdaterArchiveExemptionReason mask) every deleter reads:
+/// prune and backup auto-delete honor every bit; explicit
+/// Clear All / Storage Clean Selected honor every bit except
+/// Backup. `finishedPaths` (marker-proven finished
 /// handoffs, when the caller scanned markers) ends handoff and
 /// alias-pending exemption at once; nil fails closed.
 /// `nextExpiry` is the earliest future exemption expiry (the
@@ -294,8 +295,20 @@ NSArray<LCUpdaterInstalledAppMarker *> *LCUpdaterInstalledAppMarkers(
 /// record's retention, only its file exemption).
 - (BOOL)aliasRecordPendingForHandoff:(LCUpdaterInstallHandoff *)handoff
                                atDate:(NSDate *)now;
+/// Queue-only: path keys whose pending backup designation a
+/// newer handed-off backup in the same effective-bundle group
+/// supersedes beyond the keep count (see
+/// LCUpdaterSupersededBackupDesignationPaths). Read-only: the
+/// prune round clears the designations; the retention gate
+/// only discounts their exemption so the round runs at all.
+- (NSSet<NSString *> *)supersededBackupDesignationPathsForArchives:
+        (NSArray<LCUpdaterArchivedIPA *> *)archives
+        keep:(NSUInteger)keep
+        exceptPath:(nullable NSString *)exceptPath
+        now:(NSDate *)now;
 /// Queue-only: keep-count/cap plan over this scan deletes
-/// something (exempt paths protected).
+/// something (exempt paths protected, superseded backup
+/// designations discounted).
 - (BOOL)overRetentionForArchives:(NSArray<LCUpdaterArchivedIPA *> *)archives
                           exempt:(NSDictionary<NSString *, NSNumber *> *)exempt
                             keep:(NSUInteger)keep;

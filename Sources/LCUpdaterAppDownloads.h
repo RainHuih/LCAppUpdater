@@ -75,9 +75,10 @@ typedef NS_ENUM(NSInteger, LCUpdaterAppDownloadState) {
 /// URL (GitHub owner/repo, else host); nil for legacy archives.
 @property (nonatomic, copy, nullable) NSString *sourceLabel;
 /// YES while this archive is the designated pre-update backup for
-/// a pending install: exempt from automatic pruning, the size cap
-/// and Clear All until that install is confirmed successful.
-/// Manual deletion of this one file remains available.
+/// a pending install: exempt from automatic pruning and the size
+/// cap until that install is confirmed successful. Explicit
+/// user deletion — this file alone, Clear All, Storage Clean
+/// Selected — still deletes it.
 @property (nonatomic, assign) BOOL preUpdateBackup;
 /// Version the pending install replaces this backup with, when
 /// `preUpdateBackup` is YES and the index recorded it.
@@ -443,8 +444,10 @@ typedef NS_ENUM(NSInteger, LCUpdaterDownloadControlOutcome) {
 - (void)deleteArchivedIPA:(LCUpdaterArchivedIPA *)archived completion:(nullable void (^)(NSError * _Nullable error))completion;
 /// Delete one archived file by path (and its index entry).
 - (void)deleteArchivedFileAtPath:(NSString *)path completion:(nullable void (^)(NSError * _Nullable error))completion;
-/// Delete every archived file that is not protected by an unconfirmed
-/// install handoff. Completion runs on the main queue with the deleted count
+/// Delete every archived file, including designated pre-update
+/// backups, except ones an active flow still needs (unconfirmed
+/// install handoff, confirm card, pending outcome, in-flight
+/// exemption, alias-pending handoff). Completion runs on the main queue with the deleted count
 /// and localized messages for files that were skipped or failed.
 - (void)clearAllArchivesWithCompletion:(nullable void (^)(NSUInteger deletedCount, NSArray<NSString *> *skippedMessages))completion;
 /// Re-run pruning now (e.g. after the keep count changes).

@@ -1733,6 +1733,73 @@ NSArray<LCUpdaterArchivePlanEntry *> *LCUpdaterPlanArchivePruning(
     return [plan copy];
 }
 
+NSSet<NSString *> *LCUpdaterSupersededBackupDesignationPaths(
+    NSArray<LCUpdaterArchivePlanEntry *> *newestFirst,
+    NSUInteger keepCount,
+    NSSet<NSString *> *designatedPaths,
+    NSSet<NSString *> *handedOffPaths,
+    NSString *exceptPath) {
+    NSMutableSet<NSString *> *designatedKeys =
+        [NSMutableSet set];
+    for (id path in designatedPaths ?: [NSSet set]) {
+        if ([path isKindOfClass:[NSString class]] &&
+            [(NSString *)path length]) {
+            [designatedKeys addObject:
+                LCUpdaterArchivePathIdentityKey(path)];
+        }
+    }
+    NSMutableSet<NSString *> *handedOffKeys =
+        [NSMutableSet set];
+    for (id path in handedOffPaths ?: [NSSet set]) {
+        if ([path isKindOfClass:[NSString class]] &&
+            [(NSString *)path length]) {
+            [handedOffKeys addObject:
+                LCUpdaterArchivePathIdentityKey(path)];
+        }
+    }
+    if (!designatedKeys.count || !handedOffKeys.count) {
+        return [NSSet set];
+    }
+    NSString *exceptKey =
+        LCUpdaterArchivePathIdentityKey(exceptPath);
+    NSMutableSet<NSString *> *superseded = [NSMutableSet set];
+    NSMutableSet<NSString *> *seenPaths = [NSMutableSet set];
+    NSMutableDictionary<NSString *, NSNumber *> *groupCounts =
+        [NSMutableDictionary dictionary];
+    NSMutableSet<NSString *> *groupsWithHandedBackup =
+        [NSMutableSet set];
+    for (LCUpdaterArchivePlanEntry *entry in newestFirst ?: @[]) {
+        if (![entry isKindOfClass:
+                [LCUpdaterArchivePlanEntry class]] ||
+            entry.path.length == 0) {
+            continue;
+        }
+        NSString *key =
+            LCUpdaterArchivePathIdentityKey(entry.path);
+        if ([seenPaths containsObject:key]) {
+            continue; // one archive listed twice is one slot
+        }
+        [seenPaths addObject:key];
+        NSString *group = entry.groupKey.length
+            ? entry.groupKey.lowercaseString : key;
+        NSUInteger index =
+            groupCounts[group].unsignedIntegerValue;
+        groupCounts[group] = @(index + 1);
+        if (index >= keepCount &&
+            [designatedKeys containsObject:key] &&
+            [groupsWithHandedBackup containsObject:group] &&
+            ![key isEqualToString:exceptKey]) {
+            [superseded addObject:entry.path];
+        }
+        // Record after judging this entry: a backup never
+        // supersedes itself, only strictly older ones.
+        if ([handedOffKeys containsObject:key]) {
+            [groupsWithHandedBackup addObject:group];
+        }
+    }
+    return [superseded copy];
+}
+
 @implementation LCUpdaterInstalledAppMarker
 + (instancetype)markerWithBundleIdentifier:(NSString *)bundleIdentifier
                           installationDate:(NSDate *)installationDate

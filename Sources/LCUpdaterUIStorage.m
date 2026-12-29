@@ -151,7 +151,7 @@ static void LCUpdaterStorageDeleteItems(
         // Re-check in-use protection at deletion: a tweak update
         // or rollback that started after the snapshot keeps its
         // backups; atomic temp files are never deleted.
-        if (item.isProtected ||
+        if (item.isProtectedFromExplicitClean ||
             LCUpdaterTweakBackupPathIsInUse(item.path) ||
             LCUpdaterStorageIsAtomicTempFileName(
                 item.path.lastPathComponent)) {

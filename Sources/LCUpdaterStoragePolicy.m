@@ -24,6 +24,11 @@
 - (BOOL)isProtected {
     return self.protection != LCUpdaterStorageProtectionNone;
 }
+- (BOOL)isProtectedFromExplicitClean {
+    return (self.protection &
+            ~LCUpdaterStorageProtectionPreUpdateBackup) !=
+        LCUpdaterStorageProtectionNone;
+}
 @end
 
 @implementation LCUpdaterStorageSummary
@@ -254,7 +259,7 @@ LCUpdaterStorageSummary *LCUpdaterStorageCategorySummary(
         // Saturate: corrupt/huge sizes must not wrap negative.
         summary.totalBytes = bytes > INT64_MAX - summary.totalBytes
             ? INT64_MAX : summary.totalBytes + bytes;
-        if (item.isProtected) {
+        if (item.isProtectedFromExplicitClean) {
             summary.protectedCount++;
             summary.protectedBytes = bytes > INT64_MAX - summary.protectedBytes
                 ? INT64_MAX : summary.protectedBytes + bytes;
@@ -271,7 +276,7 @@ NSArray<LCUpdaterStorageItem *> *LCUpdaterStorageEligibleItems(
     NSArray<LCUpdaterStorageItem *> *items) {
     NSMutableArray<LCUpdaterStorageItem *> *result = [NSMutableArray array];
     for (LCUpdaterStorageItem *item in LCUpdaterStorageDedupedItems(items)) {
-        if (!item.isProtected) {
+        if (!item.isProtectedFromExplicitClean) {
             [result addObject:item];
         }
     }
@@ -435,7 +440,11 @@ NSSet<NSString *> *LCUpdaterStorageDuplicateEligiblePaths(
     NSMutableSet<NSString *> *eligible = [NSMutableSet set];
     for (LCUpdaterStorageItem *item in
          LCUpdaterStorageDuplicateItems(freshArchiveItems)) {
-        if (!item.isProtected &&
+        // A backup-only redundant copy is eligible: the keeper
+        // is a protected copy with identical bytes, so deleting
+        // this one loses no rollback. Any other protection bit
+        // still keeps it.
+        if (!item.isProtectedFromExplicitClean &&
             [requested containsObject:
                 LCUpdaterStoragePathKey(item.path)]) {
             [eligible addObject:item.path];

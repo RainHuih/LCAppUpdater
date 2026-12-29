@@ -1300,6 +1300,47 @@ static NSDictionary *LCUpdaterArchiveFileFingerprint(NSString *path);
                          expiredExemption:NULL];
 }
 
+- (NSSet<NSString *> *)supersededBackupDesignationPathsForArchives:
+        (NSArray<LCUpdaterArchivedIPA *> *)archives
+        keep:(NSUInteger)keep
+        exceptPath:(NSString *)exceptPath
+        now:(NSDate *)now {
+    NSDictionary<NSString *, NSDictionary *> *index =
+        [self archiveIndexByFileName];
+    NSMutableSet<NSString *> *designatedPaths = [NSMutableSet set];
+    NSMutableSet<NSString *> *handedOffPaths = [NSMutableSet set];
+    NSMutableArray<LCUpdaterArchivePlanEntry *> *entries =
+        [NSMutableArray arrayWithCapacity:archives.count];
+    for (LCUpdaterArchivedIPA *item in archives) {
+        NSString *pathKey = LCUpdaterArchivePathKey(item.filePath);
+        NSString *effectiveBundle =
+            LCUpdaterEffectiveBundleForArchivedIPA(item);
+        [entries addObject:[LCUpdaterArchivePlanEntry
+            entryWithPath:pathKey
+                 groupKey:effectiveBundle.length
+                     ? effectiveBundle : item.appName
+                     size:item.size]];
+        NSArray<LCUpdaterBackupDesignation *> *records =
+            LCUpdaterBackupDesignationsFromIndexEntryIncludingLegacy(
+                index[LCUpdaterArchiveFileNameKey(item.fileName)]);
+        for (LCUpdaterBackupDesignation *record in records) {
+            if (LCUpdaterPreUpdateBackupDesignationExpired(
+                    record.designatedSince, record.handoffDate,
+                    now)) {
+                continue;
+            }
+            [designatedPaths addObject:pathKey];
+            if (record.handoffDate) {
+                [handedOffPaths addObject:pathKey];
+            }
+        }
+    }
+    return LCUpdaterSupersededBackupDesignationPaths(
+        entries, keep, designatedPaths, handedOffPaths,
+        exceptPath.length
+            ? LCUpdaterArchivePathKey(exceptPath) : nil);
+}
+
 - (BOOL)overRetentionForArchives:(NSArray<LCUpdaterArchivedIPA *> *)archives
                           exempt:(NSDictionary<NSString *, NSNumber *> *)exempt
                             keep:(NSUInteger)keep {
@@ -1317,9 +1358,27 @@ static NSDictionary *LCUpdaterArchiveFileFingerprint(NSString *path);
         entry.fileSystemPath = item.filePath;
         [entries addObject:entry];
     }
+    // A superseded older backup's exemption must not gate the
+    // prune round that clears its designation: discount paths
+    // whose only exemption is that designation, or two
+    // designated backups at keep 1 read as "nothing to prune"
+    // forever and never converge.
+    NSMutableSet<NSString *> *protectedPaths =
+        [NSMutableSet setWithArray:exempt.allKeys];
+    NSSet<NSString *> *superseded =
+        [self supersededBackupDesignationPathsForArchives:archives
+                                                     keep:keep
+                                               exceptPath:nil
+                                                      now:[NSDate date]];
+    for (NSString *path in superseded) {
+        if (exempt[path].unsignedIntegerValue ==
+            LCUpdaterArchiveExemptionBackup) {
+            [protectedPaths removeObject:path];
+        }
+    }
     return LCUpdaterPlanArchivePruning(
                entries, keep, LCUpdaterAppArchiveMaxBytes,
-               [NSSet setWithArray:exempt.allKeys], nil).count > 0;
+               protectedPaths, nil).count > 0;
 }
 
 - (NSTimeInterval)secondsUntilNextExpiry:(NSDate *)nextExpiry

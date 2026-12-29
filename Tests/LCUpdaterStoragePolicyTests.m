@@ -1,10 +1,12 @@
 // LCAppUpdater — macOS tests for storage cleanup eligibility.
 //
-// Pins the bulk-clean safety rules: protected archives (pending
-// install handoff, pre-update backup, in-progress download) are
-// never eligible, duplicate cleanup keeps the newest copy — or a
-// protected copy when one exists — and category totals split
-// eligible/protected without double-counting duplicates.
+// Pins the explicit-clean safety rules: archives an active flow
+// still needs (pending install handoff, in-progress download)
+// are never eligible, but a designated pre-update backup alone
+// is — Clean Selected is confirmed by the user, like Clear All.
+// Duplicate cleanup keeps the newest copy — or a protected copy
+// when one exists — and category totals split eligible/protected
+// without double-counting duplicates.
 
 #import <Foundation/Foundation.h>
 #include <stdio.h>
@@ -110,7 +112,7 @@ int main(void) {
                      LCUpdaterStorageProtectionNone),
                 Item(@"/archives/cafe\u0301.ipa", 100, 900000,
                      @"com.example.app", @"1.0",
-                     LCUpdaterStorageProtectionPreUpdateBackup),
+                     LCUpdaterStorageProtectionInstallHandoff),
             ];
             CHECK(LCUpdaterStorageEligibleItems(
                       spellingVariants).count == 0,
@@ -132,13 +134,27 @@ int main(void) {
             LCUpdaterStorageCategorySummary(archives);
         CHECK(summary.totalCount == 4 && summary.totalBytes == 1000,
               "archive total counts everything");
-        CHECK(summary.eligibleCount == 1 && summary.eligibleBytes == 100,
-              "only the unprotected archive is eligible");
-        CHECK(summary.protectedCount == 3 && summary.protectedBytes == 900,
+        // Explicit clean: the backup-only archive is eligible
+        // (the user confirmed the clean); handoff/in-use stay.
+        CHECK(summary.eligibleCount == 2 && summary.eligibleBytes == 300,
+              "backup-only archive eligible for explicit clean");
+        CHECK(summary.protectedCount == 2 && summary.protectedBytes == 700,
               "protected split reported");
-        CHECK([Paths(LCUpdaterStorageEligibleItems(archives))
-                  isEqualToSet:[NSSet setWithObject:@"/a/one.ipa"]],
-              "eligible set excludes every protection kind");
+        CHECK(([Paths(LCUpdaterStorageEligibleItems(archives))
+                  isEqualToSet:[NSSet setWithObjects:@"/a/one.ipa",
+                                                     @"/a/two.ipa", nil]]),
+              "eligible set excludes active-flow protection only");
+        CHECK(Item(@"/a/b.ipa", 10, 10, @"com.a", @"1.0",
+                   LCUpdaterStorageProtectionPreUpdateBackup)
+                  .isProtected &&
+              !Item(@"/a/b.ipa", 10, 10, @"com.a", @"1.0",
+                    LCUpdaterStorageProtectionPreUpdateBackup)
+                   .isProtectedFromExplicitClean &&
+              Item(@"/a/b.ipa", 10, 10, @"com.a", @"1.0",
+                   LCUpdaterStorageProtectionPreUpdateBackup |
+                       LCUpdaterStorageProtectionInstallHandoff)
+                  .isProtectedFromExplicitClean,
+              "backup bit alone never blocks explicit clean");
 
         // Duplicate paths and junk entries never double-count.
         LCUpdaterStorageSummary *deduped = LCUpdaterStorageCategorySummary(@[
@@ -215,14 +231,23 @@ int main(void) {
                    [NSSet setWithObjects:@"/a/backup.ipa",
                                          @"/a/newer.ipa", nil]]),
               "newest protected copy is keeper, rest redundant");
-        CHECK([Paths(LCUpdaterStorageEligibleItems(protectedRedundant))
-                  isEqualToSet:[NSSet setWithObject:@"/a/newer.ipa"]],
-              "protected redundant copy never eligible");
+        // The backup-only redundant copy is eligible: the
+        // handoff keeper holds identical bytes.
+        CHECK(([Paths(LCUpdaterStorageEligibleItems(protectedRedundant))
+                  isEqualToSet:[NSSet setWithObjects:@"/a/backup.ipa",
+                                                     @"/a/newer.ipa", nil]]),
+              "backup-only redundant copy eligible, keeper stays");
+        CHECK(([LCUpdaterStorageDuplicateEligiblePaths(
+                   protectedDupes,
+                   @[@"/a/backup.ipa", @"/a/newer.ipa",
+                     @"/a/handoff.ipa"])
+                  isEqualToSet:[NSSet setWithObjects:@"/a/backup.ipa",
+                                                     @"/a/newer.ipa", nil]]),
+              "duplicate clean eligibility matches explicit clean");
         LCUpdaterStorageSummary *protectedSummary =
             LCUpdaterStorageDuplicateSummary(protectedDupes);
-        CHECK(protectedSummary.eligibleCount == 1 &&
-                  protectedSummary.protectedCount == 1 &&
-                  protectedSummary.protectedBytes == 100,
+        CHECK(protectedSummary.eligibleCount == 2 &&
+                  protectedSummary.protectedCount == 0,
               "duplicate summary splits eligible and protected");
 
         // Same-date copies: deterministic keeper by path.

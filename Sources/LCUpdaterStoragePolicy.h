@@ -6,13 +6,15 @@
 // clean may delete and what the category totals are, so the rules
 // are host-testable without touching the file system:
 //
-// - Downloaded IPAs: every archived IPA. A bulk clean deletes only
-//   unprotected archives. Protected means any of: an install
-//   handoff to LiveContainer is still pending inside its protection
-//   window (the archive may be mid-install), the archive is the
-//   designated pre-update backup for a pending install (feature 2
-//   flag — bulk clean never removes the rollback copy; deleting it
-//   individually from Downloads stays available), a download of
+// - Downloaded IPAs: every archived IPA. Clean Selected is an
+//   explicit, confirmed user action, so it deletes a designated
+//   pre-update backup too — the backup flag only exempts the
+//   rollback copy from automatic pruning, never from a clean the
+//   user asked for (Clear All in Downloads behaves the same).
+//   What still blocks an explicit clean is an archive another
+//   flow is actively using: an install handoff to LiveContainer
+//   still pending inside its protection window (the archive may
+//   be mid-install), a download of
 //   the same bundle ID + version is currently in progress/paused
 //   (the archive is the copy that download is refreshing), its
 //   install confirm card is presenting, an unexpired pending
@@ -27,10 +29,10 @@
 //   bundle/version/size/build alone does not prove two files are
 //   byte-identical, and a source-declared SHA-256 is not the
 //   file's actual hash, so neither proves a duplicate. The keeper is the newest protected copy when the
-//   group has one (a protected copy is never deleted, so it is the
-//   copy that stays), otherwise the newest copy. Every other
-//   protected copy also stays; only unprotected redundant copies
-//   are eligible. Archives without a bundle ID or version cannot be
+//   group has one (it is the copy that stays), otherwise the
+//   newest copy. A redundant copy carrying any protection other
+//   than the backup flag also stays; a backup-only redundant
+//   copy is eligible, since the keeper holds identical bytes. Archives without a bundle ID or version cannot be
 //   proven duplicates and never appear here. Duplicate bytes are a
 //   subset of Downloaded IPAs and are excluded from the grand
 //   total so nothing is counted twice.
@@ -60,7 +62,10 @@ typedef NS_ENUM(NSInteger, LCUpdaterStorageCategory) {
     LCUpdaterStorageCategoryOtherCaches,
 };
 
-/// Why an item must survive a bulk clean. Any bit set = protected.
+/// Why an item is protected. Any bit set = protected from
+/// automatic deletion; an explicit user clean (Clean Selected)
+/// ignores the pre-update-backup bit alone — see
+/// isProtectedFromExplicitClean.
 typedef NS_OPTIONS(NSUInteger, LCUpdaterStorageProtection) {
     LCUpdaterStorageProtectionNone = 0,
     /// Install handoff to LiveContainer still pending (<30 min).
@@ -103,6 +108,12 @@ typedef NS_OPTIONS(NSUInteger, LCUpdaterStorageProtection) {
 @property (nonatomic, copy, nullable) NSString *buildVersion;
 @property (nonatomic, assign) LCUpdaterStorageProtection protection;
 @property (nonatomic, readonly) BOOL isProtected;
+/// YES when an explicit, user-confirmed clean must still keep
+/// this item: any protection bit other than the designated
+/// pre-update backup. The backup flag guards the rollback copy
+/// against automatic pruning; it does not override the user
+/// explicitly selecting the category and confirming the clean.
+@property (nonatomic, readonly) BOOL isProtectedFromExplicitClean;
 /// Indexed ACTUAL SHA-256 for archives when recorded (the only
 /// duplicate proof, validated as 64 hex digits by the policy);
 /// nil when unknown. Never a source-declared hash.

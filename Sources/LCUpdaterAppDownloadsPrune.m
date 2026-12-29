@@ -141,6 +141,39 @@ static BOOL LCUpdaterPruneDeleteWasSwap(NSError *error) {
         }
     }
     NSString *exceptKey = LCUpdaterArchivePathKey(exceptPath);
+    // Superseded backup designations: two updates of one app
+    // handed off before either confirmed designate two backups,
+    // and each pending designation exempts its file below, so
+    // keep 1 stranded both (device report 2026-12-29). The
+    // newer handed-off backup is the rollback copy for the
+    // install in flight; an older designated backup beyond the
+    // keep count loses its designation here and returns to
+    // ordinary pruning in this same round. Grouping uses the
+    // effective (actual) bundle, so a source-declared bundle
+    // that differs from the IPA's own never splits one app
+    // into two keep groups.
+    {
+        NSSet<NSString *> *superseded =
+            [self supersededBackupDesignationPathsForArchives:all
+                                                         keep:keep
+                                                   exceptPath:exceptPath
+                                                          now:now];
+        for (LCUpdaterArchivedIPA *item in all) {
+            if (![superseded containsObject:
+                    LCUpdaterArchivePathKey(item.filePath)]) {
+                continue;
+            }
+            if ([self writeBackupDesignations:@[]
+                                  forFileName:item.fileName]) {
+                item.preUpdateBackup = NO;
+                item.preUpdateBackupForVersion = nil;
+                LCUpdaterLog(
+                    @"Pre-update backup designation superseded "
+                    @"by a newer handed-off backup: %@",
+                    item.fileName);
+            }
+        }
+    }
     BOOL prunedAny = NO;
     __block BOOL handoffsChanged = NO;
     NSMutableSet<NSString *> *deletedPaths = [NSMutableSet set];
@@ -862,12 +895,16 @@ static BOOL LCUpdaterPruneDeleteWasSwap(NSError *error) {
         [self syncReconcileTimerForPending:pending];
         NSString *archiveDir = [self archiveDirectory];
         NSDate *now = [NSDate date];
-        // Same exemption set prune honors: Clear All is
-        // automatic cleanup, so a confirm card's IPA, a
-        // pending outcome's archive/backup, an in-flight
-        // exemption and an alias-pending handoff archive are
-        // skipped with a reason, never deleted under the flow
-        // that still needs them.
+        // Clear All is explicit and confirmed, so it deletes
+        // designated pre-update backups too: the backup flag
+        // only exempts the rollback copy from automatic
+        // pruning, it does not override the user (device
+        // report 2026-12-29: Clear All kept both backups and
+        // told the user to delete them individually). What
+        // still skips, with a reason, is an archive another
+        // flow is actively using: an in-progress handoff, a
+        // confirm card's IPA, a pending outcome's archive, an
+        // in-flight exemption, an alias-pending handoff.
         NSDictionary<NSString *, NSNumber *> *exempt =
             [self exemptArchivePathsAtDate:now];
         NSUInteger deleted = 0;
@@ -888,18 +925,6 @@ static BOOL LCUpdaterPruneDeleteWasSwap(NSError *error) {
                     @"%@ is still protected while LiveContainer may be using it. Try again after installation finishes; protection is automatically released no later than %@.",
                     item.fileName,
                     LCUpdaterFormatRetryDate(release))];
-                continue;
-            }
-            if (reasons & LCUpdaterArchiveExemptionBackup) {
-                // The rollback backup stays until its install
-                // is confirmed. Deleting it individually still
-                // works.
-                [skipped addObject:LCLocalizedFormat(
-                    @"%@ is kept as the pre-update backup for %@. Delete it individually if you no longer need rollback.",
-                    item.fileName,
-                    item.preUpdateBackupForVersion.length
-                        ? item.preUpdateBackupForVersion
-                        : item.version)];
                 continue;
             }
             if (reasons & LCUpdaterArchiveExemptionConfirm) {
@@ -985,7 +1010,9 @@ static BOOL LCUpdaterPruneDeleteWasSwap(NSError *error) {
 /// Queue-only: archived IPAs as storage-policy items with live
 /// protection from the unified exemption helper (backup,
 /// handoff, confirm, pending outcome, in-flight, alias-
-/// pending — the same set prune honors), plus a download of
+/// pending — the same set prune honors; the policy decides
+/// that the backup bit alone does not block an explicit
+/// Clean Selected), plus a download of
 /// the same bundle ID + version in progress, paused, pausing
 /// or verifying (including the staged/verified file itself).
 - (NSArray<LCUpdaterStorageItem *> *)storageArchiveItemsOnQueue {
@@ -1312,8 +1339,10 @@ static BOOL LCUpdaterPruneDeleteWasSwap(NSError *error) {
 /// Queue-only finish of a storage archive clean. Protection
 /// and (for duplicates) eligibility are re-evaluated on this
 /// fresh snapshot: the confirm card's snapshot may be stale,
-/// and a file that became a pending-install archive or
-/// pre-update backup since then must be kept, not deleted.
+/// and a file that became a pending-install archive since
+/// then must be kept, not deleted. Becoming a designated
+/// pre-update backup does not keep it: Clean Selected is
+/// explicit and confirmed, like Clear All.
 /// A duplicate additionally needs its off-queue hash proof to
 /// still hold: candidate and keeper fingerprints unchanged
 /// since hashing, keeper still present and not itself being
@@ -1402,7 +1431,7 @@ static BOOL LCUpdaterPruneDeleteWasSwap(NSError *error) {
             // away): nothing freed, nothing failed.
             continue;
         }
-        if (item.isProtected ||
+        if (item.isProtectedFromExplicitClean ||
             (duplicatesOnly &&
              ![duplicateEligible containsObject:key])) {
             keptProtected++;
@@ -1525,7 +1554,7 @@ static BOOL LCUpdaterPruneDeleteWasSwap(NSError *error) {
                 [path hasPrefix:[resumeDirectory
                     .stringByStandardizingPath
                     stringByAppendingString:@"/"]];
-            if (item.isProtected ||
+            if (item.isProtectedFromExplicitClean ||
                 (inResumeDirectory &&
                  [protectedNames containsObject:
                      path.lastPathComponent]) ||

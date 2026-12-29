@@ -192,6 +192,58 @@ int main(void) {
         LCEntry(@"/small/new.ipa", @"small", 100),
     ], 2, 2000, [NSSet set], nil, @[@"/big/old.ipa"]);
 
+    // Superseded backup designations: two handed-off updates of
+    // one app designate two backups; keep 1 must not strand
+    // both. The older designation supersedes, the newer stays.
+    {
+        NSArray<LCUpdaterArchivePlanEntry *> *twoBackups = @[
+            LCEntry(@"/a/v2.ipa", @"app.a", 100),
+            LCEntry(@"/a/v1.ipa", @"App.A", 100),
+            LCEntry(@"/b/v1.ipa", @"app.b", 100),
+        ];
+        NSSet<NSString *> *designated = [NSSet setWithArray:
+            @[@"/a/v2.ipa", @"/a/v1.ipa", @"/b/v1.ipa"]];
+        failures += LCExpect(
+            [LCUpdaterSupersededBackupDesignationPaths(
+                 twoBackups, 1, designated, designated, nil)
+                isEqualToSet:[NSSet setWithObject:@"/a/v1.ipa"]],
+            @"older backup superseded by newer handed-off backup");
+        // A merely prepared (not handed-off) newer designation
+        // supersedes nothing: cancelling it must not strand
+        // the older rollback.
+        failures += LCExpect(
+            LCUpdaterSupersededBackupDesignationPaths(
+                twoBackups, 1, designated,
+                [NSSet setWithObject:@"/a/v1.ipa"], nil).count == 0,
+            @"prepared newer backup supersedes nothing");
+        // Within the keep count both designations stay.
+        failures += LCExpect(
+            LCUpdaterSupersededBackupDesignationPaths(
+                twoBackups, 2, designated, designated, nil)
+                .count == 0,
+            @"backups within keep count keep designations");
+        // Keep 0: the older backup still supersedes.
+        failures += LCExpect(
+            [LCUpdaterSupersededBackupDesignationPaths(
+                 twoBackups, 0, designated, designated, nil)
+                isEqualToSet:[NSSet setWithObject:@"/a/v1.ipa"]],
+            @"keep 0 older backup superseded");
+        // The excepted (just-archived) path is never stripped.
+        failures += LCExpect(
+            LCUpdaterSupersededBackupDesignationPaths(
+                twoBackups, 1, designated, designated,
+                @"/a/v1.ipa").count == 0,
+            @"excepted backup keeps designation");
+        // A plain newer archive does not supersede: only a
+        // newer handed-off backup does.
+        failures += LCExpect(
+            LCUpdaterSupersededBackupDesignationPaths(
+                twoBackups, 1,
+                [NSSet setWithObject:@"/a/v1.ipa"],
+                [NSSet setWithObject:@"/a/v1.ipa"], nil).count == 0,
+            @"no newer handed-off backup, no supersession");
+    }
+
     NSDate *handoff = [NSDate dateWithTimeIntervalSince1970:1000];
     NSDate *before = [NSDate dateWithTimeIntervalSince1970:999];
     NSDate *at = [NSDate dateWithTimeIntervalSince1970:1000];

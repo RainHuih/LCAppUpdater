@@ -207,6 +207,32 @@ FOUNDATION_EXPORT NSArray<LCUpdaterArchivePlanEntry *> *LCUpdaterPlanArchivePrun
     NSSet<NSString *> *protectedPaths,
     NSString * _Nullable exceptPath);
 
+/// Paths whose pre-update backup designation a newer handed-off
+/// backup in the same group supersedes. Two updates of one app
+/// in flight at once designate two backups (the copy before
+/// update 1, the copy before update 2); each pending
+/// designation exempts its file from pruning, so keep 1
+/// stranded both. The newer backup is the rollback copy for
+/// the install actually in flight, so an older designated
+/// backup beyond the keep count loses its designation and
+/// returns to ordinary pruning. Only a handed-off newer
+/// designation supersedes: a merely prepared/speculative one
+/// may still be cancelled, and cancelling must not strand the
+/// older rollback. Designations within the keep count, the
+/// excepted path, and groups without a newer handed-off backup
+/// are untouched. `designatedPaths`/`handedOffPaths` carry
+/// pending designations (handed-off is the subset whose
+/// install was handed to LiveContainer); paths compare by
+/// identity key, group keys case-insensitively, matching
+/// LCUpdaterPlanArchivePruning.
+FOUNDATION_EXPORT NSSet<NSString *> *
+LCUpdaterSupersededBackupDesignationPaths(
+    NSArray<LCUpdaterArchivePlanEntry *> *newestFirst,
+    NSUInteger keepCount,
+    NSSet<NSString *> *designatedPaths,
+    NSSet<NSString *> *handedOffPaths,
+    NSString * _Nullable exceptPath);
+
 /// Installed-app metadata observed on disk for install-completion detection.
 @interface LCUpdaterInstalledAppMarker : NSObject
 @property (nonatomic, copy) NSString *bundleIdentifier;
@@ -819,9 +845,10 @@ FOUNDATION_EXPORT NSTimeInterval LCUpdaterAutoDeleteRetryBackoff(
     NSUInteger attemptsSoFar);
 
 /// Why an archive is exempt from automatic deletion (prune,
-/// Clear All, Storage bulk clean, backup auto-delete). One
-/// queue-only helper in the download manager collects these for
-/// every path so all four deleters agree; any bit set = exempt.
+/// backup auto-delete). One queue-only helper in the download
+/// manager collects these for every path so all deleters agree
+/// on the facts; explicit user deletion (Clear All, Storage
+/// Clean Selected) honors every bit except Backup.
 /// Backup = designated pre-update backup with a pending
 /// designation; Handoff = unfinished install handoff inside its
 /// attribution window; Confirm = install confirm card on screen
