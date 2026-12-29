@@ -561,7 +561,7 @@ static CGFloat LCUpdaterFixedAppRowHeight(void) {
     LCUpdaterArmManualRefreshWatchdog(self,
         &_manualRefreshInFlight, &_manualRefreshGeneration,
         generation, startedAt, delay, graceRechecked,
-        ^{ return [LCUpdaterService sharedService].refreshInFlight ||
+        ^BOOL { return [LCUpdaterService sharedService].refreshInFlight ||
             [LCUpdaterService sharedService]
                 .singleSourceRefreshInFlight; },
         ^{
@@ -1652,7 +1652,7 @@ static NSUInteger LCUpdaterDisplayedAppsHash(
     LCUpdaterArmManualRefreshWatchdog(self,
         &_manualRefreshInFlight, &_manualRefreshGeneration,
         generation, startedAt, delay, graceRechecked,
-        ^{ return [LCUpdaterService sharedService].refreshInFlight ||
+        ^BOOL { return [LCUpdaterService sharedService].refreshInFlight ||
             [LCUpdaterService sharedService]
                 .singleSourceRefreshInFlight; },
         ^{

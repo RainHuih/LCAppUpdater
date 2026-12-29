@@ -2193,7 +2193,7 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
     LCUpdaterArmManualRefreshWatchdog(self,
         &_manualRefreshInFlight, &_manualRefreshGeneration,
         generation, startedAt, delay, graceRechecked,
-        ^{ return [LCUpdaterService sharedService].refreshInFlight; },
+        ^BOOL { return [LCUpdaterService sharedService].refreshInFlight; },
         ^{
             LCUpdaterInstalledViewController *controller = weakSelf;
             if (!controller) { return; }
