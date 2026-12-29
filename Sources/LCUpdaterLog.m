@@ -362,35 +362,3 @@ void LCUpdaterLogClear(void) {
     });
 }
 
-void LCUpdaterLogContentsAsync(
-    void (^completion)(NSString *contents)) {
-    if (!completion) {
-        return;
-    }
-    dispatch_async(LCUpdaterLogQueue(), ^{
-        NSData *data =
-            LCUpdaterLogReadData(LCUpdaterLogFileURL().path);
-        NSString *contents = @"";
-        if (data.length) {
-            contents = [[NSString alloc] initWithData:data
-                encoding:NSUTF8StringEncoding]
-                ?: [[NSString alloc] initWithData:data
-                    encoding:NSISOLatin1StringEncoding]
-                ?: @"";
-        }
-        dispatch_async(dispatch_get_main_queue(), ^{
-            completion(contents);
-        });
-    });
-}
-
-void LCUpdaterLogClearAsync(void (^ _Nullable completion)(void)) {
-    dispatch_async(LCUpdaterLogQueue(), ^{
-        LCUpdaterLogCloseHandle();
-        [[NSFileManager defaultManager]
-            removeItemAtURL:LCUpdaterLogFileURL() error:nil];
-        if (completion) {
-            dispatch_async(dispatch_get_main_queue(), completion);
-        }
-    });
-}

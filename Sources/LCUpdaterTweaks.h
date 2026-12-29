@@ -216,7 +216,6 @@ FOUNDATION_EXPORT NSString * const LCUpdaterOrphanTransfersDidChangeNotification
 - (nullable NSString *)debMemberNameForRelativePath:(NSString *)relativePath;
 /// Snapshot of every recorded .deb member name, keyed by
 /// relative path (see debMemberNameForRelativePath:).
-- (NSDictionary<NSString *, NSString *> *)debMemberNamesSnapshot;
 /// Same as saveSource:, with control over whether an empty installedSHA256 may
 /// be inferred from the original-payload cache or the on-disk file. Pass NO
 /// after resetting installed state (rollback, source change) so stale hashes

@@ -934,9 +934,7 @@ static NSArray<NSString *> *LCIconPathsFromInfo(NSString *bundlePath, NSDictiona
 static NSArray<NSString *> *LCAppIconFilePaths(
         NSString *bundlePath, NSDictionary *info) {
     BOOL dark = NO;
-    if (@available(iOS 13.0, *)) {
-        dark = UITraitCollection.currentTraitCollection.userInterfaceStyle == UIUserInterfaceStyleDark;
-    }
+    dark = UITraitCollection.currentTraitCollection.userInterfaceStyle == UIUserInterfaceStyleDark;
     NSMutableArray<NSString *> *paths = [NSMutableArray array];
     NSFileManager *fm = [NSFileManager defaultManager];
     for (NSString *name in @[dark ? @"LCAppIconDark.png" : @"LCAppIconLight.png",

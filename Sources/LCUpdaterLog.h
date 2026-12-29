@@ -21,13 +21,6 @@ NSURL *LCUpdaterLogFileURL(void);
 NSString *LCUpdaterLogContents(void);
 /// Truncates the log to empty.
 void LCUpdaterLogClear(void);
-/// Async variants for main-thread callers (log page,
-/// diagnostics): the synchronous reads wait behind queued
-/// appends on the log queue. Completions run on the main
-/// queue; contents include every line logged before the call.
-void LCUpdaterLogContentsAsync(
-    void (^completion)(NSString *contents));
-void LCUpdaterLogClearAsync(void (^ _Nullable completion)(void));
 /// Invalidate the cached exact-secret set used for write-time
 /// redaction. Call after any stored-secret write (GitHub
 /// token, translation key, UDID): without it a rotated

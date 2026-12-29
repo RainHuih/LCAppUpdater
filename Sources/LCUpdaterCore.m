@@ -164,40 +164,37 @@ BOOL LCUpdaterIsHostUI(void) {
 }
 
 UIWindowScene *LCUpdaterActiveScene(void) {
-    if (@available(iOS 13.0, *)) {
-        // Rank every connected window scene instead of only
-        // active/inactive: device beta.8 logged no-active-scene
-        // while the host UI was on screen (scene momentarily
-        // background/unattached in connectedScenes), which
-        // starved overlay/host discovery. Any scene with windows
-        // beats nil; a key window breaks ties. Callers still
-        // gate on IsHostUI + normal-level root windows, so a
-        // background fallback cannot surface UI in a guest.
-        UIWindowScene *best = nil;
-        NSInteger bestRank = -1;
-        for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
-            if (![scene isKindOfClass:[UIWindowScene class]]) {
-                continue;
-            }
-            UIWindowScene *windowScene = (UIWindowScene *)scene;
-            BOOL hasKeyWindow = NO;
-            for (UIWindow *window in windowScene.windows) {
-                if (window.isKeyWindow) {
-                    hasKeyWindow = YES;
-                    break;
-                }
-            }
-            NSInteger rank = LCUpdaterSceneFallbackRank(
-                (NSInteger)windowScene.activationState,
-                windowScene.windows.count > 0, hasKeyWindow);
-            if (rank > bestRank) {
-                bestRank = rank;
-                best = windowScene;
+    // Rank every connected window scene instead of only
+    // active/inactive: device beta.8 logged no-active-scene
+    // while the host UI was on screen (scene momentarily
+    // background/unattached in connectedScenes), which
+    // starved overlay/host discovery. Any scene with windows
+    // beats nil; a key window breaks ties. Callers still
+    // gate on IsHostUI + normal-level root windows, so a
+    // background fallback cannot surface UI in a guest.
+    UIWindowScene *best = nil;
+    NSInteger bestRank = -1;
+    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) {
+            continue;
+        }
+        UIWindowScene *windowScene = (UIWindowScene *)scene;
+        BOOL hasKeyWindow = NO;
+        for (UIWindow *window in windowScene.windows) {
+            if (window.isKeyWindow) {
+                hasKeyWindow = YES;
+                break;
             }
         }
-        return best;
+        NSInteger rank = LCUpdaterSceneFallbackRank(
+            (NSInteger)windowScene.activationState,
+            windowScene.windows.count > 0, hasKeyWindow);
+        if (rank > bestRank) {
+            bestRank = rank;
+            best = windowScene;
+        }
     }
-    return nil;
+    return best;
 }
 
 UIViewController *LCUpdaterHostTopViewController(void) {

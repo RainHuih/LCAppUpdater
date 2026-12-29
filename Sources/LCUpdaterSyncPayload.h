@@ -43,7 +43,6 @@ extern NSString *const LCUpdaterSyncPayloadErrorDomain;
 typedef NS_ENUM(NSInteger, LCUpdaterSyncPayloadError) {
     LCUpdaterSyncPayloadErrorInvalidPayload = 1,
     LCUpdaterSyncPayloadErrorTooManyEntries,
-    LCUpdaterSyncPayloadErrorInvalidArgument,
 };
 
 /// Outcome of a merge or a remote-payload parse.

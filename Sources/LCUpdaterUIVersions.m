@@ -1492,10 +1492,8 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
         ![previousTraitCollection.preferredContentSizeCategory
             isEqualToString:self.traitCollection.preferredContentSizeCategory];
     BOOL boldChanged = NO;
-    if (@available(iOS 13.0, *)) {
-        boldChanged = previousTraitCollection.legibilityWeight !=
-            self.traitCollection.legibilityWeight;
-    }
+    boldChanged = previousTraitCollection.legibilityWeight !=
+        self.traitCollection.legibilityWeight;
     if (categoryChanged || boldChanged) {
         [self scheduleCoalescedReloadData:NO header:YES];
     }

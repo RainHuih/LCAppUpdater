@@ -1807,6 +1807,3 @@ LCUpdaterCompareArchiveRecord(id rawRecord,
     return LCUpdaterArchiveProvenanceMatchExact;
 }
 
-NSString *LCUpdaterArchiveSlotFileName(LCUpdaterArchiveIdentity *identity) {
-    return identity.isValid ? [identity slotFileName] : nil;
-}

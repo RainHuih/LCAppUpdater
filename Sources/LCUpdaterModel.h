@@ -38,7 +38,6 @@ NSComparisonResult LCCompareVersions(NSString * _Nullable a,
                                      NSString * _Nullable bBuild);
 
 /// YES when both sides parsed as numeric versions (not just "nightly" vs "3.8.0").
-BOOL LCVersionsAreComparable(NSString * _Nullable a, NSString * _Nullable b);
 
 #ifdef __cplusplus
 }
@@ -121,7 +120,6 @@ BOOL LCVersionsAreComparable(NSString * _Nullable a, NSString * _Nullable b);
 @property (nonatomic, assign) BOOL prerelease;
 @property (nonatomic, assign) BOOL isGitHub;
 - (NSString *)displayVersion;
-- (BOOL)matchesInstalled:(LCInstalledApp *)app;
 @end
 
 @interface LCSourceApp : NSObject

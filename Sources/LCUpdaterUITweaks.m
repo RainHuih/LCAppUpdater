@@ -1149,7 +1149,6 @@ static void LCUpdaterPresentInstallFolderPicker(
 @property (nonatomic, copy) NSString *cleanedName;
 @property (nonatomic, copy) NSString *detailText;
 @property (nonatomic, assign) BOOL detailWarning;
-@property (nonatomic, assign) NSUInteger tileColorIndex;
 @property (nonatomic, strong) UIColor *tileColor;
 @property (nonatomic, strong) LCUpdaterTweakSource *source;
 @property (nonatomic, strong) LCUpdaterTweakUpdateInfo *info;
@@ -1383,10 +1382,6 @@ LCRecommendedDetailCache(void) {
 /// (LCRecommendedSection, -1 = top).
 @property (nonatomic, assign) BOOL showsInstallAction;
 @property (nonatomic, assign) NSInteger initialSectionKind;
-/// Manage Release Notes row: open the newest release's
-/// notes once loaded (Version History only scrolls to
-/// the list, so the two rows are not the same place).
-@property (nonatomic, assign) BOOL opensLatestReleaseNotes;
 @end
 
 typedef NS_ENUM(NSInteger, LCRecommendedSection) {
@@ -1414,7 +1409,6 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     BOOL _loading;
     BOOL _loadFailed;
     NSUInteger _loadGeneration;
-    BOOL _didOpenLatestReleaseNotes;
     BOOL _readmeExpanded;
     BOOL _didScrollToInitialSection;
 }
@@ -1517,27 +1511,6 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     if (!_didScrollToInitialSection) {
         _didScrollToInitialSection =
             [self scrollToInitialSection];
-    }
-    [self openLatestReleaseNotesIfNeeded];
-}
-- (void)openLatestReleaseNotesIfNeeded {
-    if (!_opensLatestReleaseNotes ||
-        _didOpenLatestReleaseNotes || !self.view.window ||
-        _loading) {
-        return;
-    }
-    NSArray<NSString *> *row = _releaseRows.firstObject;
-    if (row.count > 2 && row[2].length) {
-        _didOpenLatestReleaseNotes = YES;
-        LCUpdaterPresentFullNotes(self,
-            LCLocalizedFormat(@"Release Notes · %@", row[0]),
-            row[2], YES);
-    } else if (_releaseRows.count) {
-        // Loaded, but the newest release has no notes:
-        // stay on the version list instead of a dead tap.
-        // (Load failure stays unmarked: Retry can still
-        // open the notes once they arrive.)
-        _didOpenLatestReleaseNotes = YES;
     }
 }
 - (BOOL)scrollToInitialSection {
@@ -2185,7 +2158,6 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
             _didScrollToInitialSection =
                 [self scrollToInitialSection];
         }
-        [self openLatestReleaseNotesIfNeeded];
     }
 }
 @end
@@ -2813,10 +2785,8 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
             isEqualToString:
                 self.traitCollection.preferredContentSizeCategory];
     BOOL boldChanged = NO;
-    if (@available(iOS 13.0, *)) {
-        boldChanged = previousTraitCollection.legibilityWeight !=
-            self.traitCollection.legibilityWeight;
-    }
+    boldChanged = previousTraitCollection.legibilityWeight !=
+        self.traitCollection.legibilityWeight;
     if (!categoryChanged && !boldChanged) {
         return;
     }
@@ -3016,9 +2986,6 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
         selfInfo.size ?: @""];
     return signature;
 }
-- (NSString *)reloadSignature {
-    return [self reloadSignatureForTweaks:_tweaks folders:_folders];
-}
 /// Appearance path: signature stat pass + (on change) the
 /// rescan both run off-main. Unchanged signature publishes
 /// nothing — no reloadData, no filter rebuild — the rows
@@ -3192,8 +3159,6 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
                                      updateResults:updateResults];
         model.detailWarning =
             [model.detailText containsString:@"⚠"];
-        model.tileColorIndex =
-            LCUpdaterTweakTileColorIndex(cleanedName);
         model.tileColor = LCUpdaterTweakTileColor(cleanedName);
         model.info = item.isSelfPlugin
             ? [manager selfPluginUpdateInfo]

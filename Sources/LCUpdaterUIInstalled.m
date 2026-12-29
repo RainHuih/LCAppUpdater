@@ -865,10 +865,8 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
         ![previousTraitCollection.preferredContentSizeCategory
             isEqualToString:self.traitCollection.preferredContentSizeCategory];
     BOOL boldChanged = NO;
-    if (@available(iOS 13.0, *)) {
-        boldChanged = previousTraitCollection.legibilityWeight !=
-            self.traitCollection.legibilityWeight;
-    }
+    boldChanged = previousTraitCollection.legibilityWeight !=
+        self.traitCollection.legibilityWeight;
     if (categoryChanged || boldChanged) {
         [self updateGridItemSize];
         [self refreshWarningHeader];
@@ -1196,11 +1194,6 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
     return [_updateMatchSet containsObject:item]
         ? LCUpdaterInstalledFilterUpdates : LCUpdaterInstalledFilterLatest;
 }
-- (NSString *)nameOfItem:(id)item {
-    return [item isKindOfClass:[LCAppUpdateMatch class]]
-        ? ((LCAppUpdateMatch *)item).installed.displayName
-        : ((LCInstalledApp *)item).displayName;
-}
 /// Pure rebuild compute over captured inputs (filter +
 /// group + optional name sort): runs on the main thread
 /// for snapshot/filter/sort applies and off-main for
@@ -1520,10 +1513,8 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
 - (NSString *)contentMetricsKey {
     NSString *metricsKey =
         self.traitCollection.preferredContentSizeCategory ?: @"";
-    if (@available(iOS 13.0, *)) {
-        metricsKey = [metricsKey stringByAppendingFormat:@"|%ld",
-            (long)self.traitCollection.legibilityWeight];
-    }
+    metricsKey = [metricsKey stringByAppendingFormat:@"|%ld",
+        (long)self.traitCollection.legibilityWeight];
     metricsKey = [metricsKey stringByAppendingFormat:
         @"|%lu|%@|%@|%ld|%.0f|%ld|%@|%@",
         (unsigned long)[[LCUpdaterService sharedService]
@@ -3692,10 +3683,8 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
         ![previousTraitCollection.preferredContentSizeCategory
             isEqualToString:self.traitCollection.preferredContentSizeCategory];
     BOOL boldChanged = NO;
-    if (@available(iOS 13.0, *)) {
-        boldChanged = previousTraitCollection.legibilityWeight !=
-            self.traitCollection.legibilityWeight;
-    }
+    boldChanged = previousTraitCollection.legibilityWeight !=
+        self.traitCollection.legibilityWeight;
     if (categoryChanged || boldChanged) {
         [self scheduleCoalescedReloadData:NO header:YES];
     }

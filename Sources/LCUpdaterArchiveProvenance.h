@@ -213,8 +213,5 @@ LCUpdaterCompareArchiveRecord(id _Nullable rawRecord,
                               LCUpdaterArchiveIdentity *expectedIdentity,
                               NSString *expectedSlot);
 
-/// The exact origin-bound slot for an identity; nil for an invalid identity.
-FOUNDATION_EXPORT NSString * _Nullable
-LCUpdaterArchiveSlotFileName(LCUpdaterArchiveIdentity * _Nullable identity);
 
 NS_ASSUME_NONNULL_END

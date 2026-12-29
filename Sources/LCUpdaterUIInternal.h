@@ -107,9 +107,6 @@ void LCUpdaterInstallSelectionGuardForHostClass(Class _Nonnull hostClass);
 extern const CGFloat kActionPillWidth;
 extern const CGFloat kActionPillHeight;
 extern const CGFloat kActionPillRadius;
-extern const CGFloat kTypeBadgeWidth;
-extern const CGFloat kTypeBadgeHeight;
-extern const CGFloat kAppCellPaddingY;
 /// Pill button with press feedback + expanded hit area
 /// (implemented in LCUpdaterUI.m).
 @interface LCUpdaterActionButton : UIButton
@@ -243,7 +240,6 @@ static NSString * const LCUpdaterStorageTotalBytesDefaultsKey =
 UIButton *LCMakePillButton(NSString *title, LCPillStyle style);
 UIButton *LCMakeSizedPill(NSString *title, LCPillStyle style, CGFloat width, CGFloat height, CGFloat radius);
 UIButton *LCMakeCTAButton(NSString *title);
-void LCStyleTypeBadge(UILabel *badge, BOOL github);
 /// Header cards sit at a 20pt inset; insetGrouped sections default
 /// to 16 and look wider than the card above them. Narrow the
 /// sections to the card (Hui: align narrow, not wide) — section
@@ -831,7 +827,6 @@ void LCUpdaterRegisterPendingDownloadOutcomes(void);
 
 extern NSString * const kOnboardingSeenKey;
 
-void LCApplyBrowseButtonFont(UIButtonConfiguration *config);
 NSAttributedString * _Nullable LCDescriptionAttributedString(NSString * _Nullable description);
 UIView *LCMakeAppSummaryHeader(CGFloat width,
                                       NSString *name,
@@ -973,10 +968,6 @@ LCUpdaterSourceDisplayIdentity * _Nullable LCUpdaterDisplayIdentityForSourceKey(
     NSURL * _Nullable sourceURL,
     BOOL isGitHub,
     NSString * _Nullable gitHubFullName);
-NSNumber * _Nullable LCUpdaterDisplaySizeForVersion(
-    LCSourceVersion * _Nullable version,
-    NSString * _Nullable bundleIdentifier,
-    NSArray<LCUpdaterArchivedIPA *> * _Nullable archives);
 /// Prebuilt archived-size index + lookup (LCUpdaterUI.m):
 /// build once when an archive scan lands, then per-cell
 /// display sizes are dictionary lookups with exactly
@@ -1099,8 +1090,6 @@ BOOL LCUpdaterMatchOrSourcesAreSelfPlugin(
                   value:(nullable NSString *)value
           toggleHandler:(void (^)(void))handler;
 @end
-UIView *LCUpdaterPillRowWithControl(UIScrollView * _Nullable pillScrollView,
-                                           LCUpdaterSortLayoutControl * _Nullable control);
 /// One gray capsule holding several icon buttons with hairline
 /// separators (Hui 2026-12-25: 几个 Icon 合到一块). Buttons keep
 /// their own 36x32 size; group height 32, corner 16.
@@ -1124,9 +1113,6 @@ void LCUpdaterHideCellIconTile(UITableViewCell *cell);
 /// title / 13pt detail, no stock image, tile hidden, separator
 /// aligned to the text column. Call before LCUpdaterSetCellIconTile.
 void LCUpdaterStyleSettingsCell(UITableViewCell *cell);
-UIScrollView *LCUpdaterMakePillScrollView(BOOL showsHorizontalIndicator,
-                                          UIStackView * _Nullable * _Nullable outStack,
-                                          NSLayoutConstraint * _Nullable * _Nullable outHeight);
 /// Shared search setup for Sources/Installed: embedded mode
 /// gets a plain UISearchBar for the header stack (a manually
 /// embedded UISearchController bar fights stack constraints on

@@ -46,10 +46,6 @@ NSComparisonResult LCCompareVersions(NSString *a, NSString *aBuild, NSString *b,
     return LCUpdaterVersionCompare(a, aBuild, b, bBuild);
 }
 
-BOOL LCVersionsAreComparable(NSString *a, NSString *b) {
-    return LCUpdaterVersionsAreComparable(a, b);
-}
-
 
 /// Shared decoded-icon cache: bounded resident cost however
 /// many installed apps the snapshot holds. 144px thumbnails
@@ -250,13 +246,6 @@ static UIImage *LCInstalledIconAtPath(NSString *path) {
         [text appendString:LCLocalized(@" · Pre-release")];
     }
     return text;
-}
-- (BOOL)matchesInstalled:(LCInstalledApp *)app {
-    if (!app) {
-        return NO;
-    }
-    return LCUpdaterVersionMatchesInstalled(self.version, self.buildVersion,
-                                             app.version, app.buildVersion);
 }
 @end
 

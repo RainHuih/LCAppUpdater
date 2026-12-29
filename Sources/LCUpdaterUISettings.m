@@ -1375,11 +1375,9 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     // 44; estimating 44 made the scroll position jump as
     // real heights landed on return.
     self.tableView.estimatedRowHeight = 48;
-    if (@available(iOS 15.0, *)) {
-        // Compact grouping: inset-grouped defaults leave
-        // large gaps between the seven sections.
-        self.tableView.sectionHeaderTopPadding = 2;
-    }
+    // Compact grouping: inset-grouped defaults leave
+    // large gaps between the seven sections.
+    self.tableView.sectionHeaderTopPadding = 2;
     LCApplyCardSectionInset(self.tableView);
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(selfUpdateChanged) name:LCUpdaterSelfUpdateDidChangeNotification object:nil];
     // Sources/snapshot changes touch no header state and
@@ -1887,10 +1885,8 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
             isEqualToString:
                 self.traitCollection.preferredContentSizeCategory];
     BOOL boldChanged = NO;
-    if (@available(iOS 13.0, *)) {
-        boldChanged = previous.legibilityWeight !=
-            self.traitCollection.legibilityWeight;
-    }
+    boldChanged = previous.legibilityWeight !=
+        self.traitCollection.legibilityWeight;
     if ((categoryChanged || boldChanged) && self.isViewLoaded &&
         _settingsPage == 0 && self.tableView.tableHeaderView) {
         [self refreshHeaderCard];

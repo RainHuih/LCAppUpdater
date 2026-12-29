@@ -2171,10 +2171,6 @@ static UIView *LCUpdaterExpandedButtonHitInAncestor(
     return nil;
 }
 
-UIView *LCUpdaterExpandedButtonHit(UIView *root, CGPoint point) {
-    return LCUpdaterExpandedButtonHitInAncestor(root, point, nil);
-}
-
 
 @implementation LCUpdaterExpandedHitRootView
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
@@ -2331,24 +2327,6 @@ UIView *LCUpdaterGroupedIconCapsule(NSArray<UIView *> *buttons) {
 /// Pill row with the sort/layout control pinned at the trailing end
 /// (fixed, outside the scrolling pills) — replaces the separate
 /// count + toolbar row on Installed/Sources (Hui 2026-12-17).
-UIView *LCUpdaterPillRowWithControl(UIScrollView *pillScrollView,
-                                           LCUpdaterSortLayoutControl *control) {
-    UIView *row = [[UIView alloc] init];
-    row.translatesAutoresizingMaskIntoConstraints = NO;
-    [row addSubview:pillScrollView];
-    [row addSubview:control];
-    [NSLayoutConstraint activateConstraints:@[
-        [row.heightAnchor constraintEqualToConstant:36],
-        [pillScrollView.leadingAnchor constraintEqualToAnchor:row.leadingAnchor],
-        [pillScrollView.topAnchor constraintEqualToAnchor:row.topAnchor],
-        [pillScrollView.bottomAnchor constraintEqualToAnchor:row.bottomAnchor],
-        [pillScrollView.trailingAnchor constraintEqualToAnchor:control.leadingAnchor constant:-8],
-        [control.trailingAnchor constraintEqualToAnchor:row.trailingAnchor constant:-16],
-        [control.centerYAnchor constraintEqualToAnchor:row.centerYAnchor]
-    ]];
-    return row;
-}
-
 
 UIImage *LCUpdaterIconTileImage(NSString *symbol, UIColor *tint) {
     static NSMutableDictionary<NSString *, UIImage *> *cache;
@@ -2506,36 +2484,6 @@ void LCUpdaterHideScrollEdgeEffects(UIScrollView *scrollView) {
             [effect setValue:@YES forKey:@"hidden"];
         }
     }
-}
-
-UIScrollView *LCUpdaterMakePillScrollView(BOOL showsHorizontalIndicator,
-                                          UIStackView **outStack,
-                                          NSLayoutConstraint **outHeight) {
-    UIScrollView *scrollView = [[UIScrollView alloc] init];
-    scrollView.translatesAutoresizingMaskIntoConstraints = NO;
-    scrollView.showsHorizontalScrollIndicator = showsHorizontalIndicator;
-    scrollView.alwaysBounceHorizontal = NO;
-    scrollView.directionalLockEnabled = YES;
-    LCUpdaterHideScrollEdgeEffects(scrollView);
-    UIStackView *stack = [[UIStackView alloc] init];
-    stack.axis = UILayoutConstraintAxisHorizontal;
-    stack.spacing = 8;
-    stack.alignment = UIStackViewAlignmentCenter;
-    stack.translatesAutoresizingMaskIntoConstraints = NO;
-    [scrollView addSubview:stack];
-    NSLayoutConstraint *height =
-        [scrollView.heightAnchor constraintEqualToConstant:36];
-    height.priority = UILayoutPriorityRequired;
-    [NSLayoutConstraint activateConstraints:@[
-        height,
-        [stack.leadingAnchor constraintEqualToAnchor:scrollView.contentLayoutGuide.leadingAnchor constant:16],
-        [stack.trailingAnchor constraintEqualToAnchor:scrollView.contentLayoutGuide.trailingAnchor constant:-16],
-        [stack.topAnchor constraintEqualToAnchor:scrollView.contentLayoutGuide.topAnchor constant:2],
-        [stack.bottomAnchor constraintEqualToAnchor:scrollView.contentLayoutGuide.bottomAnchor constant:-2]
-    ]];
-    if (outStack) { *outStack = stack; }
-    if (outHeight) { *outHeight = height; }
-    return scrollView;
 }
 
 void LCUpdaterInstallSearch(UIViewController *host, BOOL embedded,
@@ -3787,14 +3735,6 @@ NSNumber *LCUpdaterArchivedDisplaySizeFromIndex(
 /// Size to label a version with: the source-declared size when it
 /// is a valid positive value, else the archived IPA's actual
 /// size, else nil (the label is hidden, never fabricated).
-NSNumber *LCUpdaterDisplaySizeForVersion(
-    LCSourceVersion *version,
-    NSString *bundleIdentifier,
-    NSArray<LCUpdaterArchivedIPA *> *archives) {
-    return LCUpdaterNormalizedDeclaredSize(version.size) ?:
-        LCUpdaterNormalizedDeclaredSize(version.displaySize) ?:
-        LCUpdaterArchivedDisplaySize(archives, bundleIdentifier, version);
-}
 NSString *LCUpdaterFileSizeLine(NSNumber *size) {
     NSString *formatted = LCFormatSize(
         LCUpdaterNormalizedDeclaredSize(size));
@@ -3874,18 +3814,14 @@ NSString *LCFormatRefreshText(NSDate *date) {
 
 // Haptics: light impact for taps/drag-snaps, notification for completed work.
 void LCUpdaterLightHaptic(void) {
-    if (@available(iOS 10.0, *)) {
-        UIImpactFeedbackGenerator *gen = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
-        [gen prepare];
-        [gen impactOccurred];
-    }
+    UIImpactFeedbackGenerator *gen = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+    [gen prepare];
+    [gen impactOccurred];
 }
 void LCUpdaterNotifyHaptic(BOOL success) {
-    if (@available(iOS 10.0, *)) {
-        UINotificationFeedbackGenerator *gen = [[UINotificationFeedbackGenerator alloc] init];
-        [gen prepare];
-        [gen notificationOccurred:success ? UINotificationFeedbackTypeSuccess : UINotificationFeedbackTypeError];
-    }
+    UINotificationFeedbackGenerator *gen = [[UINotificationFeedbackGenerator alloc] init];
+    [gen prepare];
+    [gen notificationOccurred:success ? UINotificationFeedbackTypeSuccess : UINotificationFeedbackTypeError];
 }
 
 // Release notes often open with a bare language/section label
@@ -3923,8 +3859,6 @@ BOOL LCUpdaterNotesLineIsBareLabel(NSString *trimmed) {
 const CGFloat kActionPillWidth = 68.0;
 const CGFloat kActionPillHeight = 30.0;
 const CGFloat kActionPillRadius = 15.0;
-const CGFloat kTypeBadgeWidth = 54.0;
-const CGFloat kTypeBadgeHeight = 20.0;
 const CGFloat kCurrentBadgeWidth = 40.0;
 const CGFloat kCurrentBadgeHeight = 20.0;
 const CGFloat kAppIconSize = 48.0;
@@ -3932,7 +3866,6 @@ const CGFloat kCellMargin = 16.0;
 const CGFloat kCellPaddingY = 12.0;
 // 1.5.0: tighter vertical padding for app rows (LCUpdaterAppCell only);
 // other cells keep kCellPaddingY.
-const CGFloat kAppCellPaddingY = 10.0;
 const CGFloat kIconTextGap = 12.0;
 const CGFloat kTextButtonGap = 10.0;
 NSString * const LCUpdaterSourcesDidChangeNotification = @"LCUpdaterSourcesDidChange";
@@ -5957,18 +5890,6 @@ static UIColor *LCTypeBadgeTint(BOOL github) {
         }];
     }
     return [UIColor systemIndigoColor];
-}
-
-void LCStyleTypeBadge(UILabel *badge, BOOL github) {
-    badge.text = github ? @"GitHub" : @"JSON";
-    badge.font = LCScaledFont(11, UIFontWeightSemibold);
-    badge.textAlignment = NSTextAlignmentCenter;
-    badge.adjustsFontForContentSizeCategory = YES;
-    badge.layer.cornerRadius = 6.0;
-    badge.clipsToBounds = YES;
-    UIColor *tint = LCTypeBadgeTint(github);
-    badge.textColor = tint;
-    badge.backgroundColor = [tint colorWithAlphaComponent:0.14];
 }
 
 void LCStyleCurrentBadge(UILabel *badge) {

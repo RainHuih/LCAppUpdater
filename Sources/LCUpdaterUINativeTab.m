@@ -7655,11 +7655,9 @@ static void *LCUpdaterPluginTabsKVOContext =
     // bar controller so all tabs move together.
     tabs.additionalSafeAreaInsets = UIEdgeInsetsMake(16.0, 0, 0, 0);
     tabs.modalPresentationStyle = UIModalPresentationPageSheet;
-    if (@available(iOS 15.0, *)) {
-        if (tabs.sheetPresentationController) {
-            tabs.sheetPresentationController.detents = @[UISheetPresentationControllerDetent.largeDetent];
-            tabs.sheetPresentationController.prefersGrabberVisible = YES;
-        }
+    if (tabs.sheetPresentationController) {
+        tabs.sheetPresentationController.detents = @[UISheetPresentationControllerDetent.largeDetent];
+        tabs.sheetPresentationController.prefersGrabberVisible = YES;
     }
     LCUpdaterDismissKeyboardForPresentation(host);
     [host presentViewController:tabs animated:YES completion:^{
@@ -7694,11 +7692,9 @@ static void *LCUpdaterPluginTabsKVOContext =
     LCUpdaterOnboardingViewController *onboarding =
         [[LCUpdaterOnboardingViewController alloc] init];
     onboarding.modalPresentationStyle = UIModalPresentationPageSheet;
-    if (@available(iOS 15.0, *)) {
-        onboarding.sheetPresentationController.detents =
-            @[UISheetPresentationControllerDetent.largeDetent];
-        onboarding.sheetPresentationController.prefersGrabberVisible = YES;
-    }
+    onboarding.sheetPresentationController.detents =
+        @[UISheetPresentationControllerDetent.largeDetent];
+    onboarding.sheetPresentationController.prefersGrabberVisible = YES;
     __weak UIViewController *weakTabs = tabs;
     onboarding.onFinish = ^(BOOL goToSources) {
         if (goToSources) {

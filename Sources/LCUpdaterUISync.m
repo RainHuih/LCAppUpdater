@@ -515,9 +515,7 @@ typedef NS_ENUM(NSInteger, LCSyncPasswordMode) {
     self.tableView.estimatedRowHeight = 56;
     self.tableView.keyboardDismissMode =
         UIScrollViewKeyboardDismissModeOnDrag;
-    if (@available(iOS 15.0, *)) {
-        self.tableView.sectionHeaderTopPadding = 2;
-    }
+    self.tableView.sectionHeaderTopPadding = 2;
     LCApplyCardSectionInset(self.tableView);
 }
 
@@ -995,9 +993,7 @@ static NSNumber *LCSyncCount(NSDictionary *counts,
     self.tableView.estimatedRowHeight = 56;
     self.tableView.keyboardDismissMode =
         UIScrollViewKeyboardDismissModeOnDrag;
-    if (@available(iOS 15.0, *)) {
-        self.tableView.sectionHeaderTopPadding = 2;
-    }
+    self.tableView.sectionHeaderTopPadding = 2;
     LCApplyCardSectionInset(self.tableView);
 }
 

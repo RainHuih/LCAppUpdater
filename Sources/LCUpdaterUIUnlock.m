@@ -274,19 +274,17 @@
                            constant:-12];
     }
     _buttonsBottom.active = YES;
-    if (@available(iOS 15.0, *)) {
-        _buttonsKeyboardBottom = [buttons.bottomAnchor
-            constraintEqualToAnchor:
-                self.view.keyboardLayoutGuide.topAnchor
-                           constant:-12];
+    _buttonsKeyboardBottom = [buttons.bottomAnchor
+        constraintEqualToAnchor:
+            self.view.keyboardLayoutGuide.topAnchor
+                       constant:-12];
     _buttonsKeyboardBottom.priority =
         UILayoutPriorityRequired - 1;
-        [[NSNotificationCenter defaultCenter]
-            addObserver:self
-               selector:@selector(keyboardFrameChanged:)
-                   name:UIKeyboardWillChangeFrameNotification
-                 object:nil];
-    }
+    [[NSNotificationCenter defaultCenter]
+        addObserver:self
+           selector:@selector(keyboardFrameChanged:)
+               name:UIKeyboardWillChangeFrameNotification
+             object:nil];
     [self fieldChanged];
 }
 - (void)dealloc {

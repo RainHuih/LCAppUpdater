@@ -504,15 +504,6 @@ NSString *LCUpdaterSourceKeyForStatus(LCSourceStatus *status) {
 // falling back to the configuration's default font. Route the font
 // through the configuration's text-attributes transformer instead.
 // Fixed 13pt semibold, single line.
-void LCApplyBrowseButtonFont(UIButtonConfiguration *config) {
-    config.titleTextAttributesTransformer =
-        ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *attributes) {
-            NSMutableDictionary<NSAttributedStringKey, id> *updated = [attributes mutableCopy];
-            updated[NSFontAttributeName] = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
-            return updated;
-        };
-}
-
 static NSString *LCUpdaterBrowseEntryStableKey(LCSourceApp *app) {
     if (!app) {
         return @"";
@@ -1357,10 +1348,8 @@ static NSUInteger LCUpdaterBrowseKeysHash(
         ![previousTraitCollection.preferredContentSizeCategory
             isEqualToString:self.traitCollection.preferredContentSizeCategory];
     BOOL boldChanged = NO;
-    if (@available(iOS 13.0, *)) {
-        boldChanged = previousTraitCollection.legibilityWeight !=
-            self.traitCollection.legibilityWeight;
-    }
+    boldChanged = previousTraitCollection.legibilityWeight !=
+        self.traitCollection.legibilityWeight;
     if (categoryChanged || boldChanged) {
         [self handleMetricsChange];
     }
@@ -2993,10 +2982,8 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     NSString *query = LCUpdaterNormalizeBrowseQuery(_searchBar.text);
     NSString *metricsKey =
         self.traitCollection.preferredContentSizeCategory ?: @"";
-    if (@available(iOS 13.0, *)) {
-        metricsKey = [metricsKey stringByAppendingFormat:@"|%ld",
-            (long)self.traitCollection.legibilityWeight];
-    }
+    metricsKey = [metricsKey stringByAppendingFormat:@"|%ld",
+        (long)self.traitCollection.legibilityWeight];
     // Content-key header inputs beyond metrics: state
     // generation (bindings / ignored / aliases / unlock
     // state drive resolution + action title with identical
@@ -5276,16 +5263,14 @@ void LCUpdaterPresentAddSource(UIViewController *host) {
     nav.modalPresentationStyle = UIModalPresentationPageSheet;
     nav.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
     nav.view.opaque = YES;
-    if (@available(iOS 15.0, *)) {
-        UISheetPresentationController *sheet = nav.sheetPresentationController;
-        // Medium first: large-first left a big empty area
-        // under the form (Hui 2026-12-28); large stays
-        // reachable by dragging for the recommended list.
-        sheet.detents = @[UISheetPresentationControllerDetent.mediumDetent,
-                          UISheetPresentationControllerDetent.largeDetent];
-        sheet.prefersGrabberVisible = YES;
-        sheet.preferredCornerRadius = 28;
-    }
+    UISheetPresentationController *sheet = nav.sheetPresentationController;
+    // Medium first: large-first left a big empty area
+    // under the form (Hui 2026-12-28); large stays
+    // reachable by dragging for the recommended list.
+    sheet.detents = @[UISheetPresentationControllerDetent.mediumDetent,
+                      UISheetPresentationControllerDetent.largeDetent];
+    sheet.prefersGrabberVisible = YES;
+    sheet.preferredCornerRadius = 28;
     LCUpdaterPresentFromHost(host, nav);
     });
 }

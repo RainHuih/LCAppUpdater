@@ -49,10 +49,4 @@ static inline NSNumber * _Nullable LCUpdaterStorageNumber(id<LCUpdaterPreference
 static inline NSArray * _Nullable LCUpdaterStorageArray(id<LCUpdaterPreferenceStorage> _Nullable s, NSString *k) {
     return LCUpdaterTypedArray([s objectForKey:k]);
 }
-static inline NSDictionary * _Nullable LCUpdaterStorageDictionary(id<LCUpdaterPreferenceStorage> _Nullable s, NSString *k) {
-    return LCUpdaterTypedDictionary([s objectForKey:k]);
-}
-static inline NSDate * _Nullable LCUpdaterStorageDate(id<LCUpdaterPreferenceStorage> _Nullable s, NSString *k) {
-    return LCUpdaterTypedDate([s objectForKey:k]);
-}
 NS_ASSUME_NONNULL_END

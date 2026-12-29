@@ -1991,20 +1991,6 @@ static NSString * const LCUpdaterTweakDebMembersDefaultsKey =
     return name.length ? name : nil;
 }
 
-- (NSDictionary<NSString *, NSString *> *)debMemberNamesSnapshot {
-    NSMutableDictionary<NSString *, NSString *> *snapshot =
-        [NSMutableDictionary dictionary];
-    NSDictionary *all = [self mutableDebMemberNames];
-    for (id key in all) {
-        NSString *name = [key isKindOfClass:[NSString class]]
-            ? LCSafeString(all[key]) : nil;
-        if (name.length) {
-            snapshot[(NSString *)key] = name;
-        }
-    }
-    return [snapshot copy];
-}
-
 - (void)noteDebMemberName:(NSString *)memberName
         forRelativePath:(NSString *)relativePath {
     if (!memberName.length || !relativePath.length ||

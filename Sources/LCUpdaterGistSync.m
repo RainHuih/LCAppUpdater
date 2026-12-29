@@ -416,7 +416,6 @@ static NSUInteger LCLiveEntryCount(NSArray<NSDictionary *> *entries) {
 @property (nonatomic, strong, nullable) NSData *data;
 @property (nonatomic, assign) NSInteger status;
 @property (nonatomic, copy, nullable) NSString *etag;
-@property (nonatomic, copy, nullable) NSString *linkHeader;
 /// X-OAuth-Scopes response header (classic PATs only; fine-grained
 /// tokens omit it, in which case this stays nil).
 @property (nonatomic, copy, nullable) NSString *oauthScopes;
@@ -4575,7 +4574,6 @@ didCompleteWithError:(NSError *_Nullable)error {
         delegate.response.statusCode, delegate.error != nil,
         delegate.tooLarge);
     result.etag = [delegate.response valueForHTTPHeaderField:@"ETag"];
-    result.linkHeader = [delegate.response valueForHTTPHeaderField:@"Link"];
     result.oauthScopes =
         [delegate.response valueForHTTPHeaderField:@"X-OAuth-Scopes"];
     if (delegate.tooLarge) {
@@ -5447,15 +5445,6 @@ didCompleteWithError:(NSError *_Nullable)error {
 /// probe is NOT success: it cannot distinguish "already
 /// gone" from "wrong account / missing scope", and a public
 /// copy fetched by id proves nothing about ownership.
-- (BOOL)deleteGist:(NSString *)gistId
-                      token:(NSString *)token
-                    message:(NSString *_Nullable *_Nullable)message {
-    return [self deleteVerifiedGistId:gistId
-                                token:token
-                          listedProof:NO
-                              message:message];
-}
-
 #pragma mark Envelope encode / decode
 
 /// Too-large message naming the largest entry kinds, so the
