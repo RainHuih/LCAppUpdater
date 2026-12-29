@@ -418,7 +418,7 @@ int main(void) {
                   @"Plain HTTP is only allowed for local "
                   @"network addresses.") &&
               ContainsLiteral(localizationLiteral,
-                  @"公网插件源必须使用 HTTPS"),
+                  @"LCUpdaterChineseStringsBlob"),
               "public-http refusal is localized");
 
         // --- Every entry refuses public http ------------------

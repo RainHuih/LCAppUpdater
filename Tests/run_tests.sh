@@ -115,6 +115,7 @@ run_one() {
     "-framework CoreGraphics") set -- -framework Foundation -framework CoreGraphics "$@" ;;
     "-framework Security") set -- -framework Foundation -framework Security "$@" ;;
     "-lz") set -- -framework Foundation -lz "$@" ;;
+    "-framework Security -lz") set -- -framework Foundation -framework Security -lz "$@" ;;
     *) echo "unknown test flags: $flags" >>"$log"; echo 1 >"$TMP/$name.status"; return ;;
   esac
   sanitized=0
@@ -243,14 +244,14 @@ run_test LCUpdaterTabCapsulePolicy "" Sources/LCUpdaterTabCapsulePolicy.m Tests/
 run_test LCUpdaterHitPolicy "-framework CoreGraphics" Sources/LCUpdaterHitPolicy.m Tests/LCUpdaterHitPolicyTests.m
 run_test LCUpdaterCollapsePolicy "-framework CoreGraphics" Sources/LCUpdaterCollapsePolicy.m Tests/LCUpdaterCollapsePolicyTests.m
 run_test LCUpdaterBatchPolicy "" Sources/LCUpdaterVersionOrder.m Sources/LCUpdaterBatchPolicy.m Tests/LCUpdaterBatchPolicyTests.m
-run_test LCUpdaterSourceDecode "" Sources/LCUpdaterSourceDecode.m Sources/LCUpdaterBundledKeystream.m Sources/LCUpdaterLocalization.m Tests/LCUpdaterSourceDecodeTests.m
+run_test LCUpdaterSourceDecode "-lz" Sources/LCUpdaterSourceDecode.m Sources/LCUpdaterBundledKeystream.m Sources/LCUpdaterLocalization.m Tests/LCUpdaterSourceDecodeTests.m
 run_test LCUpdaterAutoCheckPolicy "" Sources/LCUpdaterAutoCheckPolicy.m Tests/LCUpdaterAutoCheckPolicyTests.m
 run_test LCUpdaterGitHubSearchPolicy "" Sources/LCUpdaterGitHubSearchPolicy.m Tests/LCUpdaterGitHubSearchPolicyTests.m
-run_test LCUpdaterTranslation "-framework Security" Sources/LCUpdaterTranslation.m Sources/LCUpdaterLocalization.m Tests/LCUpdaterLogStub.m Tests/LCUpdaterTranslationTests.m
+run_test LCUpdaterTranslation "-framework Security -lz" Sources/LCUpdaterTranslation.m Sources/LCUpdaterLocalization.m Tests/LCUpdaterLogStub.m Tests/LCUpdaterTranslationTests.m
 run_test LCUpdaterUnlockPolicy "" Sources/LCUpdaterUnlockPolicy.m Tests/LCUpdaterUnlockPolicyTests.m
 run_test LCUpdaterSpeedIPAInfo "-lz" Sources/LCUpdaterDownloadSpeedPolicy.m Sources/LCUpdaterVersionOrder.m Sources/LCUpdaterIPAInfo.m Tests/LCUpdaterSpeedIPAInfoTests.m
 run_test LCUpdaterRepoImportPolicy "" Sources/LCUpdaterRepoImportPolicy.m Tests/LCUpdaterRepoImportPolicyTests.m
-run_test LCUpdaterLocalization "" Sources/LCUpdaterLocalization.m Tests/LCUpdaterLocalizationTests.m
+run_test LCUpdaterLocalization "-lz" Sources/LCUpdaterLocalization.m Tests/LCUpdaterLocalizationTests.m
 run_test LCUpdaterFallbackPolicy "" Sources/LCUpdaterFallbackPolicy.m Tests/LCUpdaterFallbackPolicyTests.m
 run_test LCUpdaterRollbackPolicy "" Sources/LCUpdaterVersionOrder.m Sources/LCUpdaterArchivePolicy.m Sources/LCUpdaterRollbackPolicy.m Tests/LCUpdaterRollbackPolicyTests.m
 run_test LCUpdaterChangelogHighlightPolicy "" Sources/LCUpdaterChangelogHighlightPolicy.m Tests/LCUpdaterChangelogHighlightPolicyTests.m

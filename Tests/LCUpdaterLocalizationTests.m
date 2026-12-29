@@ -94,6 +94,11 @@ int main(void) {
                @"似乎已断开与互联网的连接。"], "offline Chinese");
         CHECK([[LCUpdaterUILocale() localeIdentifier] hasPrefix:@"zh"],
               "Chinese locale");
+        CHECK([LCLocalized(@"Public tweak sources must use HTTPS. "
+                             "Plain HTTP is only allowed for local "
+                             "network addresses.")
+                  hasPrefix:@"公网插件源必须使用 HTTPS"],
+              "public-http refusal Chinese");
         // Sync purge/duplicate warnings render in Chinese, not
         // as untranslated English keys.
         CHECK([LCLocalized(@"The purged cloud copy is in use, but an older cloud copy could not be deleted and may still contain the translation API keys you removed. Delete the older LCAppUpdater sync Gist in GitHub; Cloud Sync will keep retrying the deletion.")
