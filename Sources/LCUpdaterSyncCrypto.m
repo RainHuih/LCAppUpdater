@@ -248,211 +248,120 @@ static NSData *_Nullable LCCrypt(CCOperation operation, NSData *key, NSData *iv,
 static NSSet<NSString *> *LCCommonPasswords(void) {
     // Embedded blocklist of widely used passwords (lowercase).
     // Exact/variant matching only; this is a floor, not a strength proof.
-    return [NSSet setWithArray:@[
-        @"123456", @"123456789", @"12345678", @"12345", @"1234567", @"1234567890",
-        @"111111", @"123123", @"1234", @"password", @"password1", @"password123",
-        @"qwerty", @"qwerty123", @"qwertyuiop", @"abc123", @"abcd1234", @"1q2w3e4r",
-        @"1q2w3e", @"qazwsx", @"zxcvbnm", @"asdfghjkl", @"iloveyou", @"monkey",
-        @"dragon", @"football", @"baseball", @"sunshine", @"master", @"shadow",
-        @"superman", @"batman", @"michael", @"jennifer", @"jordan", @"hunter",
-        @"charlie", @"thomas", @"daniel", @"jessica", @"pepper", @"123456a",
-        @"a123456", @"aa123456", @"admin", @"admin123", @"administrator", @"root",
-        @"welcome", @"welcome1", @"welcome123", @"login", @"passw0rd", @"p@ssw0rd",
-        @"letmein", @"princess", @"solo", @"starwars", @"freedom", @"whatever",
-        @"trustno1", @"killer", @"computer", @"internet", @"samsung", @"korean",
-        @"naruto", @"lol123", @"password1234", @"changeme", @"secret", @"secret123",
-        @"default", @"guest", @"user", @"test", @"test123", @"demo", @"abcd",
-        @"aaaaaa", @"000000", @"654321", @"987654321", @"87654321", @"112233",
-        @"121212", @"123321", @"666666", @"7777777", @"88888888", @"999999",
-        @"woaini", @"woaini1314", @"5201314", @"1314520", @"q123456", @"qq123456",
-        @"a12345", @"123qwe", @"qwe123", @"qweasd", @"asdf1234", @"zxcv1234",
-        @"maggie", @"ginger", @"marlboro", @"diamond", @"golden", @"silver",
-        @"bronze", @"happy", @"happy123", @"summer", @"winter", @"spring",
-        @"autumn", @"flower", @"purple", @"orange", @"banana", @"apple123",
-        @"soccer", @"hockey", @"tennis", @"guitar", @"piano123", @"music123",
-        @"hello123", @"hello", @"world123", @"google", @"facebook", @"twitter",
-        @"instagram", @"youtube", @"apple", @"samsung123", @"iphone", @"android",
-        @"pokemon", @"minecraft", @"fortnite", @"roblox", @"naruto123", @"lol",
-        @"love123", @"lovely", @"angel", @"angela", @"baby123", @"sweetie",
-        @"qwerty12345", @"zxcvbn", @"asdf", @"qazwsxedc", @"123qweasd",
-        @"a1234567", @"abc1234", @"abcd12345", @"aaa111", @"111222",
-        @"11223344", @"12344321", @"102030", @"1122334455", @"123654",
-        @"147258", @"159753", @"123789", @"456789", @"789456", @"741852",
-        @"963852", @"520520", @"131313", @"12121212", @"12341234",
-        @"password2", @"password12", @"pass123", @"pass1234", @"passw0rd1",
-        @"p@ssword", @"p@ssw0rd123", @"changeme123", @"welcome1234",
-        @"admin1234", @"administrator1", @"root123", @"toor", @"guest123",
-        @"user123", @"test1234", @"demo123", @"sample", @"example",
-        @"secret1", @"secret12", @"mysecret", @"topsecret", @"s3cret",
-        @"letmein123", @"open123", @"sesame", @"opensesame", @"magic",
-        @"dragon123", @"monkey123", @"tiger", @"tiger123", @"lion",
-        @"bear", @"wolf", @"eagle", @"falcon", @"shark", @"snake",
-        @"panther", @"jaguar", @"cobra", @"viper", @"phoenix", @"wizard",
-        @"warrior", @"knight", @"hunter123", @"killer123", @"ghost",
-        @"shadow123", @"darkness", @"midnight", @"sunshine123", @"rainbow",
-        @"butterfly", @"flower123", @"rose", @"tulip", @"daisy", @"lily",
-        @"jasmine", @"violet", @"purple123", @"pink", @"blue123", @"green",
-        @"yellow", @"black", @"white", @"golden123", @"silver123",
-        @"diamond123", @"crystal", @"emerald", @"ruby", @"sapphire",
-        @"football123", @"baseball123", @"basketball", @"hockey123",
-        @"tennis123", @"golf", @"golf123", @"fishing", @"hunting",
-        @"racing", @"nascar", @"yankees", @"lakers", @"cowboys",
-        @"patriots", @"steelers", @"packers", @"broncos", @"raiders",
-        @"superman123", @"batman123", @"spiderman", @"ironman", @"hulk",
-        @"thor", @"avengers", @"starwars123", @"jedi", @"vader", @"yoda",
-        @"harrypotter", @"hogwarts", @"gandalf", @"frodo", @"matrix",
-        @"terminator", @"robocop", @"predator", @"alien", @"avatar",
-        @"michael123", @"jennifer123", @"jessica123", @"ashley", @"amanda",
-        @"nicole", @"michelle", @"kimberly", @"elizabeth", @"rebecca",
-        @"samantha", @"stephanie", @"christina", @"danielle", @"rachel",
-        @"lauren", @"megan", @"brittany", @"amber", @"crystal123",
-        @"andrew", @"joshua", @"matthew", @"nicholas", @"jonathan",
-        @"christopher", @"anthony", @"william", @"richard", @"charles",
-        @"joseph", @"thomas123", @"donald", @"george", @"kenneth",
-        @"steven", @"edward", @"brian", @"ronald", @"kevin", @"jason",
-        @"jeffrey", @"ryan", @"jacob", @"gary", @"eric", @"stephen",
-        @"jonathan123", @"larry", @"justin", @"scott", @"brandon",
-        @"benjamin", @"samuel", @"gregory", @"alexander", @"patrick",
-        @"frank", @"raymond", @"jack", @"dennis", @"jerry", @"tyler",
-        @"aaron", @"jose", @"adam", @"nathan", @"henry", @"douglas",
-        @"zachary", @"kyle", @"noah", @"ethan", @"jeremy", @"walter",
-        @"christian", @"keith", @"roger", @"terry", @"austin", @"sean",
-        @"gerald", @"carl", @"harold", @"jordan123", @"bryan", @"billy",
-        @"bruce", @"gabriel", @"logan", @"alan", @"juan", @"albert",
-        @"willie", @"philip", @"arthur", @"lawrence", @"dylan", @"jesse",
-        @"jordan23", @"mickey", @"minnie", @"donald123", @"goofy",
-        @"scooby", @"pokemon123", @"pikachu", @"charizard", @"mario",
-        @"luigi", @"zelda", @"sonic", @"minecraft123", @"fortnite123",
-        @"roblox123", @"gamer", @"gaming", @"player", @"winner",
-        @"champion", @"legend", @"master123", @"king", @"queen",
-        @"prince", @"princess123", @"royal", @"crown", @"throne",
-        @"computer123", @"internet123", @"google123", @"yahoo", @"hotmail",
-        @"gmail", @"outlook", @"facebook123", @"twitter123", @"instagram123",
-        @"youtube123", @"netflix", @"spotify", @"amazon", @"microsoft",
-        @"apple1234", @"iphone123", @"android123", @"samsung1234",
-        @"huawei", @"xiaomi", @"oppo", @"vivo", @"lenovo", @"dell",
-        @"summer123", @"winter123", @"spring123", @"autumn123", @"fall",
-        @"january", @"february", @"march", @"april", @"may123", @"june",
-        @"july", @"august", @"september", @"october", @"november",
-        @"december", @"monday", @"tuesday", @"wednesday", @"thursday",
-        @"friday", @"saturday", @"sunday", @"happy1234", @"smile",
-        @"smiley", @"laugh", @"funny", @"crazy", @"cool123", @"awesome",
-        @"amazing", @"beautiful", @"pretty", @"sexy", @"hot123", @"love",
-        @"loveme", @"iloveyou123", @"sweet", @"sweet123", @"honey",
-        @"darling", @"baby", @"babygirl", @"cutie", @"angel123",
-        @"devil", @"demon", @"hell", @"heaven", @"god123", @"jesus",
-        @"christ", @"bible", @"church", @"faith", @"hope", @"grace",
-        @"mercy", @"blessed", @"spirit", @"soul", @"heart", @"forever",
-        @"always", @"never", @"dream", @"dreamer", @"wish", @"star",
-        @"moon", @"sun123", @"earth", @"mars", @"venus", @"jupiter",
-        @"galaxy", @"cosmos", @"universe", @"planet", @"ocean", @"sea",
-        @"river", @"lake", @"mountain", @"forest", @"island", @"beach",
-        @"sunset", @"sunrise", @"thunder", @"lightning", @"storm",
-        @"rain123", @"snow", @"snow123", @"fire123", @"flame", @"blaze",
-        @"inferno", @"phoenix123", @"dragonfly", @"firefly", @"butter",
-        @"chocolate", @"coffee", @"coffee123", @"tea123", @"beer",
-        @"wine", @"whiskey", @"vodka", @"pizza", @"burger", @"cookie",
-        @"candy", @"sugar", @"honey123", @"peanut", @"banana123",
-        @"orange123", @"strawberry", @"cherry", @"peach", @"mango",
-        @"lemon", @"melon", @"grape", @"kiwi", @"panda", @"koala",
-        @"tiger1234", @"elephant", @"giraffe", @"zebra", @"horse",
-        @"dog123", @"cat123", @"puppy", @"kitty", @"rabbit", @"bunny",
-        @"turtle", @"fish123", @"shark123", @"whale", @"dolphin",
-        @"penguin", @"owl123", @"fox123", @"deer", @"moose", @"buffalo",
-        @"woaini123", @"5201314520", @"1314521", @"5211314", @"7758258",
-        @"123456789a", @"a123456789", @"aa123123", @"abc123456",
-        @"q1234567", @"qq123123", @"woaini520", @"xiaomi123", @"huawei123",
-        @"taobao", @"weixin", @"alipay", @"baidu", @"tencent", @"wang123",
-        @"li123456", @"zhang123", @"liu123", @"chen123", @"yang123",
-        @"huang123", @"zhou123", @"wu123456", @"xu123456", @"sun123456",
-        @"london", @"paris", @"tokyo", @"berlin", @"madrid", @"rome",
-        @"vienna", @"prague", @"warsaw", @"budapest", @"athens", @"dublin",
-        @"lisbon", @"oslo", @"stockholm", @"helsinki", @"copenhagen",
-        @"amsterdam", @"brussels", @"zurich", @"geneva", @"munich",
-        @"hamburg", @"cologne", @"frankfurt", @"stuttgart", @"dresden",
-        @"leipzig", @"hannover", @"bremen", @"dortmund", @"essen",
-        @"newyork", @"losangeles", @"chicago", @"houston", @"phoenix",
-        @"dallas", @"austin", @"seattle", @"denver", @"boston", @"miami",
-        @"atlanta", @"detroit", @"portland", @"lasvegas", @"memphis",
-        @"nashville", @"baltimore", @"milwaukee", @"albuquerque", @"tucson",
-        @"fresno", @"sacramento", @"kansas", @"omaha", @"tulsa", @"arlington",
-        @"cleveland", @"wichita", @"bakersfield", @"tampa", @"aurora",
-        @"anaheim", @"riverside", @"stockton", @"lexington", @"henderson",
-        @"beijing", @"shanghai", @"guangzhou", @"shenzhen", @"chengdu",
-        @"hangzhou", @"wuhan", @"xian", @"nanjing", @"tianjin", @"chongqing",
-        @"suzhou", @"changsha", @"zhengzhou", @"dongguan", @"qingdao",
-        @"shenyang", @"ningbo", @"kunming", @"dalian", @"xiamen", @"hefei",
-        @"foshan", @"fuzhou", @"harbin", @"jinan", @"wenzhou", @"changchun",
-        @"shijiazhuang", @"taiyuan", @"nanchang", @"guiyang", @"nanning",
-        @"lanzhou", @"haikou", @"yinchuan", @"xining", @"hohhot", @"lhasa",
-        @"urumqi", @"hongkong", @"taipei", @"macau", @"singapore", @"bangkok",
-        @"jakarta", @"manila", @"hanoi", @"kualalumpur", @"seoul", @"osaka",
-        @"kyoto", @"nagoya", @"yokohama", @"kobe", @"fukuoka", @"sapporo",
-        @"mumbai", @"delhi", @"bangalore", @"chennai", @"kolkata", @"hyderabad",
-        @"pune", @"ahmedabad", @"jaipur", @"lucknow", @"kanpur", @"nagpur",
-        @"indore", @"bhopal", @"patna", @"vadodara", @"ghaziabad", @"ludhiana",
-        @"agra", @"nashik", @"faridabad", @"meerut", @"rajkot", @"kalyan",
-        @"vasai", @"varanasi", @"srinagar", @"aurangabad", @"dhanbad",
-        @"amritsar", @"allahabad", @"ranchi", @"howrah", @"coimbatore",
-        @"jabalpur", @"gwalior", @"vijayawada", @"jodhpur", @"madurai",
-        @"raipur", @"kota", @"guwahati", @"chandigarh", @"solapur", @"hubli",
-        @"mysore", @"tiruchirappalli", @"bareilly", @"aligarh", @"tiruppur",
-        @"gurgaon", @"moradabad", @"jalandhar", @"bhubaneswar", @"salem",
-        @"mira", @"warangal", @"thiruvananthapuram", @"guntur", @"bhiwandi",
-        @"saharanpur", @"gorakhpur", @"bikaner", @"amravati", @"noida",
-        @"jamshedpur", @"bhilai", @"cuttack", @"firozabad", @"kochi",
-        @"nellore", @"bhavnagar", @"dehradun", @"durgapur", @"asansol",
-        @"rourkela", @"nanded", @"kolhapur", @"ajmer", @"akola", @"gulbarga",
-        @"jamnagar", @"ujjain", @"loni", @"siliguri", @"jhansi", @"ulhasnagar",
-        @"jammu", @"sangli", @"mangalore", @"erode", @"belgaum", @"ambattur",
-        @"tirunelveli", @"malegaon", @"gaya", @"jalgaon", @"udaipur",
-        @"maheshtala", @"durg", @"kozhikode", @"akola123", @"kurnool",
-        @"rajahmundry", @"bokaro", @"south", @"north", @"east", @"west",
-        @"central", @"upper", @"lower", @"great", @"little", @"big123",
-        @"small", @"large", @"huge", @"tiny", @"giant", @"mega", @"super",
-        @"ultra", @"hyper", @"turbo", @"power", @"force", @"energy",
-        @"electric", @"thunder123", @"lightning123", @"storm123", @"rain",
-        @"snowball", @"iceberg", @"glacier", @"volcano", @"earthquake",
-        @"tsunami", @"hurricane", @"tornado", @"cyclone", @"typhoon",
-        @"monsoon", @"avalanche", @"wildfire", @"flood", @"drought",
-        @"desert", @"jungle", @"savanna", @"tundra", @"glacier123",
-        @"canyon", @"cliff", @"valley", @"plateau", @"peninsula", @"harbor",
-        @"lagoon", @"waterfall", @"glacierbay", @"meadow", @"prairie",
-        @"woodland", @"rainforest", @"wetland", @"marsh", @"swamp", @"bog",
-        @"oasis", @"dune", @"reef", @"atoll", @"fjord", @"glade", @"grove",
-        @"orchard", @"vineyard", @"garden", @"park123", @"plaza", @"square",
-        @"avenue", @"boulevard", @"street", @"road123", @"bridge", @"tunnel",
-        @"tower", @"castle", @"palace", @"temple", @"church123", @"mosque",
-        @"synagogue", @"cathedral", @"chapel", @"monastery", @"abbey",
-        @"fortress", @"citadel", @"bastion", @"stronghold", @"keep123",
-        @"dungeon", @"labyrinth", @"maze123", @"puzzle", @"riddle", @"enigma",
-        @"mystery", @"secret1234", @"hidden", @"lost123", @"found123",
-        @"treasure", @"gold123", @"silver1234", @"bronze123", @"copper",
-        @"iron123", @"steel", @"titanium", @"platinum", @"diamond1234",
-        @"emerald123", @"ruby123", @"sapphire123", @"topaz", @"opal",
-        @"pearl", @"jade", @"amber123", @"coral", @"ivory", @"ebony",
-        @"mahogany", @"teak", @"cedar", @"pine123", @"oak123", @"maple",
-        @"birch", @"willow", @"elm123", @"ash123", @"beech", @"chestnut",
-        @"walnut", @"hazel", @"alder", @"poplar", @"sycamore", @"magnolia",
-        @"dogwood", @"redwood", @"sequoia", @"juniper", @"cypress", @"fir123",
-        @"spruce", @"hemlock", @"larch", @"yew123", @"holly", @"mistletoe",
-        @"ivy123", @"fern123", @"moss123", @"lichen", @"algae", @"kelp",
-        @"bamboo", @"palm123", @"cactus", @"agave", @"aloe123", @"yucca",
-        @"joshua123", @"saguaro", @"ocotillo", @"mesquite", @"creosote",
-        @"sagebrush", @"tumbleweed", @"wildflower", @"bluebonnet", @"poppy",
-        @"sunflower", @"daisy123", @"tulip123", @"rose123", @"lily123",
-        @"iris123", @"violet123", @"pansy", @"petunia", @"marigold",
-        @"zinnia", @"cosmos123", @"aster", @"dahlia", @"chrysanthemum",
-        @"hydrangea", @"azalea", @"rhododendron", @"camellia", @"gardenia",
-        @"jasmine123", @"lilac", @"lavender", @"rosemary", @"thyme",
-        @"basil123", @"oregano", @"parsley", @"cilantro", @"dill123",
-        @"mint123", @"sage123", @"tarragon", @"chive", @"fennel", @"anise",
-        @"caraway", @"cumin", @"coriander", @"turmeric", @"ginger123",
-        @"cinnamon", @"nutmeg", @"clove", @"cardamom", @"saffron", @"vanilla",
-        @"cocoa123", @"coffee1234", @"espresso", @"latte", @"cappuccino",
-        @"mocha", @"macchiato", @"americano", @"cortado", @"flatwhite",
-        @"affogato", @"ristretto", @"lungo", @"doppio", @"conpanna",
-    ]];
+    // Packed as one newline-delimited C string (split once):
+    // the @[...] literal form cost ~50 KB of CFString structs
+    // and array-init code for the same 1111 entries.
+    static NSSet<NSString *> *cached;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        static const char packed[] =
+        "123456\n123456789\n12345678\n12345\n1234567\n1234567890\n111111\n123123\n1234\npassword\npassword1\n"
+        "password123\nqwerty\nqwerty123\nqwertyuiop\nabc123\nabcd1234\n1q2w3e4r\n1q2w3e\nqazwsx\nzxcvbnm\n"
+        "asdfghjkl\niloveyou\nmonkey\ndragon\nfootball\nbaseball\nsunshine\nmaster\nshadow\nsuperman\n"
+        "batman\nmichael\njennifer\njordan\nhunter\ncharlie\nthomas\ndaniel\njessica\npepper\n123456a\n"
+        "a123456\naa123456\nadmin\nadmin123\nadministrator\nroot\nwelcome\nwelcome1\nwelcome123\nlogin\n"
+        "passw0rd\np@ssw0rd\nletmein\nprincess\nsolo\nstarwars\nfreedom\nwhatever\ntrustno1\nkiller\n"
+        "computer\ninternet\nsamsung\nkorean\nnaruto\nlol123\npassword1234\nchangeme\nsecret\nsecret123\n"
+        "default\nguest\nuser\ntest\ntest123\ndemo\nabcd\naaaaaa\n000000\n654321\n987654321\n87654321\n"
+        "112233\n121212\n123321\n666666\n7777777\n88888888\n999999\nwoaini\nwoaini1314\n5201314\n1314520\n"
+        "q123456\nqq123456\na12345\n123qwe\nqwe123\nqweasd\nasdf1234\nzxcv1234\nmaggie\nginger\nmarlboro\n"
+        "diamond\ngolden\nsilver\nbronze\nhappy\nhappy123\nsummer\nwinter\nspring\nautumn\nflower\npurple\n"
+        "orange\nbanana\napple123\nsoccer\nhockey\ntennis\nguitar\npiano123\nmusic123\nhello123\nhello\n"
+        "world123\ngoogle\nfacebook\ntwitter\ninstagram\nyoutube\napple\nsamsung123\niphone\nandroid\n"
+        "pokemon\nminecraft\nfortnite\nroblox\nnaruto123\nlol\nlove123\nlovely\nangel\nangela\nbaby123\n"
+        "sweetie\nqwerty12345\nzxcvbn\nasdf\nqazwsxedc\n123qweasd\na1234567\nabc1234\nabcd12345\naaa111\n"
+        "111222\n11223344\n12344321\n102030\n1122334455\n123654\n147258\n159753\n123789\n456789\n789456\n"
+        "741852\n963852\n520520\n131313\n12121212\n12341234\npassword2\npassword12\npass123\npass1234\n"
+        "passw0rd1\np@ssword\np@ssw0rd123\nchangeme123\nwelcome1234\nadmin1234\nadministrator1\nroot123\n"
+        "toor\nguest123\nuser123\ntest1234\ndemo123\nsample\nexample\nsecret1\nsecret12\nmysecret\n"
+        "topsecret\ns3cret\nletmein123\nopen123\nsesame\nopensesame\nmagic\ndragon123\nmonkey123\ntiger\n"
+        "tiger123\nlion\nbear\nwolf\neagle\nfalcon\nshark\nsnake\npanther\njaguar\ncobra\nviper\nphoenix\n"
+        "wizard\nwarrior\nknight\nhunter123\nkiller123\nghost\nshadow123\ndarkness\nmidnight\nsunshine123\n"
+        "rainbow\nbutterfly\nflower123\nrose\ntulip\ndaisy\nlily\njasmine\nviolet\npurple123\npink\nblue123\n"
+        "green\nyellow\nblack\nwhite\ngolden123\nsilver123\ndiamond123\ncrystal\nemerald\nruby\nsapphire\n"
+        "football123\nbaseball123\nbasketball\nhockey123\ntennis123\ngolf\ngolf123\nfishing\nhunting\n"
+        "racing\nnascar\nyankees\nlakers\ncowboys\npatriots\nsteelers\npackers\nbroncos\nraiders\n"
+        "superman123\nbatman123\nspiderman\nironman\nhulk\nthor\navengers\nstarwars123\njedi\nvader\nyoda\n"
+        "harrypotter\nhogwarts\ngandalf\nfrodo\nmatrix\nterminator\nrobocop\npredator\nalien\navatar\n"
+        "michael123\njennifer123\njessica123\nashley\namanda\nnicole\nmichelle\nkimberly\nelizabeth\n"
+        "rebecca\nsamantha\nstephanie\nchristina\ndanielle\nrachel\nlauren\nmegan\nbrittany\namber\n"
+        "crystal123\nandrew\njoshua\nmatthew\nnicholas\njonathan\nchristopher\nanthony\nwilliam\nrichard\n"
+        "charles\njoseph\nthomas123\ndonald\ngeorge\nkenneth\nsteven\nedward\nbrian\nronald\nkevin\njason\n"
+        "jeffrey\nryan\njacob\ngary\neric\nstephen\njonathan123\nlarry\njustin\nscott\nbrandon\nbenjamin\n"
+        "samuel\ngregory\nalexander\npatrick\nfrank\nraymond\njack\ndennis\njerry\ntyler\naaron\njose\nadam\n"
+        "nathan\nhenry\ndouglas\nzachary\nkyle\nnoah\nethan\njeremy\nwalter\nchristian\nkeith\nroger\nterry\n"
+        "austin\nsean\ngerald\ncarl\nharold\njordan123\nbryan\nbilly\nbruce\ngabriel\nlogan\nalan\njuan\n"
+        "albert\nwillie\nphilip\narthur\nlawrence\ndylan\njesse\njordan23\nmickey\nminnie\ndonald123\ngoofy\n"
+        "scooby\npokemon123\npikachu\ncharizard\nmario\nluigi\nzelda\nsonic\nminecraft123\nfortnite123\n"
+        "roblox123\ngamer\ngaming\nplayer\nwinner\nchampion\nlegend\nmaster123\nking\nqueen\nprince\n"
+        "princess123\nroyal\ncrown\nthrone\ncomputer123\ninternet123\ngoogle123\nyahoo\nhotmail\ngmail\n"
+        "outlook\nfacebook123\ntwitter123\ninstagram123\nyoutube123\nnetflix\nspotify\namazon\nmicrosoft\n"
+        "apple1234\niphone123\nandroid123\nsamsung1234\nhuawei\nxiaomi\noppo\nvivo\nlenovo\ndell\nsummer123\n"
+        "winter123\nspring123\nautumn123\nfall\njanuary\nfebruary\nmarch\napril\nmay123\njune\njuly\naugust\n"
+        "september\noctober\nnovember\ndecember\nmonday\ntuesday\nwednesday\nthursday\nfriday\nsaturday\n"
+        "sunday\nhappy1234\nsmile\nsmiley\nlaugh\nfunny\ncrazy\ncool123\nawesome\namazing\nbeautiful\n"
+        "pretty\nsexy\nhot123\nlove\nloveme\niloveyou123\nsweet\nsweet123\nhoney\ndarling\nbaby\nbabygirl\n"
+        "cutie\nangel123\ndevil\ndemon\nhell\nheaven\ngod123\njesus\nchrist\nbible\nchurch\nfaith\nhope\n"
+        "grace\nmercy\nblessed\nspirit\nsoul\nheart\nforever\nalways\nnever\ndream\ndreamer\nwish\nstar\n"
+        "moon\nsun123\nearth\nmars\nvenus\njupiter\ngalaxy\ncosmos\nuniverse\nplanet\nocean\nsea\nriver\n"
+        "lake\nmountain\nforest\nisland\nbeach\nsunset\nsunrise\nthunder\nlightning\nstorm\nrain123\nsnow\n"
+        "snow123\nfire123\nflame\nblaze\ninferno\nphoenix123\ndragonfly\nfirefly\nbutter\nchocolate\ncoffee\n"
+        "coffee123\ntea123\nbeer\nwine\nwhiskey\nvodka\npizza\nburger\ncookie\ncandy\nsugar\nhoney123\n"
+        "peanut\nbanana123\norange123\nstrawberry\ncherry\npeach\nmango\nlemon\nmelon\ngrape\nkiwi\npanda\n"
+        "koala\ntiger1234\nelephant\ngiraffe\nzebra\nhorse\ndog123\ncat123\npuppy\nkitty\nrabbit\nbunny\n"
+        "turtle\nfish123\nshark123\nwhale\ndolphin\npenguin\nowl123\nfox123\ndeer\nmoose\nbuffalo\n"
+        "woaini123\n5201314520\n1314521\n5211314\n7758258\n123456789a\na123456789\naa123123\nabc123456\n"
+        "q1234567\nqq123123\nwoaini520\nxiaomi123\nhuawei123\ntaobao\nweixin\nalipay\nbaidu\ntencent\n"
+        "wang123\nli123456\nzhang123\nliu123\nchen123\nyang123\nhuang123\nzhou123\nwu123456\nxu123456\n"
+        "sun123456\nlondon\nparis\ntokyo\nberlin\nmadrid\nrome\nvienna\nprague\nwarsaw\nbudapest\nathens\n"
+        "dublin\nlisbon\noslo\nstockholm\nhelsinki\ncopenhagen\namsterdam\nbrussels\nzurich\ngeneva\nmunich\n"
+        "hamburg\ncologne\nfrankfurt\nstuttgart\ndresden\nleipzig\nhannover\nbremen\ndortmund\nessen\n"
+        "newyork\nlosangeles\nchicago\nhouston\nphoenix\ndallas\naustin\nseattle\ndenver\nboston\nmiami\n"
+        "atlanta\ndetroit\nportland\nlasvegas\nmemphis\nnashville\nbaltimore\nmilwaukee\nalbuquerque\n"
+        "tucson\nfresno\nsacramento\nkansas\nomaha\ntulsa\narlington\ncleveland\nwichita\nbakersfield\n"
+        "tampa\naurora\nanaheim\nriverside\nstockton\nlexington\nhenderson\nbeijing\nshanghai\nguangzhou\n"
+        "shenzhen\nchengdu\nhangzhou\nwuhan\nxian\nnanjing\ntianjin\nchongqing\nsuzhou\nchangsha\nzhengzhou\n"
+        "dongguan\nqingdao\nshenyang\nningbo\nkunming\ndalian\nxiamen\nhefei\nfoshan\nfuzhou\nharbin\njinan\n"
+        "wenzhou\nchangchun\nshijiazhuang\ntaiyuan\nnanchang\nguiyang\nnanning\nlanzhou\nhaikou\nyinchuan\n"
+        "xining\nhohhot\nlhasa\nurumqi\nhongkong\ntaipei\nmacau\nsingapore\nbangkok\njakarta\nmanila\nhanoi\n"
+        "kualalumpur\nseoul\nosaka\nkyoto\nnagoya\nyokohama\nkobe\nfukuoka\nsapporo\nmumbai\ndelhi\n"
+        "bangalore\nchennai\nkolkata\nhyderabad\npune\nahmedabad\njaipur\nlucknow\nkanpur\nnagpur\nindore\n"
+        "bhopal\npatna\nvadodara\nghaziabad\nludhiana\nagra\nnashik\nfaridabad\nmeerut\nrajkot\nkalyan\n"
+        "vasai\nvaranasi\nsrinagar\naurangabad\ndhanbad\namritsar\nallahabad\nranchi\nhowrah\ncoimbatore\n"
+        "jabalpur\ngwalior\nvijayawada\njodhpur\nmadurai\nraipur\nkota\nguwahati\nchandigarh\nsolapur\n"
+        "hubli\nmysore\ntiruchirappalli\nbareilly\naligarh\ntiruppur\ngurgaon\nmoradabad\njalandhar\n"
+        "bhubaneswar\nsalem\nmira\nwarangal\nthiruvananthapuram\nguntur\nbhiwandi\nsaharanpur\ngorakhpur\n"
+        "bikaner\namravati\nnoida\njamshedpur\nbhilai\ncuttack\nfirozabad\nkochi\nnellore\nbhavnagar\n"
+        "dehradun\ndurgapur\nasansol\nrourkela\nnanded\nkolhapur\najmer\nakola\ngulbarga\njamnagar\nujjain\n"
+        "loni\nsiliguri\njhansi\nulhasnagar\njammu\nsangli\nmangalore\nerode\nbelgaum\nambattur\n"
+        "tirunelveli\nmalegaon\ngaya\njalgaon\nudaipur\nmaheshtala\ndurg\nkozhikode\nakola123\nkurnool\n"
+        "rajahmundry\nbokaro\nsouth\nnorth\neast\nwest\ncentral\nupper\nlower\ngreat\nlittle\nbig123\nsmall\n"
+        "large\nhuge\ntiny\ngiant\nmega\nsuper\nultra\nhyper\nturbo\npower\nforce\nenergy\nelectric\n"
+        "thunder123\nlightning123\nstorm123\nrain\nsnowball\niceberg\nglacier\nvolcano\nearthquake\ntsunami\n"
+        "hurricane\ntornado\ncyclone\ntyphoon\nmonsoon\navalanche\nwildfire\nflood\ndrought\ndesert\njungle\n"
+        "savanna\ntundra\nglacier123\ncanyon\ncliff\nvalley\nplateau\npeninsula\nharbor\nlagoon\nwaterfall\n"
+        "glacierbay\nmeadow\nprairie\nwoodland\nrainforest\nwetland\nmarsh\nswamp\nbog\noasis\ndune\nreef\n"
+        "atoll\nfjord\nglade\ngrove\norchard\nvineyard\ngarden\npark123\nplaza\nsquare\navenue\nboulevard\n"
+        "street\nroad123\nbridge\ntunnel\ntower\ncastle\npalace\ntemple\nchurch123\nmosque\nsynagogue\n"
+        "cathedral\nchapel\nmonastery\nabbey\nfortress\ncitadel\nbastion\nstronghold\nkeep123\ndungeon\n"
+        "labyrinth\nmaze123\npuzzle\nriddle\nenigma\nmystery\nsecret1234\nhidden\nlost123\nfound123\n"
+        "treasure\ngold123\nsilver1234\nbronze123\ncopper\niron123\nsteel\ntitanium\nplatinum\ndiamond1234\n"
+        "emerald123\nruby123\nsapphire123\ntopaz\nopal\npearl\njade\namber123\ncoral\nivory\nebony\n"
+        "mahogany\nteak\ncedar\npine123\noak123\nmaple\nbirch\nwillow\nelm123\nash123\nbeech\nchestnut\n"
+        "walnut\nhazel\nalder\npoplar\nsycamore\nmagnolia\ndogwood\nredwood\nsequoia\njuniper\ncypress\n"
+        "fir123\nspruce\nhemlock\nlarch\nyew123\nholly\nmistletoe\nivy123\nfern123\nmoss123\nlichen\nalgae\n"
+        "kelp\nbamboo\npalm123\ncactus\nagave\naloe123\nyucca\njoshua123\nsaguaro\nocotillo\nmesquite\n"
+        "creosote\nsagebrush\ntumbleweed\nwildflower\nbluebonnet\npoppy\nsunflower\ndaisy123\ntulip123\n"
+        "rose123\nlily123\niris123\nviolet123\npansy\npetunia\nmarigold\nzinnia\ncosmos123\naster\ndahlia\n"
+        "chrysanthemum\nhydrangea\nazalea\nrhododendron\ncamellia\ngardenia\njasmine123\nlilac\nlavender\n"
+        "rosemary\nthyme\nbasil123\noregano\nparsley\ncilantro\ndill123\nmint123\nsage123\ntarragon\nchive\n"
+        "fennel\nanise\ncaraway\ncumin\ncoriander\nturmeric\nginger123\ncinnamon\nnutmeg\nclove\ncardamom\n"
+        "saffron\nvanilla\ncocoa123\ncoffee1234\nespresso\nlatte\ncappuccino\nmocha\nmacchiato\namericano\n"
+        "cortado\nflatwhite\naffogato\nristretto\nlungo\ndoppio\nconpanna";
+        cached = [NSSet setWithArray:
+            [@(packed) componentsSeparatedByString:@"\n"]];
+    });
+    return cached;
 }
 
 static NSString *LCLeetDecoded(NSString *lowercase) {

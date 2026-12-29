@@ -5,11 +5,6 @@
 #import <ImageIO/ImageIO.h>
 #import <sys/utsname.h>
 
-// Forward declarations so own-class checks below use
-// [Class class] references (dead_strip roots) instead of
-// NSClassFromString name lookups.
-@class LCUpdaterWaitingViewController;
-@class LCUpdaterUnlockViewController;
 
 
 // Forward declarations: both helpers are called from pages defined
@@ -1178,13 +1173,13 @@ BOOL LCUpdaterPresenterIsTransientCard(
     return [presenter isKindOfClass:
                 [LCUpdaterCardAlertController class]] ||
         [presenter isKindOfClass:
-                [LCUpdaterWaitingViewController class]] ||
+                NSClassFromString(@"LCUpdaterWaitingViewController")] ||
         [presenter isKindOfClass:
             [LCUpdaterDownloadProgressViewController class]] ||
         [presenter isKindOfClass:
             [LCUpdaterConfirmInstallViewController class]] ||
-        [presenter isKindOfClass:
-            [LCUpdaterUnlockViewController class]] ||
+        [presenter isKindOfClass:NSClassFromString(
+            @"LCUpdaterUnlockViewController")] ||
         [presenter isKindOfClass:
             [LCUpdaterOnboardingViewController class]] ||
         LCUpdaterPresenterIsSystemTransient(presenter);
@@ -4232,91 +4227,189 @@ static NSString *LCMarkdownCapture(NSTextCheckingResult *match,
 /// query like ?a=1&copy=2 is left alone.
 static NSDictionary<NSString *, NSString *> *
 LCMarkdownNamedEntities(void) {
+    // Packed C table (name + code point; 0 = empty):
+    // the @{} literal form cost ~14 KB of CFStrings and
+    // dict-init for the same 163 entries.
+    static const struct { char name[8]; uint16_t cp; }
+        table[] = {
+        {"amp", 0x0026},
+        {"AMP", 0x0026},
+        {"lt", 0x003C},
+        {"LT", 0x003C},
+        {"gt", 0x003E},
+        {"GT", 0x003E},
+        {"quot", 0x0022},
+        {"QUOT", 0x0022},
+        {"apos", 0x0027},
+        {"nbsp", 0x0020},
+        {"ensp", 0x0020},
+        {"emsp", 0x0020},
+        {"thinsp", 0x0020},
+        {"shy", 0x0000},
+        {"zwnj", 0x200C},
+        {"zwj", 0x200D},
+        {"lrm", 0x200E},
+        {"rlm", 0x200F},
+        {"Tab", 0x0020},
+        {"NewLine", 0x0020},
+        {"copy", 0x00A9},
+        {"COPY", 0x00A9},
+        {"reg", 0x00AE},
+        {"REG", 0x00AE},
+        {"trade", 0x2122},
+        {"hellip", 0x2026},
+        {"mdash", 0x2014},
+        {"ndash", 0x2013},
+        {"lsquo", 0x2018},
+        {"rsquo", 0x2019},
+        {"sbquo", 0x201A},
+        {"ldquo", 0x201C},
+        {"rdquo", 0x201D},
+        {"bdquo", 0x201E},
+        {"laquo", 0x00AB},
+        {"raquo", 0x00BB},
+        {"middot", 0x00B7},
+        {"bull", 0x2022},
+        {"dagger", 0x2020},
+        {"Dagger", 0x2021},
+        {"permil", 0x2030},
+        {"prime", 0x2032},
+        {"Prime", 0x2033},
+        {"larr", 0x2190},
+        {"uarr", 0x2191},
+        {"rarr", 0x2192},
+        {"darr", 0x2193},
+        {"harr", 0x2194},
+        {"minus", 0x2212},
+        {"times", 0x00D7},
+        {"divide", 0x00F7},
+        {"plusmn", 0x00B1},
+        {"deg", 0x00B0},
+        {"micro", 0x00B5},
+        {"para", 0x00B6},
+        {"sect", 0x00A7},
+        {"euro", 0x20AC},
+        {"pound", 0x00A3},
+        {"yen", 0x00A5},
+        {"cent", 0x00A2},
+        {"curren", 0x00A4},
+        {"sup1", 0x00B9},
+        {"sup2", 0x00B2},
+        {"sup3", 0x00B3},
+        {"frac14", 0x00BC},
+        {"frac12", 0x00BD},
+        {"frac34", 0x00BE},
+        {"iexcl", 0x00A1},
+        {"iquest", 0x00BF},
+        {"szlig", 0x00DF},
+        {"agrave", 0x00E0},
+        {"eacute", 0x00E9},
+        {"Eacute", 0x00C9},
+        {"ccedil", 0x00E7},
+        {"ntilde", 0x00F1},
+        {"auml", 0x00E4},
+        {"Auml", 0x00C4},
+        {"ouml", 0x00F6},
+        {"Ouml", 0x00D6},
+        {"uuml", 0x00FC},
+        {"Uuml", 0x00DC},
+        {"aring", 0x00E5},
+        {"oslash", 0x00F8},
+        {"aelig", 0x00E6},
+        {"oelig", 0x0153},
+        {"scaron", 0x0161},
+        {"yuml", 0x00FF},
+        {"alpha", 0x03B1},
+        {"beta", 0x03B2},
+        {"gamma", 0x03B3},
+        {"delta", 0x03B4},
+        {"epsilon", 0x03B5},
+        {"lambda", 0x03BB},
+        {"mu", 0x03BC},
+        {"pi", 0x03C0},
+        {"sigma", 0x03C3},
+        {"tau", 0x03C4},
+        {"phi", 0x03C6},
+        {"omega", 0x03C9},
+        {"Delta", 0x0394},
+        {"Lambda", 0x039B},
+        {"Pi", 0x03A0},
+        {"Sigma", 0x03A3},
+        {"Phi", 0x03A6},
+        {"Omega", 0x03A9},
+        {"le", 0x2264},
+        {"ge", 0x2265},
+        {"ne", 0x2260},
+        {"approx", 0x2248},
+        {"infin", 0x221E},
+        {"radic", 0x221A},
+        {"sum", 0x2211},
+        {"prod", 0x220F},
+        {"int", 0x222B},
+        {"part", 0x2202},
+        {"nabla", 0x2207},
+        {"isin", 0x2208},
+        {"notin", 0x2209},
+        {"cap", 0x2229},
+        {"cup", 0x222A},
+        {"sub", 0x2282},
+        {"sup", 0x2283},
+        {"sube", 0x2286},
+        {"supe", 0x2287},
+        {"oplus", 0x2295},
+        {"otimes", 0x2297},
+        {"perp", 0x22A5},
+        {"sdot", 0x22C5},
+        {"check", 0x2713},
+        {"cross", 0x2717},
+        {"starf", 0x2605},
+        {"star", 0x2606},
+        {"hearts", 0x2665},
+        {"spades", 0x2660},
+        {"clubs", 0x2663},
+        {"diams", 0x2666},
+        {"loz", 0x25CA},
+        {"sol", 0x002F},
+        {"bsol", 0x005C},
+        {"colon", 0x003A},
+        {"semi", 0x003B},
+        {"comma", 0x002C},
+        {"period", 0x002E},
+        {"quest", 0x003F},
+        {"excl", 0x0021},
+        {"commat", 0x0040},
+        {"num", 0x0023},
+        {"dollar", 0x0024},
+        {"percnt", 0x0025},
+        {"ast", 0x002A},
+        {"plus", 0x002B},
+        {"equals", 0x003D},
+        {"lpar", 0x0028},
+        {"rpar", 0x0029},
+        {"lsqb", 0x005B},
+        {"rsqb", 0x005D},
+        {"lcub", 0x007B},
+        {"rcub", 0x007D},
+        {"vert", 0x007C},
+        {"Hat", 0x005E},
+        {"lowbar", 0x005F},
+        {"grave", 0x0060},
+        {"tilde", 0x02DC},
+    };
     static NSDictionary *entities;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        entities = @{
-            @"amp": @"&", @"AMP": @"&",
-            @"lt": @"<", @"LT": @"<",
-            @"gt": @">", @"GT": @">",
-            @"quot": @"\"", @"QUOT": @"\"",
-            @"apos": @"'",
-            @"nbsp": @" ", @"ensp": @" ", @"emsp": @" ",
-            @"thinsp": @" ", @"shy": @"",
-            @"zwnj": @"\u200C", @"zwj": @"\u200D",
-            @"lrm": @"\u200E", @"rlm": @"\u200F",
-            @"Tab": @" ", @"NewLine": @" ",
-            @"copy": @"\u00A9", @"COPY": @"\u00A9",
-            @"reg": @"\u00AE", @"REG": @"\u00AE",
-            @"trade": @"\u2122", @"hellip": @"\u2026",
-            @"mdash": @"\u2014", @"ndash": @"\u2013",
-            @"lsquo": @"\u2018", @"rsquo": @"\u2019",
-            @"sbquo": @"\u201A", @"ldquo": @"\u201C",
-            @"rdquo": @"\u201D", @"bdquo": @"\u201E",
-            @"laquo": @"\u00AB", @"raquo": @"\u00BB",
-            @"middot": @"\u00B7", @"bull": @"\u2022",
-            @"dagger": @"\u2020", @"Dagger": @"\u2021",
-            @"permil": @"\u2030", @"prime": @"\u2032",
-            @"Prime": @"\u2033",
-            @"larr": @"\u2190", @"uarr": @"\u2191",
-            @"rarr": @"\u2192", @"darr": @"\u2193",
-            @"harr": @"\u2194",
-            @"minus": @"\u2212", @"times": @"\u00D7",
-            @"divide": @"\u00F7", @"plusmn": @"\u00B1",
-            @"deg": @"\u00B0", @"micro": @"\u00B5",
-            @"para": @"\u00B6", @"sect": @"\u00A7",
-            @"euro": @"\u20AC", @"pound": @"\u00A3",
-            @"yen": @"\u00A5", @"cent": @"\u00A2",
-            @"curren": @"\u00A4",
-            @"sup1": @"\u00B9", @"sup2": @"\u00B2",
-            @"sup3": @"\u00B3", @"frac14": @"\u00BC",
-            @"frac12": @"\u00BD", @"frac34": @"\u00BE",
-            @"iexcl": @"\u00A1", @"iquest": @"\u00BF",
-            @"szlig": @"\u00DF", @"agrave": @"\u00E0",
-            @"eacute": @"\u00E9", @"Eacute": @"\u00C9",
-            @"ccedil": @"\u00E7", @"ntilde": @"\u00F1",
-            @"auml": @"\u00E4", @"Auml": @"\u00C4",
-            @"ouml": @"\u00F6", @"Ouml": @"\u00D6",
-            @"uuml": @"\u00FC", @"Uuml": @"\u00DC",
-            @"aring": @"\u00E5", @"oslash": @"\u00F8",
-            @"aelig": @"\u00E6", @"oelig": @"\u0153",
-            @"scaron": @"\u0161", @"yuml": @"\u00FF",
-            @"alpha": @"\u03B1", @"beta": @"\u03B2",
-            @"gamma": @"\u03B3", @"delta": @"\u03B4",
-            @"epsilon": @"\u03B5", @"lambda": @"\u03BB",
-            @"mu": @"\u03BC", @"pi": @"\u03C0",
-            @"sigma": @"\u03C3", @"tau": @"\u03C4",
-            @"phi": @"\u03C6", @"omega": @"\u03C9",
-            @"Delta": @"\u0394", @"Lambda": @"\u039B",
-            @"Pi": @"\u03A0", @"Sigma": @"\u03A3",
-            @"Phi": @"\u03A6", @"Omega": @"\u03A9",
-            @"le": @"\u2264", @"ge": @"\u2265",
-            @"ne": @"\u2260", @"approx": @"\u2248",
-            @"infin": @"\u221E", @"radic": @"\u221A",
-            @"sum": @"\u2211", @"prod": @"\u220F",
-            @"int": @"\u222B", @"part": @"\u2202",
-            @"nabla": @"\u2207", @"isin": @"\u2208",
-            @"notin": @"\u2209", @"cap": @"\u2229",
-            @"cup": @"\u222A", @"sub": @"\u2282",
-            @"sup": @"\u2283", @"sube": @"\u2286",
-            @"supe": @"\u2287", @"oplus": @"\u2295",
-            @"otimes": @"\u2297", @"perp": @"\u22A5",
-            @"sdot": @"\u22C5",
-            @"check": @"\u2713", @"cross": @"\u2717",
-            @"starf": @"\u2605", @"star": @"\u2606",
-            @"hearts": @"\u2665", @"spades": @"\u2660",
-            @"clubs": @"\u2663", @"diams": @"\u2666",
-            @"loz": @"\u25CA",
-            @"sol": @"/", @"bsol": @"\\", @"colon": @":",
-            @"semi": @";", @"comma": @",", @"period": @".",
-            @"quest": @"?", @"excl": @"!", @"commat": @"@",
-            @"num": @"#", @"dollar": @"$", @"percnt": @"%",
-            @"ast": @"*", @"plus": @"+", @"equals": @"=",
-            @"lpar": @"(", @"rpar": @")", @"lsqb": @"[",
-            @"rsqb": @"]", @"lcub": @"{", @"rcub": @"}",
-            @"vert": @"|", @"Hat": @"^", @"lowbar": @"_",
-            @"grave": @"`", @"tilde": @"\u02DC",
-        };
+        NSMutableDictionary *dict =
+            [NSMutableDictionary dictionaryWithCapacity:
+                sizeof(table) / sizeof(table[0])];
+        for (NSUInteger i = 0;
+             i < sizeof(table) / sizeof(table[0]); i++) {
+            unichar c = table[i].cp;
+            dict[@(table[i].name)] = c
+                ? [NSString stringWithCharacters:&c length:1]
+                : @"";
+        }
+        entities = [dict copy];
     });
     return entities;
 }
@@ -13481,7 +13574,7 @@ static BOOL LCUpdaterToastBlockedByController(
     dispatch_once(&once, ^{
         NSMutableArray<Class> *classes = [NSMutableArray array];
         for (Class cls in @[
-                 [LCUpdaterWaitingViewController class],
+                 NSClassFromString(@"LCUpdaterWaitingViewController"),
                  [LCUpdaterDownloadProgressViewController class],
                  [LCUpdaterConfirmInstallViewController class]]) {
             [classes addObject:cls];
