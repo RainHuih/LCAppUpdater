@@ -167,7 +167,7 @@ static BOOL LCUpdaterPruneDeleteWasSwap(NSError *error) {
                                   forFileName:item.fileName]) {
                 item.preUpdateBackup = NO;
                 item.preUpdateBackupForVersion = nil;
-                LCUpdaterLog(
+                LCLogInfo(
                     @"Pre-update backup designation superseded "
                     @"by a newer handed-off backup: %@",
                     item.fileName);
@@ -372,7 +372,7 @@ static BOOL LCUpdaterPruneDeleteWasSwap(NSError *error) {
                 if (!lastLogged ||
                     [now timeIntervalSinceDate:lastLogged] >= 60.0) {
                     keptLogDates[logKey] = now;
-                    LCUpdaterLog(
+                    LCLogDebug(
                         @"Keep-0 archive kept (%@): %@ age=%.0fs "
                         @"matchesInstalled=%d",
                         reason, item.fileName,
@@ -402,7 +402,7 @@ static BOOL LCUpdaterPruneDeleteWasSwap(NSError *error) {
                     archiveDir, 3600);
             }
             if (confirmPinned) {
-                LCUpdaterLog(
+                LCLogDebug(
                     @"Keep-0 archive kept (confirm pin): %@",
                     item.fileName);
                 continue;
@@ -414,7 +414,7 @@ static BOOL LCUpdaterPruneDeleteWasSwap(NSError *error) {
                 [self.pruneRetryNextDates removeObjectForKey:pathKey];
                 [deletedPaths addObject:pathKey];
                 prunedAny = YES;
-                LCUpdaterLog(@"Keep-0 archive pruned (%@): %@",
+                LCLogDebug(@"Keep-0 archive pruned (%@): %@",
                              matchesInstalled ? @"installed"
                                               : @"residual",
                              item.fileName);
@@ -429,7 +429,7 @@ static BOOL LCUpdaterPruneDeleteWasSwap(NSError *error) {
                 // file and its index/handoff state; the
                 // next round re-judges it. No retry backoff
                 // — nothing failed.
-                LCUpdaterLog(
+                LCLogDebug(
                     @"Keep-0 archive kept (replaced since "
                     @"scan): %@", item.fileName);
             } else {
@@ -487,7 +487,7 @@ static BOOL LCUpdaterPruneDeleteWasSwap(NSError *error) {
                 archiveDir, 3600);
         }
         if (confirmPinned) {
-            LCUpdaterLog(
+            LCLogDebug(
                 @"Archive kept (confirm pin): %@",
                 entry.path.lastPathComponent);
             continue;
@@ -498,12 +498,12 @@ static BOOL LCUpdaterPruneDeleteWasSwap(NSError *error) {
             [self.pruneRetryAttempts removeObjectForKey:entry.path];
             [self.pruneRetryNextDates removeObjectForKey:entry.path];
             prunedAny = YES;
-            LCUpdaterLog(@"Archive pruned: %@", entryFSPath.lastPathComponent);
+            LCLogDebug(@"Archive pruned: %@", entryFSPath.lastPathComponent);
         } else if (LCUpdaterClassifyArchiveDeleteError(rawError) == LCUpdaterArchiveDeleteFailureNotFound) {
             [deletedIndexNames addObject:entryFSPath.lastPathComponent];
             dropHandoffUnlessAliasPending(entry.path);
         } else if (LCUpdaterPruneDeleteWasSwap(rawError)) {
-            LCUpdaterLog(
+            LCLogDebug(
                 @"Archive kept (replaced since scan): %@",
                 entryFSPath.lastPathComponent);
         } else {
@@ -701,7 +701,7 @@ static BOOL LCUpdaterPruneDeleteWasSwap(NSError *error) {
                 }
                 [self persistHandoffsOnQueue];
                 changed = YES;
-                LCUpdaterLog(@"Archive deleted: %@", fsPath.lastPathComponent);
+                LCLogInfo(@"Archive deleted: %@", fsPath.lastPathComponent);
             } else {
                 LCUpdaterArchiveDeleteFailure failure = LCUpdaterClassifyArchiveDeleteError(rawError);
                 // Already gone (pruned/externally removed
@@ -712,7 +712,7 @@ static BOOL LCUpdaterPruneDeleteWasSwap(NSError *error) {
                 result = failure == LCUpdaterArchiveDeleteFailureNotFound
                     ? nil : LCUpdaterArchiveRemovalError(rawError);
                 if (failure == LCUpdaterArchiveDeleteFailureNotFound) {
-                    LCUpdaterLog(@"Archive already gone, index cleaned: %@", fsPath.lastPathComponent);
+                    LCLogDebug(@"Archive already gone, index cleaned: %@", fsPath.lastPathComponent);
                     [deletedIndexNames addObject:fsPath.lastPathComponent];
                     if (![self aliasRecordPendingForHandoff:handoff
                                                      atDate:[NSDate date]]) {
@@ -721,7 +721,7 @@ static BOOL LCUpdaterPruneDeleteWasSwap(NSError *error) {
                     [self persistHandoffsOnQueue];
                     changed = YES;
                 } else {
-                    LCUpdaterLog(@"Archive delete failed: %@ (class=%ld errno=%ld %@)", fsPath.lastPathComponent, (long)failure, (long)rawError.code, LCUpdaterLocalizedErrorMessage(rawError) ?: @"unknown error");
+                    LCLogError(@"Archive delete failed: %@ (class=%ld errno=%ld %@)", fsPath.lastPathComponent, (long)failure, (long)rawError.code, LCUpdaterLocalizedErrorMessage(rawError) ?: @"unknown error");
                 }
             }
         } else if (containedError &&
@@ -735,7 +735,7 @@ static BOOL LCUpdaterPruneDeleteWasSwap(NSError *error) {
             // while the file stayed. Keep index/handoff,
             // report the classified failure.
             result = LCUpdaterArchiveRemovalError(containedError);
-            LCUpdaterLog(
+            LCLogWarn(
                 @"Archive delete refused (containment "
                 @"class=%ld errno=%ld existedBefore=%d): %@",
                 (long)LCUpdaterClassifyArchiveDeleteError(
@@ -749,7 +749,7 @@ static BOOL LCUpdaterPruneDeleteWasSwap(NSError *error) {
             // refresh is the feedback. Success, no error card.
             result = nil;
             if (!existedBefore) {
-                LCUpdaterLog(@"Archive already gone, index cleaned: %@", fsPath.lastPathComponent);
+                LCLogDebug(@"Archive already gone, index cleaned: %@", fsPath.lastPathComponent);
             }
             [deletedIndexNames addObject:fsPath.lastPathComponent];
             if (handoff) {
@@ -797,7 +797,7 @@ static BOOL LCUpdaterPruneDeleteWasSwap(NSError *error) {
                                                      expectedSHA256:expectedSHA256
                                                               error:&verifyError];
         if (!valid) {
-            LCUpdaterLog(@"Archive verification failed: %@ (%@)",
+            LCLogError(@"Archive verification failed: %@ (%@)",
                          path.lastPathComponent,
                          LCUpdaterLocalizedErrorMessage(verifyError) ?: @"unsupported content");
         }
@@ -994,7 +994,7 @@ static BOOL LCUpdaterPruneDeleteWasSwap(NSError *error) {
         if (handoffsChanged) {
             [self persistHandoffsOnQueue];
         }
-        LCUpdaterLog(@"Archive cleared: %lu deleted, %lu skipped", (unsigned long)deleted, (unsigned long)skipped.count);
+        LCLogWarn(@"Archive cleared: %lu deleted, %lu skipped", (unsigned long)deleted, (unsigned long)skipped.count);
         [self postChangeNotification];
         if (completion) {
             NSArray<NSString *> *messages = [skipped copy];
@@ -1485,7 +1485,7 @@ static BOOL LCUpdaterPruneDeleteWasSwap(NSError *error) {
             keptProtected++;
         } else {
             failed++;
-            LCUpdaterLog(@"Storage clean failed: %@ (%@)",
+            LCLogError(@"Storage clean failed: %@ (%@)",
                          key.lastPathComponent,
                          LCUpdaterLocalizedErrorMessage(rawError)
                              ?: @"unknown error");
@@ -1496,7 +1496,7 @@ static BOOL LCUpdaterPruneDeleteWasSwap(NSError *error) {
         [self persistHandoffsOnQueue];
     }
     if (deleted > 0) {
-        LCUpdaterLog(@"Storage clean: %lu archives deleted, %lld bytes freed, %lu protected kept",
+        LCLogInfo(@"Storage clean: %lu archives deleted, %lld bytes freed, %lu protected kept",
                      (unsigned long)deleted, (long long)freed,
                      (unsigned long)keptProtected);
         [self postChangeNotification];

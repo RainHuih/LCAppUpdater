@@ -738,7 +738,7 @@ didCompleteWithError:(NSError *_Nullable)error {
             [self collectRawValuesWithIncompleteKinds:incomplete
                                includeExcludedLayers:YES];
         if ([incomplete containsObject:kind]) {
-            LCUpdaterLog(@"Cloud Sync layer %@ toggled off while "
+            LCLogInfo(@"Cloud Sync layer %@ toggled off while "
                          @"unreadable; baseline capture deferred",
                          kind);
         } else {
@@ -1146,7 +1146,7 @@ didCompleteWithError:(NSError *_Nullable)error {
             NSString *message = nil;
             BOOL success = [strongSelf performSyncWithMessage:&message];
             if (!success) {
-                LCUpdaterLog(@"Cloud Sync auto-sync failed: %@",
+                LCLogError(@"Cloud Sync auto-sync failed: %@",
                              message ?: kSyncGistMsgGeneric);
                 // Backoff retry: fingerprint baseline already
                 // advanced, so without this an offline edit
@@ -1377,7 +1377,7 @@ didCompleteWithError:(NSError *_Nullable)error {
         if (status == errSecItemNotFound) {
             _keyCacheLoaded = YES;
         } else {
-            LCUpdaterLog(@"Cloud Sync keychain read failed (%d); "
+            LCLogError(@"Cloud Sync keychain read failed (%d); "
                          @"will retry on next sync",
                          (int)status);
         }
@@ -1413,7 +1413,7 @@ didCompleteWithError:(NSError *_Nullable)error {
     } else {
         // Delete the malformed item so it cannot shadow a later
         // adopt (update would keep failing against it).
-        LCUpdaterLog(@"Cloud Sync cached key is malformed; deleting it");
+        LCLogInfo(@"Cloud Sync cached key is malformed; deleting it");
         LCUpdaterKeychainDelete(kSyncGistKeychainService,
                                 kSyncGistKeychainAccount);
     }
@@ -1432,7 +1432,7 @@ didCompleteWithError:(NSError *_Nullable)error {
     // clobber a good cached key. Lengths match the cache-load
     // validation; a rejected adopt leaves the cache untouched.
     if (keyData.length != 64 || salt.length != 16 || !iterations) {
-        LCUpdaterLog(@"Cloud Sync refusing to adopt invalid key "
+        LCLogWarn(@"Cloud Sync refusing to adopt invalid key "
                      @"material (key %lu bytes, salt %lu bytes, "
                      @"iterations %lu)",
                      (unsigned long)keyData.length,
@@ -1464,7 +1464,7 @@ didCompleteWithError:(NSError *_Nullable)error {
         data, YES);
     _keyMemoryOnly = status != errSecSuccess;
     if (_keyMemoryOnly) {
-        LCUpdaterLog(@"Cloud Sync keychain write failed (%d); "
+        LCLogError(@"Cloud Sync keychain write failed (%d); "
                      @"key kept in memory only",
                      (int)status);
     }
@@ -1488,7 +1488,7 @@ didCompleteWithError:(NSError *_Nullable)error {
         LCUpdaterKeychainDelete(kSyncGistKeychainService,
                                 kSyncGistKeychainAccount);
     if (status != errSecSuccess && status != errSecItemNotFound) {
-        LCUpdaterLog(@"Cloud Sync keychain delete failed (%d)", (int)status);
+        LCLogError(@"Cloud Sync keychain delete failed (%d)", (int)status);
         return NO;
     }
     return YES;
@@ -3182,7 +3182,7 @@ didCompleteWithError:(NSError *_Nullable)error {
         // key/model. Keep the whole local layer; post-apply
         // verification flags the mismatch and collect defers
         // to the cloud copy instead of degrading it.
-        LCUpdaterLog(@"Cloud Sync translation provider unknown; "
+        LCLogWarn(@"Cloud Sync translation provider unknown; "
                      @"layer skipped, local keys preserved");
         return;
     }
@@ -3200,7 +3200,7 @@ didCompleteWithError:(NSError *_Nullable)error {
         // silently unbound a working local key. Post-apply
         // verification flags the mismatch and defers to
         // remote instead of pushing the degraded copy back.
-        LCUpdaterLog(@"Cloud Sync translation base URL invalid; "
+        LCLogWarn(@"Cloud Sync translation base URL invalid; "
                      @"layer skipped, local key preserved");
         return;
     }
@@ -3213,7 +3213,7 @@ didCompleteWithError:(NSError *_Nullable)error {
         // BEFORE any write: the base URL used to be written
         // first, so a malformed blob still partially applied
         // (new base, old keys bound to the old origin).
-        LCUpdaterLog(@"Cloud Sync translation providers invalid; "
+        LCLogWarn(@"Cloud Sync translation providers invalid; "
                      @"layer skipped, local keys preserved");
         return;
     }
@@ -3235,7 +3235,7 @@ didCompleteWithError:(NSError *_Nullable)error {
              !LCSyncSafeString(entry[@"apiKey"])) ||
             (entry[@"model"] &&
              !LCSyncSafeString(entry[@"model"]))) {
-            LCUpdaterLog(@"Cloud Sync translation provider entry "
+            LCLogInfo(@"Cloud Sync translation provider entry "
                          @"invalid; layer skipped, local keys "
                          @"preserved");
             return;
@@ -3256,7 +3256,7 @@ didCompleteWithError:(NSError *_Nullable)error {
         LCUpdaterTranslationKeyWriteResult result =
             LCUpdaterTranslationAPIKeyWrite(apiKey.length ? apiKey : nil, NO);
         if (result == LCUpdaterTranslationKeyWriteNeedsPlaintextConsent) {
-            LCUpdaterLog(@"Cloud Sync translation key for %@ needs "
+            LCLogInfo(@"Cloud Sync translation key for %@ needs "
                          @"plaintext consent; left unwritten",
                          candidate);
         }
@@ -3290,7 +3290,7 @@ didCompleteWithError:(NSError *_Nullable)error {
              @"browseSort", @"sourceDetailSort",
          ]) {
         if (value[field] && !LCSyncSafeString(value[field])) {
-            LCUpdaterLog(@"Cloud Sync UI prefs field invalid; "
+            LCLogWarn(@"Cloud Sync UI prefs field invalid; "
                          @"layer skipped, local prefs preserved");
             return;
         }
@@ -3298,7 +3298,7 @@ didCompleteWithError:(NSError *_Nullable)error {
     if (value[@"archiveKeep"] &&
         (![value[@"archiveKeep"] isKindOfClass:[NSNumber class]] ||
          LCIsBoolNumber(value[@"archiveKeep"]))) {
-        LCUpdaterLog(@"Cloud Sync UI prefs field invalid; "
+        LCLogWarn(@"Cloud Sync UI prefs field invalid; "
                      @"layer skipped, local prefs preserved");
         return;
     }
@@ -4907,7 +4907,7 @@ didCompleteWithError:(NSError *_Nullable)error {
     // if every copy found were private and handled.
     _publicGistsFound = publicFound;
     if (_duplicateGistsFound) {
-        LCUpdaterLog(@"Cloud Sync found %lu private and %@ public sync "
+        LCLogInfo(@"Cloud Sync found %lu private and %@ public sync "
                      @"Gists%@; using the most recently updated private copy",
                      (unsigned long)privateCount,
                      publicFound ? @"a" : @"no",
@@ -5040,7 +5040,7 @@ didCompleteWithError:(NSError *_Nullable)error {
     LCUpdaterGistSyncAccountProvenance provenance =
         [self accountProvenanceWithToken:token];
     if (provenance == LCUpdaterGistSyncAccountDifferent) {
-        LCUpdaterLog(@"Cloud Sync duplicate cleanup: token account "
+        LCLogWarn(@"Cloud Sync duplicate cleanup: token account "
                      @"differs from the sync account; nothing deleted");
         _duplicateGistsFound = YES;
         return warningMessage;
@@ -5053,7 +5053,7 @@ didCompleteWithError:(NSError *_Nullable)error {
                                      truncated:&truncated
                                    recordKnown:YES
                                        message:&failure]) {
-        LCUpdaterLog(@"Cloud Sync duplicate cleanup could not list "
+        LCLogError(@"Cloud Sync duplicate cleanup could not list "
                      @"Gists: %@",
                      failure ?: kSyncGistMsgGeneric);
         return warningMessage;
@@ -5076,7 +5076,7 @@ didCompleteWithError:(NSError *_Nullable)error {
                                                    keepGistId)) {
         if (![allowed containsObject:candidateId]) {
             unmerged++;
-            LCUpdaterLog(@"Cloud Sync duplicate Gist left in place: "
+            LCLogWarn(@"Cloud Sync duplicate Gist left in place: "
                          @"not merged into the current copy");
             continue;
         }
@@ -5087,7 +5087,7 @@ didCompleteWithError:(NSError *_Nullable)error {
             [deleted addObject:candidateId];
         } else {
             failedDeletes++;
-            LCUpdaterLog(@"Cloud Sync duplicate Gist delete failed: %@",
+            LCLogError(@"Cloud Sync duplicate Gist delete failed: %@",
                          failure ?: kSyncGistMsgGeneric);
         }
     }
@@ -5125,7 +5125,7 @@ didCompleteWithError:(NSError *_Nullable)error {
             [deleted addObject:expectedId];
         } else {
             unproven++;
-            LCUpdaterLog(@"Cloud Sync known old copy not proven "
+            LCLogInfo(@"Cloud Sync known old copy not proven "
                          @"deleted (probe %ld); cleanup incomplete",
                          (long)probe);
         }
@@ -5430,7 +5430,7 @@ didCompleteWithError:(NSError *_Nullable)error {
                                                         [row[@"count"]
                                                             unsignedIntegerValue]]];
     }
-    LCUpdaterLog(@"Cloud Sync envelope over budget: %lu bytes, "
+    LCLogInfo(@"Cloud Sync envelope over budget: %lu bytes, "
                  @"largest kinds %@",
                  (unsigned long)[report[@"totalBytes"]
                                      unsignedIntegerValue],
@@ -5464,7 +5464,7 @@ didCompleteWithError:(NSError *_Nullable)error {
         // an entry an upstream contract said could not
         // exist; without this the sync just fails generic
         // forever with nothing to inspect).
-        LCUpdaterLog(@"Cloud Sync envelope build failed: "
+        LCLogError(@"Cloud Sync envelope build failed: "
                      @"payload %@, %lu entries",
                      payload ? @"unserializable" : @"rejected",
                      (unsigned long)entries.count);
@@ -5660,7 +5660,7 @@ didCompleteWithError:(NSError *_Nullable)error {
                                      truncated:&truncated
                                    recordKnown:recordKnown
                                        message:&failure]) {
-        LCUpdaterLog(@"Cloud Sync duplicate merge could not list "
+        LCLogError(@"Cloud Sync duplicate merge could not list "
                      @"Gists: %@",
                      failure ?: kSyncGistMsgGeneric);
         if (recordKnown) {
@@ -5689,7 +5689,7 @@ didCompleteWithError:(NSError *_Nullable)error {
                       remote:&remote
                      message:&fetchFailure] ||
             remote.notFound) {
-            LCUpdaterLog(@"Cloud Sync duplicate copy not merged "
+            LCLogWarn(@"Cloud Sync duplicate copy not merged "
                          @"(fetch %@); left in place",
                          fetchFailure ?: @"not found");
             continue;
@@ -5726,7 +5726,7 @@ didCompleteWithError:(NSError *_Nullable)error {
         }
         if (!parsed || parsed.droppedRemoteEntryCount ||
             parsed.droppedOverCapEntryCount) {
-            LCUpdaterLog(@"Cloud Sync duplicate copy not merged "
+            LCLogWarn(@"Cloud Sync duplicate copy not merged "
                          @"(unreadable entries); left in place");
             continue;
         }
@@ -5734,7 +5734,7 @@ didCompleteWithError:(NSError *_Nullable)error {
             LCUpdaterSyncMergeEntries(merged, parsed.entries,
                                       [NSDate date]);
         if (combined.droppedEntryCount) {
-            LCUpdaterLog(@"Cloud Sync duplicate copy not merged "
+            LCLogWarn(@"Cloud Sync duplicate copy not merged "
                          @"(merge would drop entries); left in place");
             continue;
         }
@@ -5858,7 +5858,7 @@ token:token
     if (!losses) {
         return NO;
     }
-    LCUpdaterLog(@"Cloud Sync conflict: %lu local change(s) overwritten",
+    LCLogWarn(@"Cloud Sync conflict: %lu local change(s) overwritten",
                  (unsigned long)losses);
     double last = [[self defaults] doubleForKey:kSyncGistConflictWarnedKey];
     double now = [[NSDate date] timeIntervalSince1970];
@@ -6278,7 +6278,7 @@ token:token
                                      truncated:&truncated
                                    recordKnown:self.gistId.length > 0
                                        message:&failure]) {
-        LCUpdaterLog(@"Cloud Sync duplicate check could not list "
+        LCLogError(@"Cloud Sync duplicate check could not list "
                      @"Gists: %@",
                      failure ?: kSyncGistMsgGeneric);
         return; // Retry next round; do not stamp the throttle.
@@ -6304,7 +6304,7 @@ token:token
         _duplicateGistsFound = YES;
         _publicGistsFound = publicFound;
         _duplicateKeptCurrentFound = self.gistId.length > 0;
-        LCUpdaterLog(@"Cloud Sync duplicate check found %lu private "
+        LCLogWarn(@"Cloud Sync duplicate check found %lu private "
                      @"and %@ public sync Gists%@; keeping the "
                      @"stored copy",
                      (unsigned long)privateCount,
@@ -6468,7 +6468,7 @@ token:token
         NSString *descriptor =
             parsed.droppedRemoteDescriptors.firstObject ?:
             merged.droppedRemoteDescriptors.firstObject ?: @"unknown";
-        LCUpdaterLog(@"Cloud Sync refusing to push: %lu remote "
+        LCLogInfo(@"Cloud Sync refusing to push: %lu remote "
                      @"entr%@ dropped by sanitization (%@)",
                      (unsigned long)remoteDropped,
                      remoteDropped == 1 ? @"y" : @"ies", descriptor);
@@ -6477,7 +6477,7 @@ token:token
                                           descriptor];
     }
     if (decision == LCUpdaterSyncDroppedFailOverCap) {
-        LCUpdaterLog(@"Cloud Sync refusing to push: merged entries "
+        LCLogInfo(@"Cloud Sync refusing to push: merged entries "
                      @"over the %lu entry cap",
                      (unsigned long)LCUpdaterSyncMaxEntries);
         return kSyncGistMsgTooManyEntries;
@@ -6488,7 +6488,7 @@ token:token
     NSString *descriptor =
         merged.droppedLocalDescriptors.firstObject ?: @"unknown";
     if (decision == LCUpdaterSyncDroppedFailLocalOverlap) {
-        LCUpdaterLog(@"Cloud Sync refusing to push: %lu local "
+        LCLogInfo(@"Cloud Sync refusing to push: %lu local "
                      @"entr%@ dropped by sanitization with cloud "
                      @"overlap (%@)",
                      (unsigned long)localDropped,
@@ -6498,7 +6498,7 @@ token:token
                              kSyncGistMsgLocalDroppedOverlapFormat,
                              descriptor];
     }
-    LCUpdaterLog(@"Cloud Sync quarantining %lu local entr%@ "
+    LCLogInfo(@"Cloud Sync quarantining %lu local entr%@ "
                  @"dropped by sanitization (%@)",
                  (unsigned long)localDropped,
                  localDropped == 1 ? @"y" : @"ies", descriptor);
@@ -7063,7 +7063,7 @@ token:token
                 }
             }
             if (verifyFailed) {
-                LCUpdaterLog(@"Cloud Sync readback verify failed: %@",
+                LCLogError(@"Cloud Sync readback verify failed: %@",
                              readbackFailure ?: @"not found");
             }
         }
@@ -8584,7 +8584,7 @@ token:token
                              deletableIds:deleteDuplicates
                                               ? allowedIds
                                               : nil];
-            LCUpdaterLog(@"Cloud Sync rotation failed after "
+            LCLogError(@"Cloud Sync rotation failed after "
                          @"creating a new copy; tracked as "
                          @"pending cleanup");
         }
@@ -8625,7 +8625,7 @@ token:token
              markSynced:YES];
     NSString *cleanupWarning = nil;
     if (!deleteDuplicates) {
-        LCUpdaterLog(@"Cloud Sync rotation: old copy not proven "
+        LCLogInfo(@"Cloud Sync rotation: old copy not proven "
                      @"in this account; listed copies left "
                      @"untouched");
         cleanupWarning = kSyncGistMsgOldCopyRemains;
@@ -8636,7 +8636,7 @@ token:token
         // delete the only verified copy on that evidence. The
         // pending-cleanup marker stays: the next sync that
         // verifies the new copy retries the deletion.
-        LCUpdaterLog(@"Cloud Sync rotation: new Gist unverified, "
+        LCLogInfo(@"Cloud Sync rotation: new Gist unverified, "
                      @"old copy left in place");
         cleanupWarning = kSyncGistMsgOldCopyRemains;
     } else {
@@ -9282,7 +9282,7 @@ token:token
                     [strongSelf hasSyncedBefore]);
             if (!mayDeleteListed && candidateIds.count) {
                 complete = NO;
-                LCUpdaterLog(@"Cloud Sync delete: stored copy not "
+                LCLogInfo(@"Cloud Sync delete: stored copy not "
                              @"proven in this account; listed "
                              @"copies left untouched");
             }
@@ -9372,7 +9372,7 @@ token:token
             if (!deleted) {
                 success = NO;
                 message = kSyncGistMsgDeleteFailed;
-                LCUpdaterLog(@"Cloud Sync gist delete incomplete: %@",
+                LCLogWarn(@"Cloud Sync gist delete incomplete: %@",
                              failure ?: kSyncGistMsgGeneric);
             } else {
                 strongSelf->_duplicateGistsFound = NO;

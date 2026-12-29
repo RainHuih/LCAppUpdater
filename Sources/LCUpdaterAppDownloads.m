@@ -1199,7 +1199,7 @@ static NSDictionary *LCUpdaterArchiveFileFingerprint(NSString *path);
                         removeObjectForKey:path];
                 }
                 [_cacheLock unlock];
-                LCUpdaterLog(@"Confirm pin expired (leaked pin?): %@",
+                LCLogWarn(@"Confirm pin expired (leaked pin?): %@",
                              path.lastPathComponent);
                 continue;
             }
@@ -1449,7 +1449,7 @@ static NSDictionary *LCUpdaterArchiveFileFingerprint(NSString *path);
     _pruneRetryAttempts[key] = @(attempts);
     if (attempts >= 20) {
         [_pruneRetryNextDates removeObjectForKey:key];
-        LCUpdaterLog(@"Archive prune delete failed %lu times, "
+        LCLogError(@"Archive prune delete failed %lu times, "
                      @"retry stopped until forced prune: %@ (%@)",
                      (unsigned long)attempts,
                      key.lastPathComponent,
@@ -1469,7 +1469,7 @@ static NSDictionary *LCUpdaterArchiveFileFingerprint(NSString *path);
     if (attempts == 1) {
         [self postChangeNotification];
     }
-    LCUpdaterLog(@"Archive prune delete failed, retry %lu "
+    LCLogWarn(@"Archive prune delete failed, retry %lu "
                  @"scheduled: %@ (%@)",
                  (unsigned long)attempts, key.lastPathComponent,
                  LCUpdaterLocalizedErrorMessage(error)
@@ -1554,7 +1554,7 @@ static NSDictionary *LCUpdaterArchiveFileFingerprint(NSString *path);
                        forBundleIdentifier:installedBundle
                                    boundAt:boundAt];
     if (changed) {
-        LCUpdaterLog(@"Auto-bound %@ -> %@ (%@)",
+        LCLogInfo(@"Auto-bound %@ -> %@ (%@)",
                      installedBundle, label,
                      decision == LCUpdaterAutoBindingDecisionRepoint
                          ? @"repoint" : @"create");
@@ -1676,7 +1676,7 @@ static BOOL LCUpdaterIndexEntryFingerprintMatches(
                 }
                 [self removeArchiveIndexForFileName:fileName];
                 droppedVisibleState = YES;
-                LCUpdaterLog(@"Archive index dropped (%@): %@",
+                LCLogWarn(@"Archive index dropped (%@): %@",
                              fingerprint ? @"file replaced externally"
                                          : @"file missing",
                              fileName);
@@ -1704,7 +1704,7 @@ static BOOL LCUpdaterIndexEntryFingerprintMatches(
                                          atDate:[NSDate date]]) {
             [_handoffs removeObjectForKey:path];
             droppedVisibleState = YES;
-            LCUpdaterLog(@"Install handoff dropped "
+            LCLogWarn(@"Install handoff dropped "
                          @"(file replaced externally): %@",
                          path.lastPathComponent);
         }
@@ -1752,7 +1752,7 @@ static BOOL LCUpdaterIndexEntryFingerprintMatches(
         case LCUpdaterBackupReleaseRetentionKeepProtected:
             return NO;
         case LCUpdaterBackupReleaseRetentionDeleteDeferred:
-            LCUpdaterLog(@"Pre-update backup delete deferred "
+            LCLogWarn(@"Pre-update backup delete deferred "
                          @"(pending handoff): %@", fileName);
             return NO;
         case LCUpdaterBackupReleaseRetentionDelete: {
@@ -1790,7 +1790,7 @@ static BOOL LCUpdaterIndexEntryFingerprintMatches(
                                    code:EPERM userInfo:nil];
                     [self recordPruneDeleteFailureForPath:key
                                                     error:rawError];
-                    LCUpdaterLog(
+                    LCLogWarn(
                         @"Pre-update backup delete refused "
                         @"(containment identity mismatch): %@",
                         fileName);
@@ -1808,7 +1808,7 @@ static BOOL LCUpdaterIndexEntryFingerprintMatches(
                 [_pruneRetryAttempts removeObjectForKey:key];
                 [_pruneRetryNextDates removeObjectForKey:key];
                 [self removeInFlightExemptionForPath:key];
-                LCUpdaterLog(@"Pre-update backup deleted after "
+                LCLogInfo(@"Pre-update backup deleted after "
                              @"designation release (keep 0): %@",
                              fileName);
                 [self postChangeNotification];
@@ -1816,7 +1816,7 @@ static BOOL LCUpdaterIndexEntryFingerprintMatches(
             }
             [self recordPruneDeleteFailureForPath:key
                                             error:rawError];
-            LCUpdaterLog(@"Pre-update backup delete deferred "
+            LCLogWarn(@"Pre-update backup delete deferred "
                          @"(keep 0): %@ (%@)", fileName,
                          LCUpdaterLocalizedErrorMessage(rawError)
                              ?: @"unknown error");
@@ -1884,7 +1884,7 @@ static BOOL LCUpdaterIndexEntryFingerprintMatches(
         return YES;
     }
     if (action == LCUpdaterStaleBackupIndexDropEntry) {
-        LCUpdaterLog(@"Stale backup index dropped (backup file "
+        LCLogWarn(@"Stale backup index dropped (backup file "
                      @"missing): %@", fileName);
         [self removeArchiveIndexForFileName:fileName];
     } else if (records.count) {
@@ -1926,7 +1926,7 @@ static BOOL LCUpdaterIndexEntryFingerprintMatches(
                 candidatePending);
         if (candidateAction ==
             LCUpdaterStaleBackupIndexDropEntry) {
-            LCUpdaterLog(@"Stale backup index dropped (backup "
+            LCLogWarn(@"Stale backup index dropped (backup "
                          @"file missing): %@", candidateFile);
             [self removeArchiveIndexForFileName:candidateFile];
             continue;
@@ -2182,7 +2182,7 @@ static NSString *LCUpdaterIndexBundleForDeclared(
                     strongSelf->_byTask[task] = download;
                     [strongSelf noteSingleTask:task
                                  declaredBytes:download.expectedSize.longLongValue];
-                    LCUpdaterLog(@"Download reconnected: %@ %@", download.appName, download.version);
+                    LCLogInfo(@"Download reconnected: %@ %@", download.appName, download.version);
                 } else {
                     [task cancel];
                 }
@@ -2269,7 +2269,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
         response.URL ?: task.originalRequest.URL, request.URL);
     BOOL dnsOK = LCUpdaterURLHostResolvesOnlyPublic(request.URL);
     BOOL limitOK = LCUpdaterRedirectHopWithinLimit(task);
-    LCUpdaterLog(@"Redirect %ld %@ -> %@ hop=%d dns=%d limit=%d",
+    LCLogDebug(@"Redirect %ld %@ -> %@ hop=%d dns=%d limit=%d",
                  (long)response.statusCode,
                  response.URL.host ?: @"?",
                  request.URL.host ?: @"?",
@@ -2349,7 +2349,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
     struct stat dirStat;
     if (lstat(dir.fileSystemRepresentation, &dirStat) != 0 ||
         !S_ISDIR(dirStat.st_mode)) {
-        LCUpdaterLog(
+        LCLogWarn(
             @"Resume directory is not a real directory; "
             @"refusing to use it");
         return nil;
@@ -2987,7 +2987,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
                 info.buildVersion, requireActualBuild)) {
             return item;
         }
-        LCUpdaterLog(@"Archive identity mismatch, skipping backup "
+        LCLogWarn(@"Archive identity mismatch, skipping backup "
                      @"candidate: %@ (index %@ %@, actual %@ %@ (%@))",
                      item.fileName, candidate.bundleIdentifier ?: @"?",
                      candidate.version ?: @"?",
@@ -3137,7 +3137,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
         result.preUpdateBackup = protectedFlag;
         result.preUpdateBackupForVersion =
             protectedFlag ? targetClean : nil;
-        LCUpdaterLog(@"Pre-update backup %@: %@ %@ (for %@)",
+        LCLogInfo(@"Pre-update backup %@: %@ %@ (for %@)",
                      protectedFlag ? @"protected" : @"unprotected",
                      result.appName, result.version,
                      targetVersion ?: @"?");
@@ -3194,7 +3194,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
                                                      designation);
         if ([self writeBackupDesignations:remaining
                               forFileName:key.lastPathComponent]) {
-            LCUpdaterLog(@"Pre-update backup designation released "
+            LCLogInfo(@"Pre-update backup designation released "
                          @"(%lu flow(s) remain): %@",
                          (unsigned long)remaining.count,
                          key.lastPathComponent);
@@ -3769,7 +3769,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
                         existing.backupDesignation;
                 }
             }
-            LCUpdaterLog(@"Install handoff merged with "
+            LCLogInfo(@"Install handoff merged with "
                          @"unfinished same-path handoff: %@",
                          key.lastPathComponent);
         }
@@ -3817,7 +3817,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
                     [self writeBackupDesignations:designations
                                       forFileName:
                                           backupKey.lastPathComponent]) {
-                    LCUpdaterLog(@"Pre-update backup awaiting install "
+                    LCLogWarn(@"Pre-update backup awaiting install "
                                  @"confirmation: %@",
                                  backupKey.lastPathComponent);
                 }
@@ -3828,7 +3828,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
         // (same defaults domain) together, so a process death
         // mid-install cannot keep one and lose the other.
         [self persistHandoffsOnQueue];
-        LCUpdaterLog(@"Install handoff recorded: %@ (bundle %@)", key.lastPathComponent, handoff.bundleIdentifier ?: @"unknown");
+        LCLogInfo(@"Install handoff recorded: %@ (bundle %@)", key.lastPathComponent, handoff.bundleIdentifier ?: @"unknown");
         self->_desiredReconcileInterval =
             LCUpdaterReconcileTimerInterval;
         [self syncReconcileTimerForPending:YES];
@@ -4461,7 +4461,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
                         }
                     }
                     changed = YES;
-                    LCUpdaterLog(@"Install handoff dropped "
+                    LCLogWarn(@"Install handoff dropped "
                                  @"(superseded by later install): %@",
                                  path.lastPathComponent);
                 }
@@ -4619,7 +4619,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
             [_handoffs removeObjectForKey:path];
             [self removeArchiveIndexForFileName:path.lastPathComponent];
             changed = YES;
-            LCUpdaterLog(@"Install handoff dropped (archive missing or unsafe): %@", path.lastPathComponent);
+            LCLogWarn(@"Install handoff dropped (archive missing or unsafe): %@", path.lastPathComponent);
             continue;
         }
         // Ambiguous finished keep-0 retry: proven succeeded but
@@ -4680,7 +4680,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
                 handoff.ambiguousFinished = ambiguousNow;
                 changed = YES;
                 if (ambiguousNow) {
-                    LCUpdaterLog(@"Install finished but attribution "
+                    LCLogInfo(@"Install finished but attribution "
                                  @"ambiguous; retaining handoff for "
                                  @"keep-0 retry: %@",
                                  path.lastPathComponent);
@@ -4766,7 +4766,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
                 }
                 [_handoffs removeObjectForKey:path];
                 changed = YES;
-                LCUpdaterLog(@"Install handoff protection expired: %@",
+                LCLogWarn(@"Install handoff protection expired: %@",
                              path.lastPathComponent);
             }
             continue;
@@ -4806,7 +4806,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
                     wasAmbiguousFinished;
                 handoff.ambiguousFinished = NO;
                 changed = YES;
-                LCUpdaterLog(@"Install handoff finished (keep 0, %@): %@",
+                LCLogInfo(@"Install handoff finished (keep 0, %@): %@",
                              [autoDeletePaths containsObject:path]
                                  ? @"proven"
                                  : (ambiguousRetain ? @"ambiguous"
@@ -4838,7 +4838,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
                 }
                 [_handoffs removeObjectForKey:path];
                 changed = YES;
-                LCUpdaterLog(@"Install finished; releasing protection and retaining archive: %@",
+                LCLogInfo(@"Install finished; releasing protection and retaining archive: %@",
                              path.lastPathComponent);
                 continue;
             }
@@ -4869,7 +4869,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
                 }
                 [_handoffs removeObjectForKey:path];
                 changed = YES;
-                LCUpdaterLog(@"Install handoff released (retaining %lu): %@", (unsigned long)keep, path.lastPathComponent);
+                LCLogInfo(@"Install handoff released (retaining %lu): %@", (unsigned long)keep, path.lastPathComponent);
             }
             continue;
         }
@@ -4963,7 +4963,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
         }
         if (LCUpdaterCompletedDeleteBlockedByExemptions(
                 exemptReasons, pendingOutcomeStale)) {
-            LCUpdaterLog(@"Keep-0 auto-delete deferred "
+            LCLogWarn(@"Keep-0 auto-delete deferred "
                          @"(exempt %lu): %@",
                          (unsigned long)exemptReasons,
                          path.lastPathComponent);
@@ -4977,7 +4977,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
                 [_handoffs removeObjectForKey:path];
             }
             changed = YES;
-            LCUpdaterLog(@"Install handoff dropped "
+            LCLogWarn(@"Install handoff dropped "
                          @"(file replaced): %@",
                          path.lastPathComponent);
             continue;
@@ -5000,7 +5000,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
         }
         [_cacheLock unlock];
         if (confirmPinned) {
-            LCUpdaterLog(@"Keep-0 auto-delete deferred "
+            LCLogWarn(@"Keep-0 auto-delete deferred "
                          @"(confirm pin): %@",
                          path.lastPathComponent);
             continue;
@@ -5013,7 +5013,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
                 [_handoffs removeObjectForKey:path];
             }
             changed = YES;
-            LCUpdaterLog(@"Archive auto-deleted after confirmed install (keep 0): %@", path.lastPathComponent);
+            LCLogInfo(@"Archive auto-deleted after confirmed install (keep 0): %@", path.lastPathComponent);
         } else {
             LCUpdaterArchiveDeleteFailure failure = LCUpdaterClassifyArchiveDeleteError(rawError);
             if (failure == LCUpdaterArchiveDeleteFailureBusy &&
@@ -5023,7 +5023,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
                 // retry at the minimum backoff spins forever.
                 handoff.deleteAttempts++;
                 changed = YES;
-                LCUpdaterLog(@"Auto-delete deferred (busy, attempt %lu): %@",
+                LCLogWarn(@"Auto-delete deferred (busy, attempt %lu): %@",
                              (unsigned long)handoff.deleteAttempts,
                              path.lastPathComponent);
             } else if (LCUpdaterAutoDeleteShouldRetry(
@@ -5033,7 +5033,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
                 // with nothing left to delete it.
                 handoff.deleteAttempts++;
                 changed = YES;
-                LCUpdaterLog(@"Auto-delete deferred (attempt %lu): %@ (%@)",
+                LCLogWarn(@"Auto-delete deferred (attempt %lu): %@ (%@)",
                              (unsigned long)handoff.deleteAttempts,
                              path.lastPathComponent,
                              LCUpdaterLocalizedErrorMessage(rawError)
@@ -5057,7 +5057,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
                     [_handoffs removeObjectForKey:path];
                 }
                 changed = YES;
-                LCUpdaterLog(@"Auto-delete failed; retained file and released handoff: %@ (%@)",
+                LCLogWarn(@"Auto-delete failed; retained file and released handoff: %@ (%@)",
                              path.lastPathComponent, LCUpdaterLocalizedErrorMessage(rawError) ?: @"unknown error");
             }
         }
@@ -5109,7 +5109,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
                               LCUpdaterArchivePathKey(item.filePath)];
                 }
                 if (remaining.count != records.count) {
-                    LCUpdaterLog(@"Pre-update backup designation(s) "
+                    LCLogInfo(@"Pre-update backup designation(s) "
                                  @"expired before handoff: %@ "
                                  @"(%lu remain)",
                                  item.fileName,
@@ -5257,7 +5257,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
                     continue;
                 }
                 if (superseded) {
-                    LCUpdaterLog(@"Pre-update backup designation "
+                    LCLogInfo(@"Pre-update backup designation "
                                  @"superseded by later install: %@",
                                  item.fileName);
                 }
@@ -5291,7 +5291,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
                             remaining = @[];
                             changed = YES;
                         }
-                        LCUpdaterLog(@"Pre-update backup delete "
+                        LCLogInfo(@"Pre-update backup delete "
                                      @"deferred (exempt): %@",
                                      item.fileName);
                     } else {
@@ -5307,7 +5307,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
                             }
                             remaining = @[];
                             changed = YES;
-                            LCUpdaterLog(@"Pre-update backup deleted "
+                            LCLogInfo(@"Pre-update backup deleted "
                                          @"after %@ (keep 0): %@",
                                          superseded
                                              ? @"superseding install"
@@ -5338,7 +5338,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
                                 remaining = @[];
                                 changed = YES;
                             }
-                            LCUpdaterLog(@"Pre-update backup delete "
+                            LCLogInfo(@"Pre-update backup delete "
                                          @"deferred (keep 0): %@ (%@)",
                                          item.fileName,
                                          LCUpdaterLocalizedErrorMessage(
@@ -5360,7 +5360,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
                     if (!remaining.count) {
                         pruneAfterBackupRelease = YES;
                     }
-                    LCUpdaterLog(@"Pre-update backup released after "
+                    LCLogInfo(@"Pre-update backup released after "
                                  @"%@ (retaining %lu, "
                                  @"%lu designation(s) remain): %@",
                                  superseded
@@ -5792,16 +5792,16 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
         download.errorMessage = LCUpdaterLocalizedErrorMessage(error);
         if (download.state == LCUpdaterAppDownloadStateCancelled) {
             [_downloads removeObject:download];
-            LCUpdaterLog(@"Download cancelled: %@ %@", download.appName, download.version);
+            LCLogWarn(@"Download cancelled: %@ %@", download.appName, download.version);
         } else {
-            LCUpdaterLog(@"Download failed: %@ %@ (%@)", download.appName, download.version, LCUpdaterLocalizedErrorMessage(error));
+            LCLogError(@"Download failed: %@ %@ (%@)", download.appName, download.version, LCUpdaterLocalizedErrorMessage(error));
         }
     } else {
         download.state = LCUpdaterAppDownloadStateFinished;
         download.archivedFileURL = fileURL;
         [self noteInFlightExemptionForPath:fileURL.path];
         [_downloads removeObject:download];
-        LCUpdaterLog(@"Download finished: %@ %@ -> %@", download.appName, download.version, fileURL.lastPathComponent ?: @"");
+        LCLogInfo(@"Download finished: %@ %@ -> %@", download.appName, download.version, fileURL.lastPathComponent ?: @"");
     }
     NSArray *blocks = [waiters copy] ?: @[];
     if (blocks.count) {
@@ -6045,7 +6045,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
                 // partial/resume state, and restart fresh — the
                 // same discard+re-probe the paused path gets on
                 // resume, done now because no resume is coming.
-                LCUpdaterLog(@"Download metadata corrected "
+                LCLogInfo(@"Download metadata corrected "
                              @"mid-flight, restarting: %@ %@",
                              existing.appName, existing.version);
                 if (existing.multiTotalBytes > 0 ||
@@ -6125,12 +6125,12 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
         // hash matches itself): re-download over it instead
         // of skipping forever. A readable bundle mismatch
         // reuses: the confirm card warns expected vs actual.
-        LCUpdaterLog(@"Download archived copy is not a complete IPA, re-downloading: %@ %@",
+        LCLogWarn(@"Download archived copy is not a complete IPA, re-downloading: %@ %@",
                      request.appName, request.version);
         archived = nil;
     }
     if (archived) {
-        LCUpdaterLog(@"Download skipped (already archived): %@ %@", request.appName, request.version);
+        LCLogWarn(@"Download skipped (already archived): %@ %@", request.appName, request.version);
         // A stale paused/failed entry for the same URL must not sit
         // next to the archived IPA on the Downloads page (N3) — the
         // download is done; drop the entry and its resume data.
@@ -6205,7 +6205,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
         NSMutableArray *waiters = [NSMutableArray arrayWithObject:[completion copy]];
         _waitersByURL[key] = waiters;
     }
-    LCUpdaterLog(@"Download started: %@ %@", request.appName, request.version);
+    LCLogInfo(@"Download started: %@ %@", request.appName, request.version);
     [self startTaskForDownload:download resumeData:nil];
     [self postChangeNotification];
     return download;
@@ -6299,7 +6299,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
                 download.errorMessageKey = messageKey;
                 download.errorMessageArguments = nil;
                 download.errorMessage = LCLocalized(messageKey);
-                LCUpdaterLog(@"Download resume DNS check failed, parked paused: %@ %@",
+                LCLogWarn(@"Download resume DNS check failed, parked paused: %@ %@",
                              download.appName, download.version);
                 [self postChangeNotification];
             } else {
@@ -6344,7 +6344,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
             download.errorMessageKey = messageKey;
             download.errorMessageArguments = nil;
             download.errorMessage = LCLocalized(messageKey);
-            LCUpdaterLog(@"Download range resume needs a fresh "
+            LCLogInfo(@"Download range resume needs a fresh "
                          @"link, partial kept: %@ %@",
                          download.appName, download.version);
             [self postChangeNotification];
@@ -6366,7 +6366,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
             // resuming would splice in more. Discard it and let
             // the fresh path below re-probe (which now requires
             // a validator) or download single-connection.
-            LCUpdaterLog(@"Download range partial discarded (no validator): %@ %@",
+            LCLogWarn(@"Download range partial discarded (no validator): %@ %@",
                          download.appName, download.version);
             [self discardMultiDownload:download];
             download.receivedBytes = 0;
@@ -6382,7 +6382,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
             if (![self freeSpaceAllowsDownload:download
                                         needed:remaining
                                         atPath:[self resumeDataDirectory]]) {
-                LCUpdaterLog(@"Download range resume disk precheck failed: %@ need %lld",
+                LCLogError(@"Download range resume disk precheck failed: %@ need %lld",
                              download.appName, remaining);
                 [self failMultiDownload:download
                                   error:LCUpdaterDownloadErrorWithKey(
@@ -6408,7 +6408,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
         if (![self freeSpaceAllowsDownload:download
                                     needed:needed
                                     atPath:[self archiveDirectory]]) {
-            LCUpdaterLog(@"Download disk precheck failed: %@ need %lld",
+            LCLogError(@"Download disk precheck failed: %@ need %lld",
                          download.appName, needed);
             if (resumeData.length) {
                 [self clearResumeDataForDownload:download];
@@ -6449,7 +6449,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
             // Corrupt resume data throws NSInvalidArgumentException and
             // would kill the whole LiveContainer process on this serial
             // queue — drop it and start fresh instead (B2).
-            LCUpdaterLog(@"Download resume data corrupt, starting fresh: %@ %@ (%@)", download.appName, download.version, exception.reason ?: @"");
+            LCLogWarn(@"Download resume data corrupt, starting fresh: %@ %@ (%@)", download.appName, download.version, exception.reason ?: @"");
             [self clearResumeDataForDownload:download];
             download.resumeFileName = nil;
             if (redactedURL) {
@@ -6519,7 +6519,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
             download.errorMessageKey = messageKey;
             download.errorMessageArguments = nil;
             download.errorMessage = LCLocalized(messageKey);
-            LCUpdaterLog(@"Download resume blob host DNS check "
+            LCLogInfo(@"Download resume blob host DNS check "
                          @"failed, parked paused: %@ %@",
                          download.appName, download.version);
             [self postChangeNotification];
@@ -6556,7 +6556,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
     NSURLSessionDataTask *task = [_session dataTaskWithRequest:request];
     download.probeTask = task;
     _byDataTask[task] = context;
-    LCUpdaterLog(@"Download range probe: %@ %@", download.appName, download.version);
+    LCLogInfo(@"Download range probe: %@ %@", download.appName, download.version);
     [task resume];
 }
 
@@ -6574,7 +6574,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
         (download.expectedBytes > 0 &&
          download.expectedBytes <= LCUpdaterRangeDownloadMaxBytes / 2 &&
          totalBytes > download.expectedBytes * 2 + 64LL * 1024 * 1024)) {
-        LCUpdaterLog(@"Download range total rejected: %@ probed %lld expected %lld",
+        LCLogWarn(@"Download range total rejected: %@ probed %lld expected %lld",
                      download.appName, totalBytes, download.expectedBytes);
         [self completeDownload:download archivedFileURL:nil
                          error:LCUpdaterDownloadErrorWithKey(
@@ -6591,7 +6591,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
         // same-size resource replaced mid-download. Ranges are
         // only a speed-up; without proof of one version the
         // single-connection path is the correct download.
-        LCUpdaterLog(@"Download range probe has no validator, single connection: %@ %@",
+        LCLogWarn(@"Download range probe has no validator, single connection: %@ %@",
                      download.appName, download.version);
         [self startSingleTaskForDownload:download resumeData:nil
                            provenanceKey:[self provenanceKeyForIdentity:
@@ -6630,7 +6630,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
     if (![self freeSpaceAllowsDownload:download
                                 needed:totalBytes
                                 atPath:dir]) {
-        LCUpdaterLog(@"Download range disk precheck failed: %@ need %lld", download.appName, totalBytes);
+        LCLogError(@"Download range disk precheck failed: %@ need %lld", download.appName, totalBytes);
         [fm removeItemAtPath:path error:nil];
         [self completeDownload:download archivedFileURL:nil
                          error:LCUpdaterDownloadErrorWithKey(
@@ -6657,7 +6657,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
     @try {
         [handle truncateFileAtOffset:(unsigned long long)totalBytes];
     } @catch (NSException *exception) {
-        LCUpdaterLog(@"Download range preallocate failed: %@ (%@)",
+        LCLogError(@"Download range preallocate failed: %@ (%@)",
                      download.appName, exception.reason ?: @"");
         [handle closeFile];
         [fm removeItemAtPath:path error:nil];
@@ -6683,7 +6683,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
     download.expectedBytes = totalBytes;
     download.lastSpeedSampleTime = 0;
     download.lastSpeedSampleBytes = 0;
-    LCUpdaterLog(@"Download multi-thread: %@ %@ (%lld bytes, %lu chunks)",
+    LCLogInfo(@"Download multi-thread: %@ %@ (%lld bytes, %lu chunks)",
                  download.appName, download.version, totalBytes,
                  (unsigned long)chunks.count);
     // Persist immediately + per completed chunk: process death
@@ -6869,7 +6869,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
 /// Ranges stopped working mid-download: restart single-connection.
 /// This is never a download failure by itself. On _queue.
 - (void)fallBackToSingleForDownload:(LCUpdaterAppDownload *)download {
-    LCUpdaterLog(@"Download ranges rejected, single connection: %@ %@",
+    LCLogWarn(@"Download ranges rejected, single connection: %@ %@",
                  download.appName, download.version);
     [self discardMultiDownload:download];
     download.receivedBytes = 0;
@@ -7106,7 +7106,7 @@ didReceiveResponse:(NSURLResponse *)response
                 context.writeFailed = YES;
             }
             if (failure && strongSelf) {
-                LCUpdaterLog(
+                LCLogError(
                     @"Download range write failed: %@ (%@)",
                     download.appName, failure.reason ?: @"");
                 dispatch_async(strongSelf->_queue, ^{
@@ -7332,7 +7332,7 @@ didReceiveResponse:(NSURLResponse *)response
             // verifyStagedDownload: parks the .part as Paused
             // (resume re-verifies it) instead of committing.
             download.pauseRequested = YES;
-            LCUpdaterLog(@"Download pause parks staged file: %@ %@", download.appName, download.version);
+            LCLogInfo(@"Download pause parks staged file: %@ %@", download.appName, download.version);
             finish(LCUpdaterDownloadControlApplied);
             return;
         }
@@ -7383,7 +7383,7 @@ didReceiveResponse:(NSURLResponse *)response
                 [self updateMultiReceivedBytes:download];
                 [self storeMultiResumeStateForDownload:download];
             }
-            LCUpdaterLog(@"Download paused: %@ %@", download.appName, download.version);
+            LCLogWarn(@"Download paused: %@ %@", download.appName, download.version);
             [self postChangeNotification];
             finish(LCUpdaterDownloadControlApplied);
             return;
@@ -7401,7 +7401,7 @@ didReceiveResponse:(NSURLResponse *)response
         BOOL credentialBearing =
             [self taskRequestCarriesCredentials:task] ||
             LCUpdaterURLCarriesCredentials(download.remoteURL);
-        LCUpdaterLog(@"Download paused: %@ %@", download.appName, download.version);
+        LCLogWarn(@"Download paused: %@ %@", download.appName, download.version);
         [task cancelByProducingResumeData:^(NSData *resumeData) {
             dispatch_async(self->_queue, ^{
                 [self->_byTask removeObjectForKey:task];
@@ -7481,7 +7481,7 @@ didReceiveResponse:(NSURLResponse *)response
                     [self clearResumeDataForDownload:download];
                     download.resumeFileName = nil;
                     download.receivedBytes = 0;
-                    LCUpdaterLog(@"Download pause kept no resume data (credential-bearing request): %@ %@", download.appName, download.version);
+                    LCLogInfo(@"Download pause kept no resume data (credential-bearing request): %@ %@", download.appName, download.version);
                 } else if (resumeData.length) {
                     if (![self storeResumeData:resumeData
                                    forDownload:download]) {
@@ -7492,7 +7492,7 @@ didReceiveResponse:(NSURLResponse *)response
                     // the entry, but resuming restarts from scratch.
                     [self clearResumeDataForDownload:download];
                     download.resumeFileName = nil;
-                    LCUpdaterLog(@"Download pause has no resume data (server does not support ranges): %@ %@", download.appName, download.version);
+                    LCLogInfo(@"Download pause has no resume data (server does not support ranges): %@ %@", download.appName, download.version);
                 }
                 [self postChangeNotification];
                 finish(LCUpdaterDownloadControlApplied);
@@ -7617,7 +7617,7 @@ didReceiveResponse:(NSURLResponse *)response
         if (!resumeData.length && download.multiTotalBytes == 0) {
             download.receivedBytes = 0;
         }
-        LCUpdaterLog(@"Download %@ : %@ %@", restart ? @"restarted" : @"resumed", download.appName, download.version);
+        LCLogInfo(@"Download %@ : %@ %@", restart ? @"restarted" : @"resumed", download.appName, download.version);
         [self startTaskForDownload:download resumeData:resumeData];
         [self postChangeNotification];
         finish(LCUpdaterDownloadControlApplied);
@@ -7663,7 +7663,7 @@ didReceiveResponse:(NSURLResponse *)response
             } else {
                 download.cancelRequested = YES;
                 download.pauseRequested = NO;
-                LCUpdaterLog(@"Download cancel intercepts verification: %@ %@", download.appName, download.version);
+                LCLogInfo(@"Download cancel intercepts verification: %@ %@", download.appName, download.version);
                 finish(LCUpdaterDownloadControlApplied);
                 return;
             }
@@ -7695,7 +7695,7 @@ didReceiveResponse:(NSURLResponse *)response
                 return;
             }
         }
-        LCUpdaterLog(@"Download cancelled: %@ %@", download.appName, download.version);
+        LCLogWarn(@"Download cancelled: %@ %@", download.appName, download.version);
         // Recorded before cancelling: if a pause is in flight
         // the task is already cancelling and didComplete will
         // not finalize — the pause callback (or the pausing
@@ -7755,7 +7755,7 @@ didReceiveResponse:(NSURLResponse *)response
     if (LCUpdaterURLCarriesCredentials(download.remoteURL)) {
         [self clearResumeDataForDownload:download];
         download.resumeFileName = nil;
-        LCUpdaterLog(@"Download pause kept no resume data (credential-bearing URL): %@ %@", download.appName, download.version);
+        LCLogInfo(@"Download pause kept no resume data (credential-bearing URL): %@ %@", download.appName, download.version);
         return NO;
     }
     if (![self ensureResumeDataDirectory]) {
@@ -7779,7 +7779,7 @@ didReceiveResponse:(NSURLResponse *)response
                    options:NSDataWritingAtomic |
                        NSDataWritingFileProtectionCompleteUntilFirstUserAuthentication
                      error:&writeError]) {
-        LCUpdaterLog(@"Download pause failed to save resume data: %@ %@", download.appName, download.version);
+        LCLogError(@"Download pause failed to save resume data: %@ %@", download.appName, download.version);
         [self clearResumeDataForDownload:download];
         download.resumeFileName = nil;
         return NO;
@@ -7968,7 +7968,7 @@ didReceiveResponse:(NSURLResponse *)response
         }
     }
     if (!partialSynced) {
-        LCUpdaterLog(@"Download multi partial sync failed, "
+        LCLogError(@"Download multi partial sync failed, "
                      @"journaling no completed chunks: %@",
                      download.appName);
     }
@@ -8127,7 +8127,7 @@ didReceiveResponse:(NSURLResponse *)response
         }
     }
     if (swept) {
-        LCUpdaterLog(@"Resume orphan sweep: %lu files, %lld bytes",
+        LCLogWarn(@"Resume orphan sweep: %lu files, %lld bytes",
                      (unsigned long)swept, sweptBytes);
     }
 }
@@ -8677,7 +8677,7 @@ didFinishDownloadingToURL:(NSURL *)location {
         NSData *head = [fh readDataOfLength:4];
         [fh closeFile];
         [head getBytes:magic length:MIN(head.length, 4)];
-        LCUpdaterLog(@"Download IPA structure reject: size=%lld magic=%02x%02x%02x%02x %@ %@",
+        LCLogInfo(@"Download IPA structure reject: size=%lld magic=%02x%02x%02x%02x %@ %@",
                      size, magic[0], magic[1], magic[2], magic[3],
                      download.appName ?: @"", download.version ?: @"");
         download.finishError = LCUpdaterDownloadErrorWithKey(@"The download is not a valid IPA file (it may be a login or error page). Not saved.", nil);
@@ -8689,7 +8689,7 @@ didFinishDownloadingToURL:(NSURL *)location {
         // rounded size. Keep the file; the confirm sheet
         // warns with declared vs actual. SHA-256 (when
         // declared) is still enforced at commit.
-        LCUpdaterLog(@"Download size differs from declared (%lld != %lld), keeping: %@ %@",
+        LCLogInfo(@"Download size differs from declared (%lld != %lld), keeping: %@ %@",
                      size, declaredSize.longLongValue,
                      download.appName ?: @"", download.version ?: @"");
     }
@@ -8714,7 +8714,7 @@ didFinishDownloadingToURL:(NSURL *)location {
             NSUUID.UUID.UUIDString];
     NSError *moveError = nil;
     if (![fm moveItemAtPath:path toPath:staged error:&moveError]) {
-        LCUpdaterLog(@"Download stage move failed: %@ (%@)",
+        LCLogError(@"Download stage move failed: %@ (%@)",
                      download.appName,
                      moveError.localizedDescription ?: @"unknown");
         download.finishError = LCUpdaterDownloadErrorWithKey(@"Could not save the downloaded IPA file.", nil);
@@ -8773,11 +8773,11 @@ didFinishDownloadingToURL:(NSURL *)location {
         // the fully-downloaded file and the Paused entry
         // never restored, forcing a whole re-download.
         if (![self storeStagedResumeStateForDownload:download]) {
-            LCUpdaterLog(@"Staged download park journal failed, "
+            LCLogError(@"Staged download park journal failed, "
                          @"pause is in-memory only: %@ %@",
                          download.appName, download.version);
         }
-        LCUpdaterLog(@"Staged download parked paused: %@ %@",
+        LCLogWarn(@"Staged download parked paused: %@ %@",
                      download.appName, download.version);
         [self postChangeNotification];
         return;
@@ -8787,7 +8787,7 @@ didFinishDownloadingToURL:(NSURL *)location {
         LCUpdaterRemoveContainedRegularFile(staged, archiveDir, nil);
         download.stagedPath = nil;
         download.verifying = NO;
-        LCUpdaterLog(@"Staged download dropped (no longer downloading): %@ %@", download.appName, download.version);
+        LCLogWarn(@"Staged download dropped (no longer downloading): %@ %@", download.appName, download.version);
         return;
     }
     // Re-judge the staged bytes themselves: the structural
@@ -8824,7 +8824,7 @@ didFinishDownloadingToURL:(NSURL *)location {
             stagedInfo.bundleIdentifier, stagedInfo.version,
             stagedInfo.buildVersion, identity.bundleIdentifier,
             identity.declaredVersion, identity.declaredBuild)) {
-        LCUpdaterLog(@"Download identity unreadable (declared %@ %@, actual %@ %@), not saved: %@",
+        LCLogWarn(@"Download identity unreadable (declared %@ %@, actual %@ %@), not saved: %@",
                      identity.bundleIdentifier ?: @"-",
                      identity.declaredVersion ?: @"-",
                      stagedInfo.bundleIdentifier ?: @"-",
@@ -8888,12 +8888,12 @@ didFinishDownloadingToURL:(NSURL *)location {
                 : @"Could not save the downloaded IPA file.");
         if (!protectedDestination && !shaMismatch &&
             !commitCancelled) {
-            LCUpdaterLog(@"Download commit failed: %@ %@ (%@)",
+            LCLogError(@"Download commit failed: %@ %@ (%@)",
                          download.appName, download.version,
                          commitError.localizedDescription ?: @"unknown");
         }
         if (protectedDestination) {
-            LCUpdaterLog(@"Download commit refused (install-protected destination): %@ %@",
+            LCLogWarn(@"Download commit refused (install-protected destination): %@ %@",
                          download.appName, download.version);
         }
         LCUpdaterRemoveContainedRegularFile(staged, archiveDir, nil);

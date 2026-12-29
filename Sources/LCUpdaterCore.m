@@ -54,7 +54,7 @@ LCUpdaterSigningReadiness LCUpdaterSigningReadinessForUtils(Class utils, Class s
         *outSelector = NULL;
     }
     if (!utils) {
-        LCUpdaterLog(@"Signing API unavailable");
+        LCLogWarn(@"Signing API unavailable");
         return LCUpdaterSigningNoAPI;
     }
     // 1.5.18: LC renamed the signing entry — current LC exposes
@@ -70,13 +70,13 @@ LCUpdaterSigningReadiness LCUpdaterSigningReadinessForUtils(Class utils, Class s
     } else if ([utils respondsToSelector:oldSel]) {
         signSel = oldSel;
     } else {
-        LCUpdaterLog(@"Signing API unavailable");
+        LCLogWarn(@"Signing API unavailable");
         return LCUpdaterSigningNoAPI;
     }
     SEL certSel = NSSelectorFromString(@"certificateData");
     SEL passSel = NSSelectorFromString(@"certificatePassword");
     if (![utils respondsToSelector:certSel] || !shared || ![shared respondsToSelector:passSel]) {
-        LCUpdaterLog(@"Signing certificate unavailable");
+        LCLogWarn(@"Signing certificate unavailable");
         return LCUpdaterSigningNoCertificate;
     }
     NSData *cert = nil;
@@ -85,18 +85,18 @@ LCUpdaterSigningReadiness LCUpdaterSigningReadinessForUtils(Class utils, Class s
         cert = ((LCIdImp)objc_msgSend)(utils, certSel);
         pass = ((LCIdImp)objc_msgSend)(shared, passSel);
     } @catch (__unused NSException *exception) {
-        LCUpdaterLog(@"Signing certificate unavailable");
+        LCLogWarn(@"Signing certificate unavailable");
         return LCUpdaterSigningNoCertificate;
     }
     if (![cert isKindOfClass:[NSData class]] || cert.length == 0 ||
         ![pass isKindOfClass:[NSString class]] || pass.length == 0) {
-        LCUpdaterLog(@"Signing certificate unavailable");
+        LCLogWarn(@"Signing certificate unavailable");
         return LCUpdaterSigningNoCertificate;
     }
     if (outSelector) {
         *outSelector = signSel;
     }
-    LCUpdaterLog(@"Signing selector resolved: %@", NSStringFromSelector(signSel));
+    LCLogDebug(@"Signing selector resolved: %@", NSStringFromSelector(signSel));
     return LCUpdaterSigningReady;
 }
 
@@ -130,7 +130,7 @@ BOOL LCUpdaterIsHostUI(void) {
                 isEqualToString:@"UIAddOns"];
         static dispatch_once_t hostLogOnce;
         dispatch_once(&hostLogOnce, ^{
-            LCUpdaterLog(
+            LCLogDebug(
                 @"IsHostUI guestAppInfo keys=%@ uiAddOns=%d",
                 [guestInfo.allKeys
                     componentsJoinedByString:@","],
@@ -149,7 +149,7 @@ BOOL LCUpdaterIsHostUI(void) {
     if ([guestId isKindOfClass:[NSString class]] && [(NSString *)guestId length] > 0) {
         static dispatch_once_t guestLogOnce;
         dispatch_once(&guestLogOnce, ^{
-            LCUpdaterLog(@"IsHostUI rejected: lcGuestAppId set");
+            LCLogWarn(@"IsHostUI rejected: lcGuestAppId set");
         });
         return NO;
     }
@@ -379,7 +379,7 @@ NSString *LCUpdaterHomePath(void) {
     // tweaks mutations are guarded in the tweak manager.
     // Log the probed status once (-1 = host does not
     // expose it; no guard then).
-    LCUpdaterLog(@"multiLCStatus=%ld",
+    LCLogDebug(@"multiLCStatus=%ld",
                  (long)LCUpdaterMultiLCStatus());
     // LCAppModel alignment (migration doc PR3): parse host
     // apps/hiddenApps defensively and log element class +
@@ -404,11 +404,11 @@ NSString *LCUpdaterHomePath(void) {
                         value,
                         [name isEqualToString:@"hiddenApps"],
                         stats);
-                LCUpdaterLog(@"Host %@ probe: records=%lu "
+                LCLogDebug(@"Host %@ probe: records=%lu "
                              @"stats=%@", name,
                              (unsigned long)records.count, stats);
             } else {
-                LCUpdaterLog(@"Host %@ probe: unavailable", name);
+                LCLogWarn(@"Host %@ probe: unavailable", name);
             }
         }
     }
@@ -436,7 +436,7 @@ NSString *LCUpdaterHomePath(void) {
             if (!core || !LCUpdaterIsHostUI()) {
                 return;
             }
-            LCUpdaterLog(@"LCUIAppListDidChange: "
+            LCLogDebug(@"LCUIAppListDidChange: "
                          @"refreshing installed");
             [core refreshInBackgroundBypassingThrottle:YES];
         });
@@ -544,7 +544,7 @@ static void LCAppUpdaterMigrateToUIAddOns(void) {
             Dl_info info;
             if (!dladdr((const void *)LCUpdaterIsHostUI,
                         &info) || !info.dli_fname) {
-                LCUpdaterLog(@"UIAddOns migration skipped: "
+                LCLogWarn(@"UIAddOns migration skipped: "
                              @"no self path");
                 return;
             }
@@ -554,7 +554,7 @@ static void LCAppUpdaterMigrateToUIAddOns(void) {
             if (lstat(selfPath.fileSystemRepresentation,
                       &selfStat) != 0 ||
                 !S_ISREG(selfStat.st_mode)) {
-                LCUpdaterLog(@"UIAddOns migration skipped: "
+                LCLogWarn(@"UIAddOns migration skipped: "
                              @"self not a regular file");
                 return;
             }
@@ -594,7 +594,7 @@ static void LCAppUpdaterMigrateToUIAddOns(void) {
                     // deletion marker no longer applies.
                     LCUpdaterUIAddOnsClearTombstone(root);
                     tombstone = NO;
-                    LCUpdaterLog(@"UIAddOns tombstone cleared: "
+                    LCLogInfo(@"UIAddOns tombstone cleared: "
                                  @"copy present again");
                 }
                 BOOL identical = NO;
@@ -619,7 +619,7 @@ static void LCAppUpdaterMigrateToUIAddOns(void) {
                         targetExists, identical, tombstone,
                         targetIsSymlink, targetNewer);
                 if (action != LCUpdaterUIAddOnsMigrationCopy) {
-                    LCUpdaterLog(
+                    LCLogWarn(
                         @"UIAddOns migration skipped "
                         @"action=%ld root=%@",
                         (long)action, root.lastPathComponent);
@@ -632,7 +632,7 @@ static void LCAppUpdaterMigrateToUIAddOns(void) {
                    withIntermediateDirectories:YES
                                     attributes:nil
                                          error:&error]) {
-                    LCUpdaterLog(
+                    LCLogError(
                         @"UIAddOns migration failed: "
                         @"mkdir %@", error);
                     continue;
@@ -648,7 +648,7 @@ static void LCAppUpdaterMigrateToUIAddOns(void) {
                      !racedPresent) ||
                     (racedPresent &&
                      !S_ISREG(racedStat.st_mode))) {
-                    LCUpdaterLog(@"UIAddOns migration skipped: "
+                    LCLogWarn(@"UIAddOns migration skipped: "
                                  @"tombstone/symlink raced in");
                     continue;
                 }
@@ -666,12 +666,12 @@ static void LCAppUpdaterMigrateToUIAddOns(void) {
                     ok = selfSHA.length &&
                         [selfSHA isEqualToString:copiedSHA];
                     if (!ok) {
-                        LCUpdaterLog(
+                        LCLogDebug(
                             @"UIAddOns migration verify "
                             @"failed: SHA mismatch after copy");
                     }
                 }
-                LCUpdaterLog(@"UIAddOns migration %@ -> %@",
+                LCLogDebug(@"UIAddOns migration %@ -> %@",
                              ok ? @"copied" : @"failed",
                              target);
             }
@@ -705,11 +705,11 @@ static BOOL LCAppUpdaterSelectHostTabNamed(NSString *tag) {
     @try {
         BOOL ok = ((BOOL (*)(id, SEL, id))objc_msgSend)(
             helper, sel, tag);
-        LCUpdaterLog(@"Host tab selectTab %@ %@",
+        LCLogDebug(@"Host tab selectTab %@ %@",
                      tag, ok ? @"ok" : @"rejected");
         return ok;
     } @catch (NSException *exception) {
-        LCUpdaterLog(@"Host tab selectTab %@ failed: %@",
+        LCLogError(@"Host tab selectTab %@ failed: %@",
                      tag, exception);
         return NO;
     }
@@ -794,7 +794,7 @@ static BOOL LCAppUpdaterVerifyHostTabRegistration(
     LCAppUpdaterHostTabRegisteredFlag =
         LCUpdaterHostTabSuppressesOverlay(helperPresent,
                                           found);
-    LCUpdaterLog(@"Host tab verify items=%@ tagFound=%d "
+    LCLogDebug(@"Host tab verify items=%@ tagFound=%d "
                  @"overlaySuppressed=%d",
                  items ? @(items.count) : @"unavailable",
                  found, LCAppUpdaterHostTabRegisteredFlag);
@@ -819,7 +819,7 @@ static void LCAppUpdaterRegisterHostTab(void) {
         BOOL helperPresent =
             helper && [helper respondsToSelector:sel];
         if (!helperPresent) {
-            LCUpdaterLog(@"Host tab API unavailable, "
+            LCLogWarn(@"Host tab API unavailable, "
                          @"overlay only");
             return;
         }
@@ -839,7 +839,7 @@ static void LCAppUpdaterRegisterHostTab(void) {
             // re-probe while the host builds its layout.
             if (!LCAppUpdaterVerifyHostTabRegistration(
                     helper, helperPresent)) {
-                LCUpdaterLog(@"Host tab registration "
+                LCLogDebug(@"Host tab registration "
                              @"unverified; overlay kept, "
                              @"re-probing");
                 for (NSNumber *delay in @[@0.5, @2, @5]) {
@@ -857,7 +857,7 @@ static void LCAppUpdaterRegisterHostTab(void) {
                 }
             }
         } @catch (NSException *exception) {
-            LCUpdaterLog(@"Host tab registration failed: %@, "
+            LCLogError(@"Host tab registration failed: %@, "
                          @"overlay kept", exception);
             return;
         }
@@ -874,9 +874,9 @@ static void LCAppUpdaterRegisterHostTab(void) {
             @try {
                 ((void (*)(id, SEL, id))objc_msgSend)(
                     helper, settingsSel, settingsBuilder);
-                LCUpdaterLog(@"Host settings page registered");
+                LCLogInfo(@"Host settings page registered");
             } @catch (NSException *exception) {
-                LCUpdaterLog(@"Host settings page "
+                LCLogDebug(@"Host settings page "
                              @"registration failed: %@",
                              exception);
             }

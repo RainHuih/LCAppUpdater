@@ -50,7 +50,33 @@ if command -v ccache >/dev/null 2>&1; then
 else
   USE_CCACHE=0
 fi
-export SDK CLANG USE_CCACHE WORK ROOT
+# Log channel floor (compile-time, LCUpdaterLog.h):
+# dev = DEBUG (all), beta = INFO, release = WARN.
+# Explicit LC_LOG_CHANNEL wins (local size checks);
+# otherwise derive from the Actions ref so no workflow
+# edit is needed: feat branch = dev, prerelease tag =
+# beta, stable tag = release, anything else = dev.
+# The -D rides every compile line, so ccache keys differ
+# per channel and objects never mix across floors.
+case "${LC_LOG_CHANNEL:-}" in
+  dev) LC_LOG_MIN_LEVEL=0 ;;
+  beta) LC_LOG_MIN_LEVEL=1 ;;
+  release) LC_LOG_MIN_LEVEL=2 ;;
+  '')
+    case "${GITHUB_REF:-}" in
+      refs/tags/*beta*|refs/tags/*alpha*|refs/tags/*nightly*|refs/tags/*-rc*|refs/tags/*+rc*|refs/tags/*-dev*|refs/tags/*+dev*|refs/tags/*-pre*|refs/tags/*+pre*)
+        LC_LOG_MIN_LEVEL=1 ;;
+      refs/tags/*)
+        LC_LOG_MIN_LEVEL=2 ;;
+      *)
+        LC_LOG_MIN_LEVEL=0 ;;
+    esac ;;
+  *)
+    echo "error: LC_LOG_CHANNEL must be dev, beta or release" >&2
+    exit 1 ;;
+esac
+echo "Log floor: LC_LOG_MIN_LEVEL=$LC_LOG_MIN_LEVEL"
+export SDK CLANG USE_CCACHE WORK ROOT LC_LOG_MIN_LEVEL
 # Compile flags live literally in the xargs worker below
 # (exactly the compile-relevant subset of the old single
 # clang invocation; link-only flags move to the link
@@ -90,13 +116,13 @@ xargs -P "$JOBS" -I SRC sh -c '
     ccache "$CLANG" -Wall -Wextra -Werror -fstack-protector-strong \
       -D_FORTIFY_SOURCE=2 -arch arm64 -isysroot "$SDK" \
       -miphoneos-version-min=15.0 $lang -Oz -flto=thin \
-      -fvisibility=hidden \
+      -fvisibility=hidden -DLC_LOG_MIN_LEVEL="$LC_LOG_MIN_LEVEL" \
       -c "$src" -o "$WORK/obj/$base.o" 2>"$WORK/log/$base.log"
   else
     "$CLANG" -Wall -Wextra -Werror -fstack-protector-strong \
       -D_FORTIFY_SOURCE=2 -arch arm64 -isysroot "$SDK" \
       -miphoneos-version-min=15.0 $lang -Oz -flto=thin \
-      -fvisibility=hidden \
+      -fvisibility=hidden -DLC_LOG_MIN_LEVEL="$LC_LOG_MIN_LEVEL" \
       -c "$src" -o "$WORK/obj/$base.o" 2>"$WORK/log/$base.log"
   fi
 ' _ SRC < "$WORK/sources.txt"

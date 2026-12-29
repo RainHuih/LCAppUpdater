@@ -198,7 +198,7 @@ void LCUpdaterRemoveLegacyEntryApp(void) {
         struct stat info;
         if (lstat(bundlePath.fileSystemRepresentation,
                   &info) == 0) {
-            LCUpdaterLog(
+            LCLogWarn(
                 @"legacy entry cleanup skipped: %@ does not "
                 @"prove bundle id %@",
                 LCUpdaterLegacyEntryFolderName,
@@ -212,7 +212,7 @@ void LCUpdaterRemoveLegacyEntryApp(void) {
     if (LCUpdaterLegacyEntryBundleVerified(home, bundlePath)) {
         NSError *error = nil;
         if (![fm removeItemAtPath:bundlePath error:&error]) {
-            LCUpdaterLog(@"legacy entry removal failed for %@: %@",
+            LCLogError(@"legacy entry removal failed for %@: %@",
                          bundlePath.lastPathComponent,
                          error.localizedDescription);
             return;
@@ -225,7 +225,7 @@ void LCUpdaterRemoveLegacyEntryApp(void) {
                                                  dataPath)) {
         NSError *error = nil;
         if (![fm removeItemAtPath:dataPath error:&error]) {
-            LCUpdaterLog(@"legacy entry removal failed for %@: %@",
+            LCLogError(@"legacy entry removal failed for %@: %@",
                          dataPath.lastPathComponent,
                          error.localizedDescription);
         }
@@ -284,10 +284,10 @@ static NSTimeInterval LCUpdaterFallbackLastAttachTime = 0;
 /// sheet (duplicate entry, Hui 2026-12-26).
 + (BOOL)longPressShouldOpen {
     if ([[LCUpdaterUI sharedUI] sourcesOverlayAttached]) {
-        LCUpdaterLog(@"long-press suppressed: overlay attached");
+        LCLogDebug(@"long-press suppressed: overlay attached");
         return NO;
     }
-    LCUpdaterLog(@"long-press fallback: overlay not attached");
+    LCLogDebug(@"long-press fallback: overlay not attached");
     return YES;
 }
 + (void)handleLongPress:(UILongPressGestureRecognizer *)hold {
