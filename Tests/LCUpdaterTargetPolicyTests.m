@@ -475,6 +475,34 @@ int main(void) {
                 @"1.1.5", @"42").state ==
                 LCUpdaterTargetStateUpdate,
             @"newer tag still updates over alias-current variant");
+        // Declared tags below the internal version (dev tags
+        // wrapping a higher internal version): a strictly
+        // newer declared tag than the alias-current one is
+        // an update even though installed > declared.
+        NSString *devAsset4 =
+            @"https://github.com/owner/repo/releases/download/v0.1-dev.4/App.ipa";
+        LCUpdaterRecordInstalledReleaseAlias(
+            @"com.example.alias-target", @"gh:owner/repo",
+            @"v0.1-dev.4", nil, devAsset4, @"2.0.4", @"52");
+        LCUpdaterTargetSource *devTags =
+            LCSource(@"gh:owner/repo",
+                     @"https://github.com/owner/repo",
+                     @[LCCandidate(@"v0.1-dev.4", nil, LCDate(1),
+                                   devAsset4, NO),
+                       LCCandidate(@"v0.1-dev.5", nil, LCDate(2),
+                                   @"https://github.com/owner/repo/releases/download/v0.1-dev.5/App.ipa",
+                                   NO)]);
+        devTags.isGitHub = YES;
+        devTags.gitHubFullName = @"owner/repo";
+        failures += LCCheck(
+            LCUpdaterResolveSourceTargetForInstalledBundle(
+                devTags, @"com.example.alias-target",
+                @"2.0.4", @"52").state ==
+                LCUpdaterTargetStateUpdate,
+            @"newer dev tag below internal version updates");
+        LCUpdaterRecordInstalledReleaseAlias(
+            @"com.example.alias-target", @"gh:owner/repo",
+            @"v0.1-dev.4", nil, devAsset4, @"v0.1-dev.4", nil);
         // Clear the recorded alias again (actual == declared).
         LCUpdaterRecordInstalledReleaseAlias(
             @"com.example.alias-target", @"gh:owner/repo",

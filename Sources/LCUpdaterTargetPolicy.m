@@ -381,6 +381,56 @@ static BOOL LCUpdaterCandidateAliasMatchesInstalled(
         installedVersion, installedBuildVersion);
 }
 
+/// YES when the best candidate's declared version is strictly
+/// newer than a same-source candidate whose proven install
+/// alias-matches the installed app. Declared tags can run
+/// below the IPA's internal version (tag 0.1-dev.5 wrapping
+/// internal 2.0.4): VersionIsOlder(installed, declared) is
+/// then NO forever and every newer dev/beta tag classified
+/// Install — no badge, no notification. The alias-current
+/// candidate pins which declared release is installed, so a
+/// strictly newer declared release from the same source is
+/// an update regardless of the internal version's magnitude.
+static BOOL LCUpdaterBestSupersedesAliasCurrent(
+    NSArray<LCUpdaterTargetSource *> *sources,
+    LCUpdaterTargetCandidate *bestCandidate,
+    LCUpdaterTargetSource *bestSource,
+    NSString *installedBundleIdentifier,
+    NSString *installedVersion,
+    NSString *installedBuildVersion) {
+    NSString *bestKey =
+        LCUpdaterNormalizedTargetSourceKey(bestSource);
+    if (!bestKey.length) {
+        return NO;
+    }
+    for (LCUpdaterTargetSource *source in sources) {
+        if (![LCUpdaterNormalizedTargetSourceKey(source)
+                isEqualToString:bestKey]) {
+            continue;
+        }
+        for (LCUpdaterTargetCandidate *candidate in
+             source.candidates) {
+            if (candidate == bestCandidate ||
+                LCUpdaterVersionCompare(
+                    bestCandidate.version,
+                    bestCandidate.buildVersion,
+                    candidate.version,
+                    candidate.buildVersion) !=
+                    NSOrderedDescending) {
+                continue;
+            }
+            if (LCUpdaterCandidateAliasMatchesInstalled(
+                    candidate, source,
+                    installedBundleIdentifier,
+                    installedVersion,
+                    installedBuildVersion)) {
+                return YES;
+            }
+        }
+    }
+    return NO;
+}
+
 static LCUpdaterTargetResolution *
 LCUpdaterResolveTargets(NSArray<LCUpdaterTargetSource *> *sources,
                         NSString *installedBundleIdentifier,
@@ -529,8 +579,12 @@ LCUpdaterResolveTargets(NSArray<LCUpdaterTargetSource *> *sources,
         // and its IPA carries a different internal version (#32).
         resolution.state = LCUpdaterTargetStateCurrent;
     } else if (installedVersion.length > 0 &&
-               LCUpdaterVersionIsOlder(installedVersion, installedBuildVersion,
-                                       bestCandidate.version, bestCandidate.buildVersion)) {
+               (LCUpdaterVersionIsOlder(installedVersion, installedBuildVersion,
+                                        bestCandidate.version, bestCandidate.buildVersion) ||
+                LCUpdaterBestSupersedesAliasCurrent(
+                    sources, bestCandidate, bestSource,
+                    installedBundleIdentifier, installedVersion,
+                    installedBuildVersion))) {
         resolution.state = LCUpdaterTargetStateUpdate;
     } else {
         resolution.state = LCUpdaterTargetStateInstall;
