@@ -71,24 +71,31 @@ case "$JOBS" in ''|*[!0-9]*) JOBS=4 ;; esac
 for src in "$ROOT"/Sources/*.m; do
   basename "$src" >> "$WORK/sources.txt"
 done
+# Vendored md4c parser (MIT, Sources/Vendor/md4c).
+echo "Vendor/md4c/md4c.c" >> "$WORK/sources.txt"
 echo "Compiling $(wc -l < "$WORK/sources.txt" | tr -d ' ') files, $JOBS jobs, ccache=$USE_CCACHE"
 START="$(date +%s)"
 # xargs exits non-zero if any compile fails; per-file logs are
 # printed below so the failing file/error is readable.
 set +e
 xargs -P "$JOBS" -I SRC sh -c '
-  base="$(basename "$1" .m)"
+  base="$(basename "$1")"
+  base="${base%.*}"
   src="$ROOT/Sources/$1"
+  case "$1" in
+    *.c) lang="-std=c99" ;;
+    *) lang="-fobjc-arc" ;;
+  esac
   if [ "$USE_CCACHE" -eq 1 ]; then
     ccache "$CLANG" -Wall -Wextra -Werror -fstack-protector-strong \
       -D_FORTIFY_SOURCE=2 -arch arm64 -isysroot "$SDK" \
-      -miphoneos-version-min=15.0 -fobjc-arc -Oz -flto=thin \
+      -miphoneos-version-min=15.0 $lang -Oz -flto=thin \
       -fvisibility=hidden \
       -c "$src" -o "$WORK/obj/$base.o" 2>"$WORK/log/$base.log"
   else
     "$CLANG" -Wall -Wextra -Werror -fstack-protector-strong \
       -D_FORTIFY_SOURCE=2 -arch arm64 -isysroot "$SDK" \
-      -miphoneos-version-min=15.0 -fobjc-arc -Oz -flto=thin \
+      -miphoneos-version-min=15.0 $lang -Oz -flto=thin \
       -fvisibility=hidden \
       -c "$src" -o "$WORK/obj/$base.o" 2>"$WORK/log/$base.log"
   fi
@@ -112,7 +119,8 @@ fi
 # word-split string (r2 m6).
 set --
 while IFS= read -r name; do
-  set -- "$@" "$WORK/obj/$(basename "$name" .m).o"
+  base="$(basename "$name")"
+  set -- "$@" "$WORK/obj/${base%.*}.o"
 done < "$WORK/sources.txt"
 START="$(date +%s)"
 if ! "$CLANG" -arch arm64 \

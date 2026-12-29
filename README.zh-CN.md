@@ -105,6 +105,8 @@ HTTP），公网应用归档的 HTTP 下载会被升级为 HTTPS。
 
 ## 致谢
 
+- [md4c](https://github.com/mity/md4c) — 内置 Markdown 解析器
+  （MIT，v0.6.0，`Sources/Vendor/md4c`），用于更新日志渲染。
 - [LiveContainer](https://github.com/LiveContainer/LiveContainer) — 本插件的宿主：
   插件加载、安装流程与被覆盖的原生软件源页。
 - [Kan9e/LCGridLayout](https://github.com/Kan9e/LCGridLayout) — 软件源覆盖入口

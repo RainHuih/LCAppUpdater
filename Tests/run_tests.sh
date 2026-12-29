@@ -60,7 +60,7 @@ case "$COVERAGE" in
   *) echo "unknown LC_TEST_COVERAGE: $COVERAGE (want 0|1)" >&2; exit 1 ;;
 esac
 export UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1"
-BIG_TESTS=" LCUpdaterSync LCUpdaterTranslation LCUpdaterArchiveProvenance LCUpdaterTweakState LCUpdaterOrchestration LCUpdaterMachO "
+BIG_TESTS=" LCUpdaterMarkdownPolicy LCUpdaterSync LCUpdaterTranslation LCUpdaterArchiveProvenance LCUpdaterTweakState LCUpdaterOrchestration LCUpdaterMachO "
 echo "run_tests: jobs=$JOBS sanitize=$SANITIZE coverage=$COVERAGE run-timeout=${RUN_TIMEOUT}s compile-timeout=${COMPILE_TIMEOUT}s"
 
 # run_with_timeout <seconds> <logfile> <command...>
@@ -256,6 +256,7 @@ run_test LCUpdaterLocalization "-lz" Sources/LCUpdaterLocalization.m Tests/LCUpd
 run_test LCUpdaterFallbackPolicy "" Sources/LCUpdaterFallbackPolicy.m Tests/LCUpdaterFallbackPolicyTests.m
 run_test LCUpdaterRollbackPolicy "" Sources/LCUpdaterVersionOrder.m Sources/LCUpdaterArchivePolicy.m Sources/LCUpdaterRollbackPolicy.m Tests/LCUpdaterRollbackPolicyTests.m
 run_test LCUpdaterChangelogHighlightPolicy "" Sources/LCUpdaterChangelogHighlightPolicy.m Tests/LCUpdaterChangelogHighlightPolicyTests.m
+run_test LCUpdaterMarkdownPolicy "" Sources/LCUpdaterMarkdownPolicy.m Sources/Vendor/md4c/md4c.c Tests/LCUpdaterMarkdownPolicyTests.m
 run_test LCUpdaterDiagnosticsPolicy "" Sources/LCUpdaterDiagnosticsPolicy.m Tests/LCUpdaterDiagnosticsPolicyTests.m
 run_test LCUpdaterStoragePolicy "" Sources/LCUpdaterStoragePolicy.m Tests/LCUpdaterStoragePolicyTests.m
 run_test LCUpdaterFollowPolicy "" Sources/LCUpdaterFollowPolicy.m Sources/LCUpdaterVersionOrder.m Tests/LCUpdaterFollowPolicyTests.m

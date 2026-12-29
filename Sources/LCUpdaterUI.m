@@ -3995,1169 +3995,232 @@ NSAttributedString *LCVersionTransitionText(NSString *from, NSString *to, BOOL e
     return text;
 }
 
-// 1.5.3: render Markdown release notes line by line. The 1.5.2 attempt
-// fed the whole text to NSAttributedString -initWithMarkdownString:,
-// but Apple's parser stores block structure (headings, lists,
-// paragraph breaks) as presentationIntent attributes, which UITextView
-// and UILabel do NOT render — headings came out at body size, lists
-// lost their bullets, and blocks ran together. So block structure is
-// handled here (## headings, -/* lists, 1. lists, blank lines) and
-// only inline formatting (bold, italic, code, links) goes through the
-// parser, with .inlineOnlyPreservingWhitespace so nothing is consumed.
-// Returns nil for empty text, so callers fall back to plain text.
-// maxFontSize caps heading sizes (the cell preview is 13pt; pass 0
-// for no cap on the full page). textColor may be nil.
-// highlightKeywords is opt-in for changelog contexts only (release
-// notes, confirm sheet, full notes — original and translated alike,
-// since both render through here): breaking/security/fix/重要/修复
-// and friends get semibold text on a subtle orange tint (never
-// color alone), skipping links, code spans and fenced code blocks.
-// App descriptions pass NO — marketing copy is not a changelog.
-/// Hard bound on Markdown parsing, which runs on the main
-/// thread line by line. Notes past this are never truncated:
-/// this returns nil and every caller falls back to plain text
-/// showing the full notes (the full-notes page included).
-/// Detail/description/confirm inputs are already capped far
-/// below this; only the full-notes page can reach it.
-static const NSUInteger LCMarkdownMaxParseLength = 60000;
-
-/// CRLF / CR / Unicode line separators become LF once, up
-/// front: the line splitter and every per-line check below
-/// (blank line, rule, heading, fence) assume LF only, and a
-/// trailing \r otherwise survives whitespace trimming and
-/// defeats them. The placeholder and the render key use
-/// the same normalization, so a CRLF body and its LF twin
-/// share one cache entry and one placeholder text.
-static NSString *LCMarkdownNormalizeNewlines(NSString *text) {
-    if (!text.length) {
-        return text;
-    }
-    // U+0085 cannot be written as a \u escape in a
-    // string literal (control character), hence unichar.
-    unichar nelChar = 0x0085;
-    NSString *nel = [NSString stringWithCharacters:&nelChar
-                                            length:1];
-    if ([text rangeOfString:@"\r"].location == NSNotFound &&
-        [text rangeOfString:@"\u2028"].location == NSNotFound &&
-        [text rangeOfString:@"\u2029"].location == NSNotFound &&
-        [text rangeOfString:nel].location == NSNotFound) {
-        return text;
-    }
-    text = [text stringByReplacingOccurrencesOfString:@"\r\n"
-                                           withString:@"\n"];
-    text = [text stringByReplacingOccurrencesOfString:@"\r"
-                                           withString:@"\n"];
-    text = [text stringByReplacingOccurrencesOfString:@"\u2028"
-                                           withString:@"\n"];
-    text = [text stringByReplacingOccurrencesOfString:@"\u2029"
-                                           withString:@"\n"];
-    return [text stringByReplacingOccurrencesOfString:nel
-                                           withString:@"\n"];
-}
-
-/// Compiled-pattern cache. Every pattern below is a fixed
-/// literal from this file,
-/// so the cache stays tiny; without it each line of a
-/// 60k body recompiled ~20 patterns. Dot matches line
-/// separators so the whole-text pass can span lines; the
-/// per-line patterns never see a newline. NSCache is
-/// thread-safe (background parses share it) and may evict
-/// under memory pressure, which only costs a recompile.
-static NSRegularExpression *LCMarkdownRegex(NSString *pattern) {
-    static NSCache<NSString *, NSRegularExpression *> *cache;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        cache = [[NSCache alloc] init];
-        cache.countLimit = 64;
-    });
-    NSRegularExpression *regex = [cache objectForKey:pattern];
-    if (!regex) {
-        regex = [NSRegularExpression
-            regularExpressionWithPattern:pattern
-            options:NSRegularExpressionCaseInsensitive |
-                    NSRegularExpressionDotMatchesLineSeparators
-            error:nil];
-        if (regex) {
-            [cache setObject:regex forKey:pattern];
+// Markdown release-notes rendering: parsing/structure by
+// LCUpdaterMarkdownPolicy (vendored md4c), styling here.
+// Block/run structure, HTML reduction, entity decoding and
+// link/image safety live in the policy; this layer owns
+// fonts (Dynamic Type), colors, paragraph spacing, bare
+// leading-label dropping in previews, and changelog
+// keyword highlighting. Returns nil for empty/oversize
+// text so callers fall back to plain text. maxFontSize
+// caps heading sizes (cell preview 13pt; 0 = full page).
+// highlightKeywords is opt-in for changelog contexts only.
+static UIFont *LCMarkdownRunFont(LCUpdaterMarkdownTraits traits,
+                                 CGFloat bodySize) {
+    BOOL bold = (traits & LCUpdaterMarkdownTraitBold) != 0;
+    BOOL italic = (traits & LCUpdaterMarkdownTraitItalic) != 0;
+    UIFont *font = (traits & LCUpdaterMarkdownTraitCode)
+        ? LCScaledMono(bodySize,
+              bold ? UIFontWeightSemibold : UIFontWeightRegular)
+        : LCScaledFont(bodySize,
+              bold ? UIFontWeightSemibold : UIFontWeightRegular);
+    if (italic) {
+        UIFontDescriptor *descriptor =
+            [font.fontDescriptor fontDescriptorWithSymbolicTraits:
+                font.fontDescriptor.symbolicTraits |
+                UIFontDescriptorTraitItalic];
+        if (descriptor) {
+            font = [UIFont fontWithDescriptor:descriptor
+                                         size:font.pointSize];
         }
     }
-    return regex;
+    return font;
 }
-static NSString *LCMarkdownRegexReplace(NSString *text,
-                                        NSString *pattern,
-                                        NSString *template) {
-    NSRegularExpression *regex = LCMarkdownRegex(pattern);
-    if (!regex) {
-        return text;
-    }
-    return [regex stringByReplacingMatchesInString:text
-        options:0 range:NSMakeRange(0, text.length)
-        withTemplate:template];
-}
-/// Replace with a block, for captures that need reshaping
-/// (whitespace collapse) a template cannot express.
-static NSString *LCMarkdownRegexReplaceBlock(
-        NSString *text, NSString *pattern,
-        NSString *(^replacement)(NSTextCheckingResult *match,
-                                 NSString *source)) {
-    NSRegularExpression *regex = LCMarkdownRegex(pattern);
-    if (!regex) {
-        return text;
-    }
-    NSArray<NSTextCheckingResult *> *matches =
-        [regex matchesInString:text options:0
-                         range:NSMakeRange(0, text.length)];
-    if (!matches.count) {
-        return text;
-    }
-    NSMutableString *out =
-        [NSMutableString stringWithCapacity:text.length];
-    NSUInteger cursor = 0;
-    for (NSTextCheckingResult *match in matches) {
-        [out appendString:[text substringWithRange:
-            NSMakeRange(cursor,
-                        match.range.location - cursor)]];
-        [out appendString:replacement(match, text) ?: @""];
-        cursor = NSMaxRange(match.range);
-    }
-    [out appendString:[text substringFromIndex:cursor]];
-    return out;
-}
-static NSString *LCMarkdownCollapseWhitespace(NSString *text) {
-    NSMutableArray<NSString *> *parts = [NSMutableArray array];
-    for (NSString *part in [text
-            componentsSeparatedByCharactersInSet:
-                [NSCharacterSet
-                    whitespaceAndNewlineCharacterSet]]) {
-        if (part.length) {
-            [parts addObject:part];
-        }
-    }
-    return [parts componentsJoinedByString:@" "];
-}
-static NSString *LCMarkdownCapture(NSTextCheckingResult *match,
-                                   NSString *source,
-                                   NSUInteger index) {
-    if (index >= (NSUInteger)match.numberOfRanges) {
+
+static NSAttributedString *LCMarkdownAttributedStringInternal(
+        NSString *notes, CGFloat maxFontSize, UIColor *textColor,
+        BOOL highlightKeywords) {
+    NSArray<LCUpdaterMarkdownBlock *> *blocks =
+        LCUpdaterMarkdownParse(notes);
+    if (!blocks.count) {
         return nil;
     }
-    NSRange range = [match rangeAtIndex:index];
-    return range.location == NSNotFound
-        ? nil : [source substringWithRange:range];
-}
-
-/// HTML entities, decoded in one left-to-right pass after
-/// tag stripping (so &lt;div&gt; stays literal text).
-/// One pass matters: &amp;lt; must become the literal
-/// "&lt;", never "<" — the old per-entity string replaces
-/// ran in dictionary order and could double-decode.
-/// Named: the common set release notes actually use
-/// (full HTML5 has ~2,200 names; unknown ones stay
-/// literal). Numeric decimal/hex always decode, with
-/// the HTML C1 remap (&#150; is an en dash, not a
-/// control) and U+FFFD for zero/surrogate/out-of-range.
-/// A semicolon is required, as in CommonMark, so a URL
-/// query like ?a=1&copy=2 is left alone.
-static NSDictionary<NSString *, NSString *> *
-LCMarkdownNamedEntities(void) {
-    // Packed C table (name + code point; 0 = empty):
-    // the @{} literal form cost ~14 KB of CFStrings and
-    // dict-init for the same 163 entries.
-    static const struct { char name[8]; uint16_t cp; }
-        table[] = {
-        {"amp", 0x0026},
-        {"AMP", 0x0026},
-        {"lt", 0x003C},
-        {"LT", 0x003C},
-        {"gt", 0x003E},
-        {"GT", 0x003E},
-        {"quot", 0x0022},
-        {"QUOT", 0x0022},
-        {"apos", 0x0027},
-        {"nbsp", 0x0020},
-        {"ensp", 0x0020},
-        {"emsp", 0x0020},
-        {"thinsp", 0x0020},
-        {"shy", 0x0000},
-        {"zwnj", 0x200C},
-        {"zwj", 0x200D},
-        {"lrm", 0x200E},
-        {"rlm", 0x200F},
-        {"Tab", 0x0020},
-        {"NewLine", 0x0020},
-        {"copy", 0x00A9},
-        {"COPY", 0x00A9},
-        {"reg", 0x00AE},
-        {"REG", 0x00AE},
-        {"trade", 0x2122},
-        {"hellip", 0x2026},
-        {"mdash", 0x2014},
-        {"ndash", 0x2013},
-        {"lsquo", 0x2018},
-        {"rsquo", 0x2019},
-        {"sbquo", 0x201A},
-        {"ldquo", 0x201C},
-        {"rdquo", 0x201D},
-        {"bdquo", 0x201E},
-        {"laquo", 0x00AB},
-        {"raquo", 0x00BB},
-        {"middot", 0x00B7},
-        {"bull", 0x2022},
-        {"dagger", 0x2020},
-        {"Dagger", 0x2021},
-        {"permil", 0x2030},
-        {"prime", 0x2032},
-        {"Prime", 0x2033},
-        {"larr", 0x2190},
-        {"uarr", 0x2191},
-        {"rarr", 0x2192},
-        {"darr", 0x2193},
-        {"harr", 0x2194},
-        {"minus", 0x2212},
-        {"times", 0x00D7},
-        {"divide", 0x00F7},
-        {"plusmn", 0x00B1},
-        {"deg", 0x00B0},
-        {"micro", 0x00B5},
-        {"para", 0x00B6},
-        {"sect", 0x00A7},
-        {"euro", 0x20AC},
-        {"pound", 0x00A3},
-        {"yen", 0x00A5},
-        {"cent", 0x00A2},
-        {"curren", 0x00A4},
-        {"sup1", 0x00B9},
-        {"sup2", 0x00B2},
-        {"sup3", 0x00B3},
-        {"frac14", 0x00BC},
-        {"frac12", 0x00BD},
-        {"frac34", 0x00BE},
-        {"iexcl", 0x00A1},
-        {"iquest", 0x00BF},
-        {"szlig", 0x00DF},
-        {"agrave", 0x00E0},
-        {"eacute", 0x00E9},
-        {"Eacute", 0x00C9},
-        {"ccedil", 0x00E7},
-        {"ntilde", 0x00F1},
-        {"auml", 0x00E4},
-        {"Auml", 0x00C4},
-        {"ouml", 0x00F6},
-        {"Ouml", 0x00D6},
-        {"uuml", 0x00FC},
-        {"Uuml", 0x00DC},
-        {"aring", 0x00E5},
-        {"oslash", 0x00F8},
-        {"aelig", 0x00E6},
-        {"oelig", 0x0153},
-        {"scaron", 0x0161},
-        {"yuml", 0x00FF},
-        {"alpha", 0x03B1},
-        {"beta", 0x03B2},
-        {"gamma", 0x03B3},
-        {"delta", 0x03B4},
-        {"epsilon", 0x03B5},
-        {"lambda", 0x03BB},
-        {"mu", 0x03BC},
-        {"pi", 0x03C0},
-        {"sigma", 0x03C3},
-        {"tau", 0x03C4},
-        {"phi", 0x03C6},
-        {"omega", 0x03C9},
-        {"Delta", 0x0394},
-        {"Lambda", 0x039B},
-        {"Pi", 0x03A0},
-        {"Sigma", 0x03A3},
-        {"Phi", 0x03A6},
-        {"Omega", 0x03A9},
-        {"le", 0x2264},
-        {"ge", 0x2265},
-        {"ne", 0x2260},
-        {"approx", 0x2248},
-        {"infin", 0x221E},
-        {"radic", 0x221A},
-        {"sum", 0x2211},
-        {"prod", 0x220F},
-        {"int", 0x222B},
-        {"part", 0x2202},
-        {"nabla", 0x2207},
-        {"isin", 0x2208},
-        {"notin", 0x2209},
-        {"cap", 0x2229},
-        {"cup", 0x222A},
-        {"sub", 0x2282},
-        {"sup", 0x2283},
-        {"sube", 0x2286},
-        {"supe", 0x2287},
-        {"oplus", 0x2295},
-        {"otimes", 0x2297},
-        {"perp", 0x22A5},
-        {"sdot", 0x22C5},
-        {"check", 0x2713},
-        {"cross", 0x2717},
-        {"starf", 0x2605},
-        {"star", 0x2606},
-        {"hearts", 0x2665},
-        {"spades", 0x2660},
-        {"clubs", 0x2663},
-        {"diams", 0x2666},
-        {"loz", 0x25CA},
-        {"sol", 0x002F},
-        {"bsol", 0x005C},
-        {"colon", 0x003A},
-        {"semi", 0x003B},
-        {"comma", 0x002C},
-        {"period", 0x002E},
-        {"quest", 0x003F},
-        {"excl", 0x0021},
-        {"commat", 0x0040},
-        {"num", 0x0023},
-        {"dollar", 0x0024},
-        {"percnt", 0x0025},
-        {"ast", 0x002A},
-        {"plus", 0x002B},
-        {"equals", 0x003D},
-        {"lpar", 0x0028},
-        {"rpar", 0x0029},
-        {"lsqb", 0x005B},
-        {"rsqb", 0x005D},
-        {"lcub", 0x007B},
-        {"rcub", 0x007D},
-        {"vert", 0x007C},
-        {"Hat", 0x005E},
-        {"lowbar", 0x005F},
-        {"grave", 0x0060},
-        {"tilde", 0x02DC},
-    };
-    static NSDictionary *entities;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        NSMutableDictionary *dict =
-            [NSMutableDictionary dictionaryWithCapacity:
-                sizeof(table) / sizeof(table[0])];
-        for (NSUInteger i = 0;
-             i < sizeof(table) / sizeof(table[0]); i++) {
-            unichar c = table[i].cp;
-            dict[@(table[i].name)] = c
-                ? [NSString stringWithCharacters:&c length:1]
-                : @"";
-        }
-        entities = [dict copy];
-    });
-    return entities;
-}
-static NSString *LCMarkdownDecodeNumericEntity(NSString *body) {
-    // body is "#123" or "#x1F600" (semicolon stripped).
-    BOOL hex = body.length > 1 &&
-        ([body characterAtIndex:1] == 'x' ||
-         [body characterAtIndex:1] == 'X');
-    NSUInteger start = hex ? 2 : 1;
-    if (start >= body.length) {
-        return nil;
-    }
-    unsigned long long value = 0;
-    for (NSUInteger i = start; i < body.length; i++) {
-        unichar c = [body characterAtIndex:i];
-        NSUInteger digit;
-        if (c >= '0' && c <= '9') {
-            digit = c - '0';
-        } else if (hex && c >= 'a' && c <= 'f') {
-            digit = c - 'a' + 10;
-        } else if (hex && c >= 'A' && c <= 'F') {
-            digit = c - 'A' + 10;
-        } else {
+    NSMutableArray<LCUpdaterMarkdownBlock *> *entries =
+        [blocks mutableCopy];
+    // Preview cells: drop a leading bare language/section
+    // label ("简体中文", "## Changelog").
+    if (maxFontSize > 0 &&
+        LCUpdaterNotesLineIsBareLabel(
+            [entries.firstObject.plainText
+                stringByTrimmingCharactersInSet:
+                    [NSCharacterSet
+                        whitespaceAndNewlineCharacterSet]])) {
+        [entries removeObjectAtIndex:0];
+        if (!entries.count) {
             return nil;
         }
-        value = value * (hex ? 16 : 10) + digit;
-        if (value > 0x10FFFF) {
-            value = 0x110000; // clamp: still invalid below
-        }
     }
-    // HTML numeric-reference remap for C1 controls.
-    static const unichar c1[32] = {
-        0x20AC, 0x0081, 0x201A, 0x0192, 0x201E, 0x2026,
-        0x2020, 0x2021, 0x02C6, 0x2030, 0x0160, 0x2039,
-        0x0152, 0x008D, 0x017D, 0x008F, 0x0090, 0x2018,
-        0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
-        0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x009D,
-        0x017E, 0x0178,
-    };
-    if (value >= 0x80 && value <= 0x9F) {
-        value = c1[value - 0x80];
-    }
-    if (value == 0 || value > 0x10FFFF ||
-        (value >= 0xD800 && value <= 0xDFFF)) {
-        return @"\uFFFD";
-    }
-    if (value <= 0xFFFF) {
-        unichar c = (unichar)value;
-        return [NSString stringWithCharacters:&c length:1];
-    }
-    unsigned long long v = value - 0x10000;
-    unichar pair[2] = {
-        (unichar)(0xD800 + (v >> 10)),
-        (unichar)(0xDC00 + (v & 0x3FF)),
-    };
-    return [NSString stringWithCharacters:pair length:2];
-}
-static NSString *LCMarkdownDecodeEntities(NSString *text) {
-    if ([text rangeOfString:@"&"].location == NSNotFound) {
-        return text;
-    }
-    NSDictionary<NSString *, NSString *> *named =
-        LCMarkdownNamedEntities();
-    NSMutableString *out =
-        [NSMutableString stringWithCapacity:text.length];
-    NSUInteger cursor = 0;
-    while (cursor < text.length) {
-        NSRange amp = [text rangeOfString:@"&" options:0
-            range:NSMakeRange(cursor, text.length - cursor)];
-        if (amp.location == NSNotFound) {
-            break;
-        }
-        [out appendString:[text substringWithRange:
-            NSMakeRange(cursor, amp.location - cursor)]];
-        // Longest body we accept: "&#x10FFFF" / a named
-        // entity. A ';' farther away is not an entity.
-        NSUInteger limit = MIN(text.length, amp.location + 34);
-        NSRange semi = amp.location + 1 < limit
-            ? [text rangeOfString:@";" options:0
-                  range:NSMakeRange(amp.location + 1,
-                                    limit - amp.location - 1)]
-            : NSMakeRange(NSNotFound, 0);
-        NSString *decoded = nil;
-        if (semi.location != NSNotFound &&
-            semi.location > amp.location + 1) {
-            NSString *body = [text substringWithRange:
-                NSMakeRange(amp.location + 1,
-                            semi.location - amp.location - 1)];
-            BOOL valid = YES;
-            for (NSUInteger i = 0; i < body.length; i++) {
-                unichar c = [body characterAtIndex:i];
-                BOOL ok = (c >= 'a' && c <= 'z') ||
-                          (c >= 'A' && c <= 'Z') ||
-                          (c >= '0' && c <= '9') ||
-                          (c == '#' && i == 0);
-                if (!ok) {
-                    valid = NO;
-                    break;
-                }
-            }
-            if (valid) {
-                decoded = [body hasPrefix:@"#"]
-                    ? LCMarkdownDecodeNumericEntity(body)
-                    : named[body];
-            }
-        }
-        if (decoded) {
-            [out appendString:decoded];
-            cursor = semi.location + 1;
-        } else {
-            [out appendString:@"&"];
-            cursor = amp.location + 1;
-        }
-    }
-    [out appendString:[text substringFromIndex:cursor]];
-    return out;
-}
-
-/// A fence line is a run of 3+ backticks/tildes whose
-/// remainder (info string) contains no more of the fence
-/// character, so a one-line ```code``` span does not open
-/// a block.
-static BOOL LCMarkdownLineIsCodeFence(NSString *trimmedLine) {
-    if (trimmedLine.length < 3) {
-        return NO;
-    }
-    unichar fenceChar = [trimmedLine characterAtIndex:0];
-    if (fenceChar != '`' && fenceChar != '~') {
-        return NO;
-    }
-    NSUInteger run = 0;
-    while (run < trimmedLine.length &&
-           [trimmedLine characterAtIndex:run] == fenceChar) {
-        run++;
-    }
-    NSString *rest = [trimmedLine substringFromIndex:run];
-    NSString *fence = [NSString stringWithCharacters:&fenceChar
-                                              length:1];
-    return run >= 3 &&
-        [rest rangeOfString:fence].location == NSNotFound;
-}
-
-/// Whole-text HTML pass for constructs that span lines —
-/// comments, script/style/svg blocks, img tags, h1-h6 —
-/// which the per-line pass below can never match. Runs
-/// on non-code segments only (fenced code stays verbatim,
-/// examples of the very tags being stripped included).
-/// script/style/svg content is dropped, not kept as
-/// text: it is code/CSS/path data, never prose. hr is a
-/// paragraph break. An unterminated comment/block/tag
-/// runs to the end of its segment, as in HTML. Only
-/// these plus the known tags in the per-line pass are
-/// touched, so "a < b", autolinks and unknown/custom
-/// tags survive verbatim.
-static NSString *LCMarkdownPreprocessHTMLSegment(NSString *text) {
-    if ([text rangeOfString:@"<"].location == NSNotFound) {
-        return text;
-    }
-    // Comments, including the abrupt <!--> / <!---> forms.
-    text = LCMarkdownRegexReplace(text,
-        @"<!--(?:>|->|.{0,60000}?(?:--!>|-->|\\z))", @"");
-    // Self-closing script/style/svg, then whole blocks.
-    // Tag/alt/heading lengths are bounded so a body full
-    // of unterminated tags cannot make a pattern rescan
-    // to the end from every '<' (quadratic on 60k).
-    text = LCMarkdownRegexReplace(text,
-        @"<(?:script|style|svg)\\b[^>]{0,4000}/>", @"");
-    text = LCMarkdownRegexReplace(text,
-        @"<(script|style|svg)\\b[^>]{0,4000}>"
-         ".{0,60000}?(?:</\\1\\s*>|\\z)",
-        @"");
-    // Images: alt only, whitespace-collapsed (the tag and
-    // the alt may both span lines). [\s/]alt so data-alt
-    // does not count as alt.
-    text = LCMarkdownRegexReplaceBlock(text,
-        @"(?:<img\\b[^>]{0,4000}?[\\s/]alt\\s*=\\s*"
-         "\"([^\"]{0,2000})\"[^>]{0,4000}>"
-         "|<img\\b[^>]{0,4000}?[\\s/]alt\\s*=\\s*"
-         "'([^']{0,2000})'[^>]{0,4000}>"
-         "|<img\\b[^>]{0,4000}?[\\s/]alt\\s*=\\s*"
-         "([^\\s>]{1,2000})[^>]{0,4000}>"
-         "|<img\\b[^>]{0,8000}>)",
-        ^NSString *(NSTextCheckingResult *match,
-                    NSString *source) {
-            NSString *alt = LCMarkdownCapture(match, source, 1) ?:
-                LCMarkdownCapture(match, source, 2);
-            if (!alt) {
-                alt = LCMarkdownCapture(match, source, 3);
-                // Unquoted alt=foo/> captures the slash.
-                if ([alt hasSuffix:@"/"]) {
-                    alt = [alt substringToIndex:alt.length - 1];
-                }
-            }
-            return LCMarkdownCollapseWhitespace(alt ?: @"");
-        });
-    // Whole-line h1-h6 becomes a Markdown heading, even
-    // when the tag or its content spans lines.
-    text = LCMarkdownRegexReplaceBlock(text,
-        @"(^|\\n)[ \\t]*<h([1-6])\\b[^>]{0,1000}>"
-         "(.{0,2000}?)</h\\2>[ \\t]*(?=\\n|\\z)",
-        ^NSString *(NSTextCheckingResult *match,
-                    NSString *source) {
-            NSString *content = LCMarkdownCollapseWhitespace(
-                LCMarkdownCapture(match, source, 3) ?: @"");
-            if (!content.length) {
-                return @"\n";
-            }
-            NSInteger level =
-                [LCMarkdownCapture(match, source, 2) integerValue];
-            NSString *hashes = [@"" stringByPaddingToLength:level
-                withString:@"#" startingAtIndex:0];
-            BOOL atStart =
-                !LCMarkdownCapture(match, source, 1).length;
-            return [NSString stringWithFormat:@"%@%@ %@\n",
-                atStart ? @"" : @"\n\n", hashes, content];
-        });
-    // Remaining (inline) h1-h6 becomes bold.
-    text = LCMarkdownRegexReplaceBlock(text,
-        @"<h([1-6])\\b[^>]{0,1000}>(.{0,2000}?)</h\\1>",
-        ^NSString *(NSTextCheckingResult *match,
-                    NSString *source) {
-            NSString *content = LCMarkdownCollapseWhitespace(
-                LCMarkdownCapture(match, source, 2) ?: @"");
-            return content.length
-                ? [NSString stringWithFormat:@"**%@**", content]
-                : @"";
-        });
-    text = LCMarkdownRegexReplace(text,
-        @"<hr\\b[^>]{0,1000}>", @"\n\n");
-    // Unterminated opening tag at the segment end.
-    text = LCMarkdownRegexReplace(text,
-        @"<(?:script|style|svg|img|h[1-6])\\b[^>]{0,4000}\\z",
-        @"");
-    return text;
-}
-static NSString *LCMarkdownPreprocessMultilineHTML(NSString *text) {
-    if ([text rangeOfString:@"<"].location == NSNotFound) {
-        return text;
-    }
-    NSMutableArray<NSString *> *out = [NSMutableArray array];
-    NSMutableArray<NSString *> *segment = [NSMutableArray array];
-    BOOL inCodeFence = NO;
-    void (^flushSegment)(void) = ^{
-        if (segment.count) {
-            [out addObject:LCMarkdownPreprocessHTMLSegment(
-                [segment componentsJoinedByString:@"\n"])];
-            [segment removeAllObjects];
-        }
-    };
-    for (NSString *line in
-         [text componentsSeparatedByString:@"\n"]) {
-        NSString *trimmed = [line stringByTrimmingCharactersInSet:
-            [NSCharacterSet whitespaceAndNewlineCharacterSet]];
-        if (LCMarkdownLineIsCodeFence(trimmed)) {
-            flushSegment();
-            [out addObject:line];
-            inCodeFence = !inCodeFence;
-        } else if (inCodeFence) {
-            [out addObject:line];
-        } else {
-            [segment addObject:line];
-        }
-    }
-    flushSegment();
-    return [out componentsJoinedByString:@"\n"];
-}
-
-/// README/notes often embed raw HTML (centered logo divs,
-/// h1/p/b/i, badge imgs) and GitHub alerts (> [!CAUTION]).
-/// The inline Markdown parser shows those verbatim, so
-/// each non-code line is normalized first (multi-line
-/// constructs already handled above): HTML becomes
-/// Markdown equivalents, blockquotes lose the ">" and
-/// render indented, alerts become an emoji heading.
-static NSString *LCMarkdownPreprocessLine(NSString *line,
-                                          BOOL *isQuote,
-                                          BOOL *isAlert) {
-    *isQuote = NO;
-    *isAlert = NO;
-    NSString *text = line;
-    // Blockquote: strip nested "> " markers.
-    NSString *trimmed = [text stringByTrimmingCharactersInSet:
-        [NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    while ([trimmed hasPrefix:@">"]) {
-        *isQuote = YES;
-        trimmed = [[trimmed substringFromIndex:1]
-            stringByTrimmingCharactersInSet:
-                [NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    }
-    if (*isQuote) {
-        text = trimmed;
-        // GitHub alert: [!CAUTION] etc. -> emoji heading.
-        NSRegularExpression *alert = LCMarkdownRegex(
-            @"^\\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\\]\\s*(.*)$");
-        NSTextCheckingResult *match = [alert
-            firstMatchInString:text options:0
-            range:NSMakeRange(0, text.length)];
-        if (match) {
-            NSString *kind = [[text substringWithRange:
-                [match rangeAtIndex:1]] uppercaseString];
-            NSString *rest = [text substringWithRange:
-                [match rangeAtIndex:2]];
-            if (rest.length) {
-                // The alert tail gets the same tag/entity
-                // normalization as any other line.
-                BOOL dummyQuote = NO, dummyAlert = NO;
-                rest = LCMarkdownPreprocessLine(rest, &dummyQuote,
-                                                &dummyAlert);
-            }
-            NSDictionary *icons = @{
-                @"NOTE": @"ℹ️", @"TIP": @"💡",
-                @"IMPORTANT": @"❗", @"WARNING": @"⚠️",
-                @"CAUTION": @"⚠️",
-            };
-            *isAlert = YES;
-            *isQuote = NO;
-            return [NSString stringWithFormat:@"%@ %@%@",
-                icons[kind] ?: @"⚠️",
-                kind.capitalizedString,
-                rest.length ? [@" — " stringByAppendingString:rest]
-                            : @""];
-        }
-        if (!text.length) {
-            return text;
-        }
-    }
-    BOOL hasTag =
-        [text rangeOfString:@"<"].location != NSNotFound;
-    if (!hasTag &&
-        [text rangeOfString:@"!["].location == NSNotFound &&
-        [text rangeOfString:@"&"].location == NSNotFound) {
-        return text;
-    }
-    if (hasTag) {
-        text = LCMarkdownRegexReplace(text,
-            @"<(?:b|strong)\\b[^>]{0,500}>(.{0,4000}?)</(?:b|strong)>",
-            @"**$1**");
-        text = LCMarkdownRegexReplace(text,
-            @"<(?:i|em)\\b[^>]{0,500}>(.{0,4000}?)</(?:i|em)>", @"*$1*");
-        text = LCMarkdownRegexReplace(text,
-            @"<code\\b[^>]{0,500}>(.{0,4000}?)</code>", @"`$1`");
-        text = LCMarkdownRegexReplace(text,
-            @"<summary\\b[^>]{0,500}>(.{0,4000}?)</summary>", @"**$1**");
-        text = LCMarkdownRegexReplace(text, @"<br\\s*/?>", @" ");
-        text = LCMarkdownRegexReplace(text, @"<li\\b[^>]{0,500}>", @"• ");
-        text = LCMarkdownRegexReplace(text,
-            @"</(?:p|div|section|article|header|footer|li|tr|"
-             "details|blockquote|pre|table|ul|ol)>", @" ");
-        // Remaining known tags (a/div/p/span/..., plus
-        // orphan hr/script/style/svg closers) keep inner
-        // text. Unknown tags stay verbatim by design.
-        text = LCMarkdownRegexReplace(text,
-            @"</?(?:h[1-6]|b|strong|i|em|code|a|div|p|span|section|article|header|footer|"
-             "main|nav|ul|ol|li|table|thead|tbody|tr|td|th|"
-             "details|summary|blockquote|pre|sub|sup|small|"
-             "font|center|picture|source|kbd|mark|u|s|del|ins|"
-             "hr|script|style|svg)"
-             "\\b[^>]{0,2000}>", @"");
-    }
-    // Markdown images: alt only (attachments are stripped).
-    text = LCMarkdownRegexReplace(text,
-        @"!\\[([^\\]]*)\\]\\([^)]*\\)", @"$1");
-    text = LCMarkdownDecodeEntities(text);
-    return [text stringByTrimmingCharactersInSet:
-        [NSCharacterSet whitespaceAndNewlineCharacterSet]];
-}
-
-
-/// Table row -> "cell · cell": pipes are layout, not
-/// content. Escaped \| stays a literal pipe inside its
-/// cell. Returns nil when the line is not a table row
-/// (needs a pipe and at least two cells, or a leading
-/// and trailing pipe).
-static NSString *LCMarkdownTableRowText(NSString *line) {
-    NSString *trimmed = [line stringByTrimmingCharactersInSet:
-        [NSCharacterSet whitespaceCharacterSet]];
-    if ([trimmed rangeOfString:@"|"].location == NSNotFound) {
-        return nil;
-    }
-    BOOL framed = [trimmed hasPrefix:@"|"] &&
-        [trimmed hasSuffix:@"|"] && trimmed.length > 1;
-    NSString *body = framed
-        ? [trimmed substringWithRange:
-              NSMakeRange(1, trimmed.length - 2)]
-        : trimmed;
-    NSMutableArray<NSString *> *cells = [NSMutableArray array];
-    NSMutableString *cell = [NSMutableString string];
-    for (NSUInteger i = 0; i < body.length; i++) {
-        unichar c = [body characterAtIndex:i];
-        if (c == '\\' && i + 1 < body.length &&
-            [body characterAtIndex:i + 1] == '|') {
-            [cell appendString:@"|"];
-            i++;
-        } else if (c == '|') {
-            [cells addObject:[cell copy]];
-            [cell setString:@""];
-        } else {
-            [cell appendFormat:@"%C", c];
-        }
-    }
-    [cells addObject:[cell copy]];
-    // A lone pipe in prose is not a table: require the
-    // framed form or at least two separators.
-    if (cells.count < 3 && !framed) {
-        return nil;
-    }
-    NSMutableArray<NSString *> *clean = [NSMutableArray array];
-    for (NSString *raw in cells) {
-        NSString *value = [raw stringByTrimmingCharactersInSet:
-            [NSCharacterSet whitespaceCharacterSet]];
-        if (value.length) {
-            [clean addObject:value];
-        }
-    }
-    return clean.count
-        ? [clean componentsJoinedByString:@" · "] : nil;
-}
-/// Reference-style links + autolinks the inline parser
-/// leaves raw: [text][id] / [text][] / [text] with a
-/// "[id]: url" definition anywhere in the body become
-/// plain text (links are stripped at render anyway, so
-/// the label is the honest residue); <https://…> loses
-/// its angle brackets. Definition lines are dropped by
-/// the caller via the returned set.
-static NSString *LCMarkdownResolveReferenceLinks(
-        NSString *line,
-        NSDictionary<NSString *, NSString *> *definitions) {
-    NSString *text = LCMarkdownRegexReplaceBlock(line,
-        @"\\[([^\\]]{1,500})\\]\\[([^\\]]{0,200})\\]",
-        ^NSString *(NSTextCheckingResult *match,
-                    NSString *source) {
-            NSString *label =
-                LCMarkdownCapture(match, source, 1);
-            NSString *ref =
-                LCMarkdownCapture(match, source, 2);
-            NSString *key = (ref.length ? ref : label)
-                .lowercaseString;
-            return definitions[key] ? label
-                : [source substringWithRange:match.range];
-        });
-    text = LCMarkdownRegexReplaceBlock(text,
-        @"\\[([^\\]]{1,500})\\](?![\\[(])",
-        ^NSString *(NSTextCheckingResult *match,
-                    NSString *source) {
-            NSString *label =
-                LCMarkdownCapture(match, source, 1);
-            return definitions[label.lowercaseString]
-                ? label
-                : [source substringWithRange:match.range];
-        });
-    text = LCMarkdownRegexReplace(text,
-        @"<((?:https?|mailto):[^>\\s]{1,2000})>", @"$1");
-    return text;
-}
-static NSAttributedString *LCMarkdownAttributedStringInternal(NSString *notes, CGFloat maxFontSize, UIColor *textColor, BOOL highlightKeywords) {
-    // The input is never truncated here: callers apply their own
-    // bounded caps (detail/description 30k/20k graphemes with an
-    // ellipsis, confirm excerpt), and input past
-    // LCMarkdownMaxParseLength returns nil for the caller's
-    // plain-text fallback instead of parsing unbounded text on
-    // the main thread. Only the keyword-highlight scan is
-    // cumulatively bounded (highlightBudget below), so long
-    // notes render in full and simply stop highlighting past
-    // the scan bound.
-    notes = LCMarkdownNormalizeNewlines(notes);
-    if (notes.length > LCMarkdownMaxParseLength) {
-        return nil;
-    }
-    NSString *text = [notes stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    if (text.length == 0) {
-        return nil;
-    }
-    // Multi-line HTML (comment/img/h1/script/style/svg/hr)
-    // before the line split; fenced code stays verbatim.
-    text = LCMarkdownPreprocessMultilineHTML(text);
-    NSAttributedStringMarkdownParsingOptions *options = [[NSAttributedStringMarkdownParsingOptions alloc] init];
-    options.interpretedSyntax = NSAttributedStringMarkdownInterpretedSyntaxInlineOnlyPreservingWhitespace;
-    NSMutableAttributedString *out = [[NSMutableAttributedString alloc] init];
-    NSArray<NSString *> *lines = [text componentsSeparatedByString:@"\n"];
-    BOOL firstLine = YES;
-    BOOL previousBlank = NO;
-    BOOL inCodeFence = NO;
+    NSMutableAttributedString *out =
+        [[NSMutableAttributedString alloc] init];
     NSMutableArray<NSValue *> *headingRanges = [NSMutableArray array];
     NSMutableArray<NSValue *> *quoteRanges = [NSMutableArray array];
     NSMutableArray<NSValue *> *highlightRanges = [NSMutableArray array];
-    // Link reference definitions, collected up front
-    // (they may sit after their uses); fence content is
-    // never a definition.
-    NSMutableDictionary<NSString *, NSString *> *linkDefinitions =
-        [NSMutableDictionary dictionary];
-    {
-        BOOL scanFence = NO;
-        NSRegularExpression *definition = LCMarkdownRegex(
-            @"^\\s{0,3}\\[([^\\]]{1,200})\\]:\\s*\\S+");
-        for (NSString *scanLine in lines) {
-            NSString *scanTrimmed = [scanLine
-                stringByTrimmingCharactersInSet:
-                    [NSCharacterSet
-                        whitespaceAndNewlineCharacterSet]];
-            if (LCMarkdownLineIsCodeFence(scanTrimmed)) {
-                scanFence = !scanFence;
-                continue;
-            }
-            if (scanFence || !definition) {
-                continue;
-            }
-            NSTextCheckingResult *match = [definition
-                firstMatchInString:scanLine options:0
-                range:NSMakeRange(0, scanLine.length)];
-            NSString *label = match
-                ? LCMarkdownCapture(match, scanLine, 1) : nil;
-            if (label.length) {
-                linkDefinitions[label.lowercaseString] = @"1";
-            }
-        }
-    }
     NSUInteger highlightBudget =
         LCUpdaterChangelogHighlightMaxLength;
-    // Batch attribute edits: one editing session for the whole
-    // build instead of a change notification per run.
     [out beginEditing];
-    for (NSString *rawLine in lines) {
-        NSString *line = rawLine;
-        NSString *trimmedLine = [line stringByTrimmingCharactersInSet:
-            [NSCharacterSet whitespaceAndNewlineCharacterSet]];
-        // Preview cells: drop a leading bare language/section label
-        // ("简体中文") and collapse runs of blank lines (1.5.21).
-        if (firstLine && maxFontSize > 0 &&
-            LCUpdaterNotesLineIsBareLabel(trimmedLine)) {
-            continue;
+    BOOL firstEntry = YES;
+    for (LCUpdaterMarkdownBlock *block in entries) {
+        if (!firstEntry) {
+            [out appendAttributedString:
+                [[NSAttributedString alloc] initWithString:@"\n"]];
         }
-        if (trimmedLine.length == 0 && inCodeFence) {
-            // Blank line inside a fence is code content:
-            // keep the paragraph break, verbatim.
-            if (!firstLine) {
-                [out appendAttributedString:
-                    [[NSAttributedString alloc]
-                        initWithString:@"\n"]];
-            }
-            firstLine = NO;
-            continue;
-        }
-        if (trimmedLine.length == 0) {
-            // Blank lines never render as empty paragraphs (they caused
-            // the huge gaps in expanded notes); paragraphSpacing and
-            // heading spacingBefore below provide the separation.
-            previousBlank = YES;
-            continue;
-        }
-        BOOL afterBlank = previousBlank;
-        previousBlank = NO;
-        // Fenced code block (``` / ~~~): rendering is
-        // unchanged, but keywords inside code are never
-        // highlighted and HTML there stays verbatim.
-        BOOL isCodeFenceLine =
-            LCMarkdownLineIsCodeFence(trimmedLine);
-        BOOL lineIsCode = inCodeFence && !isCodeFenceLine;
-        if (isCodeFenceLine) {
-            inCodeFence = !inCodeFence;
-            // The fence marker itself is syntax, not content.
-            continue;
-        }
-        BOOL isQuote = NO;
-        BOOL isAlert = NO;
-        if (!lineIsCode) {
-            line = LCMarkdownPreprocessLine(line, &isQuote,
-                                            &isAlert);
-            if (!line.length) {
-                previousBlank = YES;
-                continue;
-            }
-            // Horizontal rule / table separator: drop.
-            NSString *rule = [line stringByTrimmingCharactersInSet:
-                [NSCharacterSet whitespaceCharacterSet]];
-            if ([rule isEqualToString:@"---"] ||
-                [rule isEqualToString:@"***"] ||
-                [rule isEqualToString:@"___"] ||
-                ([rule hasPrefix:@"|"] &&
-                 [rule rangeOfString:@"---"].location != NSNotFound &&
-                 [rule rangeOfCharacterFromSet:
-                     [NSCharacterSet alphanumericCharacterSet]].location
-                     == NSNotFound)) {
-                previousBlank = YES;
-                continue;
-            }
-            if (isAlert) {
-                line = [@"## " stringByAppendingString:line];
-            }
-            // Link definition line: consumed above, not prose.
-            {
-                NSRegularExpression *definition = LCMarkdownRegex(
-                    @"^\\s{0,3}\\[([^\\]]{1,200})\\]:\\s*\\S+");
-                NSTextCheckingResult *match = definition
-                    ? [definition firstMatchInString:line options:0
-                        range:NSMakeRange(0, line.length)] : nil;
-                NSString *label = match
-                    ? LCMarkdownCapture(match, line, 1) : nil;
-                if (label.length &&
-                    linkDefinitions[label.lowercaseString]) {
-                    previousBlank = YES;
-                    continue;
-                }
-            }
-            if (linkDefinitions.count) {
-                line = LCMarkdownResolveReferenceLinks(
-                    line, linkDefinitions);
-            } else {
-                line = LCMarkdownRegexReplace(line,
-                    @"<((?:https?|mailto):[^>\\s]{1,2000})>",
-                    @"$1");
-            }
-            NSString *tableText = LCMarkdownTableRowText(line);
-            if (tableText) {
-                line = tableText;
-            }
-        }
-        CGFloat headingSize = 0;
-        UIFontTextStyle headingStyle = UIFontTextStyleHeadline;
-        BOOL isListItem = NO;
-        // Heading: ^#{1,6} + space. Strip the markers, keep the text.
-        NSUInteger hashes = 0;
-        while (!lineIsCode && hashes < line.length && [line characterAtIndex:hashes] == '#') { hashes++; }
-        if (hashes >= 1 && hashes <= 6 && hashes < line.length && [line characterAtIndex:hashes] == ' ') {
-            if (hashes == 1) { headingSize = 17; headingStyle = UIFontTextStyleHeadline; }
-            else if (hashes == 2) { headingSize = 16; headingStyle = UIFontTextStyleHeadline; }
-            else { headingSize = 15; headingStyle = UIFontTextStyleHeadline; }
-            line = [line substringFromIndex:hashes + 1];
-        } else if (!lineIsCode &&
-                   ([line hasPrefix:@"- "] || [line hasPrefix:@"* "])) {
-            // Unordered list: literal bullet; wrapped lines align under
-            // the text via the paragraph indent below.
-            isListItem = YES;
-            line = [@"• " stringByAppendingString:[line substringFromIndex:2]];
-        } else {
-            // Ordered list: ^digits + ". " — keep the number as-is.
-            NSUInteger i = 0;
-            while (!lineIsCode && i < line.length && [line characterAtIndex:i] >= '0' && [line characterAtIndex:i] <= '9') { i++; }
-            if (i > 0 && i + 1 < line.length && [line characterAtIndex:i] == '.' && [line characterAtIndex:i + 1] == ' ') {
-                isListItem = YES;
-            }
-        }
-        // Inline formatting only (bold, italic, code, links).
-        NSError *error = nil;
-        NSAttributedString *parsed = nil;
-        // LLM-translated notes are untrusted input to the
-        // Foundation markdown parser on the main thread;
-        // a parser exception must degrade to plain text,
-        // never crash the host (#38). Very long single
-        // lines skip parsing for the same reason.
-        if (!lineIsCode && line.length <= 20000) {
-            @try {
-                parsed = [[NSAttributedString alloc] initWithMarkdownString:line options:options baseURL:nil error:&error];
-            } @catch (__unused NSException *exception) {
-                parsed = nil;
-            }
-        }
-        NSMutableAttributedString *lineAttr;
-        if (parsed && parsed.length > 0) {
-            lineAttr = [parsed mutableCopy];
-        } else {
-            lineAttr = [[NSMutableAttributedString alloc] initWithString:line];
-        }
-        if (!firstLine) {
-            [out appendAttributedString:[[NSAttributedString alloc] initWithString:@"\n"]];
-        }
-        firstLine = NO;
+        firstEntry = NO;
         NSUInteger lineStart = out.length;
-        [out appendAttributedString:lineAttr];
-        NSRange lineRange = NSMakeRange(lineStart, out.length - lineStart);
-        if (lineRange.length == 0) {
-            continue;
-        }
-        if (headingSize > 0) {
-            // Preview: headings one step above body and bold, instead
-            // of being capped down to body size (1.5.21).
-            CGFloat size = maxFontSize > 0 ? maxFontSize + 1 : headingSize;
-            UIFont *headingFont = [[UIFontMetrics metricsForTextStyle:headingStyle] scaledFontForFont:[UIFont systemFontOfSize:size weight:UIFontWeightSemibold]];
-            [out addAttribute:NSFontAttributeName value:headingFont range:lineRange];
-            [headingRanges addObject:[NSValue valueWithRange:lineRange]];
-        } else {
-            // Resize each inline run to the preview size, preserving
-            // bold/italic/code traits from the Markdown parser; runs
-            // without a font get the regular preview font.
-            CGFloat bodySize = maxFontSize > 0 ? maxFontSize : 14.0;
-            CGFloat target = LCScaledFont(bodySize, UIFontWeightRegular).pointSize;
-            NSMutableArray<NSDictionary *> *runs = [NSMutableArray array];
-            [out enumerateAttribute:NSFontAttributeName inRange:lineRange options:0
-                         usingBlock:^(id value, NSRange range, __unused BOOL *stop) {
-                [runs addObject:@{ @"range": [NSValue valueWithRange:range],
-                                   @"font": value ?: [NSNull null] }];
+        // Synthetic marker run for list items, styled with
+        // the entry below.
+        NSMutableArray<NSDictionary *> *runSpans =
+            [NSMutableArray array];
+        if (block.kind == LCUpdaterMarkdownBlockListItem) {
+            NSString *marker = block.orderedNumber
+                ? [NSString stringWithFormat:@"%lu. ",
+                      (unsigned long)block.orderedNumber]
+                : @"\u2022 ";
+            NSUInteger start = out.length;
+            [out appendAttributedString:
+                [[NSAttributedString alloc] initWithString:marker]];
+            [runSpans addObject:@{
+                @"range": [NSValue valueWithRange:
+                    NSMakeRange(start, marker.length)],
+                @"traits": @0,
             }];
-            for (NSDictionary *run in runs) {
-                NSRange range = [run[@"range"] rangeValue];
-                id value = run[@"font"];
-                UIFont *font = nil;
-                if ([value isKindOfClass:[UIFont class]]) {
-                    font = [UIFont fontWithDescriptor:
-                        [((UIFont *)value).fontDescriptor fontDescriptorWithSize:target]
-                                                 size:target];
-                }
-                [out addAttribute:NSFontAttributeName
-                            value:lineIsCode
-                                ? LCScaledMono(bodySize,
-                                      UIFontWeightRegular)
-                                : font ?: LCScaledFont(bodySize, UIFontWeightRegular)
-                            range:range];
+        }
+        for (LCUpdaterMarkdownRun *run in block.runs) {
+            NSUInteger start = out.length;
+            [out appendAttributedString:
+                [[NSAttributedString alloc]
+                    initWithString:run.text ?: @""]];
+            if (run.text.length) {
+                [runSpans addObject:@{
+                    @"range": [NSValue valueWithRange:
+                        NSMakeRange(start, run.text.length)],
+                    @"traits": @(run.traits),
+                }];
             }
         }
-        NSMutableParagraphStyle *paragraphStyle = [[NSMutableParagraphStyle alloc] init];
+        NSRange lineRange =
+            NSMakeRange(lineStart, out.length - lineStart);
+        if (!lineRange.length) {
+            continue;
+        }
+        BOOL isHeading =
+            block.kind == LCUpdaterMarkdownBlockHeading;
+        if (isHeading) {
+            CGFloat headingSize = block.headingLevel == 1 ? 17
+                : block.headingLevel == 2 ? 16 : 15;
+            CGFloat size = maxFontSize > 0
+                ? maxFontSize + 1 : headingSize;
+            UIFont *headingFont = [[UIFontMetrics
+                metricsForTextStyle:UIFontTextStyleHeadline]
+                scaledFontForFont:[UIFont systemFontOfSize:size
+                    weight:UIFontWeightSemibold]];
+            [out addAttribute:NSFontAttributeName
+                        value:headingFont range:lineRange];
+            [headingRanges addObject:
+                [NSValue valueWithRange:lineRange]];
+        } else {
+            CGFloat bodySize = maxFontSize > 0 ? maxFontSize : 14.0;
+            for (NSDictionary *span in runSpans) {
+                NSRange range = [span[@"range"] rangeValue];
+                LCUpdaterMarkdownTraits traits =
+                    [span[@"traits"] unsignedIntegerValue];
+                [out addAttribute:NSFontAttributeName
+                            value:LCMarkdownRunFont(traits, bodySize)
+                            range:range];
+                if (traits &
+                    LCUpdaterMarkdownTraitStrikethrough) {
+                    [out addAttribute:NSStrikethroughStyleAttributeName
+                                value:@(NSUnderlineStyleSingle)
+                                range:range];
+                }
+            }
+        }
+        NSMutableParagraphStyle *paragraphStyle =
+            [[NSMutableParagraphStyle alloc] init];
         paragraphStyle.lineSpacing = 3.0;
-        paragraphStyle.paragraphSpacing = headingSize > 0 ? 4.0 : 6.0;
-        if (headingSize > 0 && afterBlank) {
+        paragraphStyle.paragraphSpacing = isHeading ? 4.0 : 6.0;
+        if (isHeading && block.afterBlank) {
             paragraphStyle.paragraphSpacingBefore = 12.0;
         }
-        if (isListItem) {
+        if (block.kind == LCUpdaterMarkdownBlockListItem) {
             paragraphStyle.firstLineHeadIndent = 0;
-            paragraphStyle.headIndent = 16;
+            paragraphStyle.headIndent =
+                16 * MAX((NSUInteger)1, block.listDepth);
+        } else if (block.listDepth) {
+            paragraphStyle.firstLineHeadIndent =
+                16 * block.listDepth;
+            paragraphStyle.headIndent = 16 * block.listDepth;
         }
-        if (isQuote) {
+        if (block.quoteDepth) {
             paragraphStyle.firstLineHeadIndent = 16;
             paragraphStyle.headIndent = 16;
             [quoteRanges addObject:
                 [NSValue valueWithRange:lineRange]];
         }
-        [out addAttribute:NSParagraphStyleAttributeName value:paragraphStyle range:lineRange];
-        if (highlightKeywords && !lineIsCode &&
+        [out addAttribute:NSParagraphStyleAttributeName
+                    value:paragraphStyle range:lineRange];
+        if (highlightKeywords &&
+            block.kind != LCUpdaterMarkdownBlockCode &&
             highlightBudget > 0 &&
             highlightRanges.count <
                 LCUpdaterChangelogHighlightMaxRanges) {
-            // Exclude what only the parsed line can identify: link
-            // runs and code spans (monospaced font, or the Markdown
-            // parser's inline-presentation-intent code bit). The
-            // policy itself excludes URLs/emails/backtick spans in
-            // the rendered text. Ranges are collected now and
-            // styled after the final text-color pass below, which
-            // would otherwise paint over the highlight.
-            NSMutableArray<NSValue *> *excluded = [NSMutableArray array];
-            [out enumerateAttribute:NSLinkAttributeName inRange:lineRange
-                            options:0
-                         usingBlock:^(id value, NSRange range, __unused BOOL *stop) {
-                if (value) {
+            NSMutableArray<NSValue *> *excluded =
+                [NSMutableArray array];
+            for (NSDictionary *span in runSpans) {
+                LCUpdaterMarkdownTraits traits =
+                    [span[@"traits"] unsignedIntegerValue];
+                if (traits & (LCUpdaterMarkdownTraitLink |
+                              LCUpdaterMarkdownTraitCode)) {
+                    NSRange range = [span[@"range"] rangeValue];
                     [excluded addObject:[NSValue valueWithRange:
-                        NSMakeRange(range.location - lineRange.location,
-                                    range.length)]];
+                        NSMakeRange(
+                            range.location - lineRange.location,
+                            range.length)]];
                 }
-            }];
-            [out enumerateAttribute:NSFontAttributeName inRange:lineRange
-                            options:0
-                         usingBlock:^(id value, NSRange range, __unused BOOL *stop) {
-                if ([value isKindOfClass:[UIFont class]] &&
-                    (((UIFont *)value).fontDescriptor.symbolicTraits &
-                     UIFontDescriptorTraitMonoSpace)) {
-                    [excluded addObject:[NSValue valueWithRange:
-                        NSMakeRange(range.location - lineRange.location,
-                                    range.length)]];
-                }
-            }];
-            [out enumerateAttribute:@"NSInlinePresentationIntent"
-                            inRange:lineRange options:0
-                         usingBlock:^(id value, NSRange range, __unused BOOL *stop) {
-                // InlinePresentationIntent.code == 1 << 2.
-                if ([value isKindOfClass:[NSNumber class]] &&
-                    ([(NSNumber *)value unsignedIntegerValue] & (1 << 2))) {
-                    [excluded addObject:[NSValue valueWithRange:
-                        NSMakeRange(range.location - lineRange.location,
-                                    range.length)]];
-                }
-            }];
+            }
             NSString *lineText =
                 [out.string substringWithRange:lineRange];
             if (lineText.length > highlightBudget) {
-                // Scan only the budgeted prefix, cut grapheme-safe.
                 lineText = LCUpdaterBoundedTextPrefix(
                     lineText, highlightBudget, highlightBudget,
                     nil, NULL);
             }
             highlightBudget -= MIN(highlightBudget, lineText.length);
             for (NSValue *value in
-                 LCUpdaterChangelogKeywordRanges(lineText, excluded)) {
+                     LCUpdaterChangelogKeywordRanges(
+                         lineText, excluded)) {
                 if (highlightRanges.count >=
                     LCUpdaterChangelogHighlightMaxRanges) {
                     break;
                 }
                 NSRange range = value.rangeValue;
-                [highlightRanges addObject:[NSValue valueWithRange:
-                    NSMakeRange(range.location + lineRange.location,
-                                range.length)]];
+                [highlightRanges addObject:
+                    [NSValue valueWithRange:NSMakeRange(
+                        range.location + lineRange.location,
+                        range.length)]];
             }
         }
     }
     NSRange full = NSMakeRange(0, out.length);
-    if (full.length == 0) {
+    if (!full.length) {
         [out endEditing];
         return nil;
     }
-    // No post-hoc size cap: preview body/heading sizes are set
-    // explicitly above (scaled, so Dynamic Type still applies).
     if (textColor) {
-        [out addAttribute:NSForegroundColorAttributeName value:textColor range:full];
+        [out addAttribute:NSForegroundColorAttributeName
+                    value:textColor range:full];
     }
     for (NSValue *value in headingRanges) {
         [out addAttribute:NSForegroundColorAttributeName
-                    value:[UIColor labelColor] range:value.rangeValue];
+                    value:[UIColor labelColor]
+                    range:value.rangeValue];
     }
     for (NSValue *value in quoteRanges) {
         [out addAttribute:NSForegroundColorAttributeName
                     value:[UIColor secondaryLabelColor]
                     range:value.rangeValue];
     }
-    // Changelog keyword highlight: semibold/bold weight on a subtle
-    // orange tint (the card badges' 0.14-alpha tint, a touch
-    // stronger so it reads at body size), text kept label-colored
-    // for contrast in both appearances. Weight + background means
-    // the emphasis never relies on color alone. Font size and
-    // italic traits are preserved, so headings stay heading-sized.
+    // Keyword highlight: bold weight on a subtle orange
+    // tint, label-colored text — never color alone.
     UIColor *highlightBackground =
         [[UIColor systemOrangeColor] colorWithAlphaComponent:0.18];
     for (NSValue *value in highlightRanges) {
@@ -5182,9 +4245,10 @@ static NSAttributedString *LCMarkdownAttributedStringInternal(NSString *notes, C
             if ([fontValue isKindOfClass:[UIFont class]]) {
                 UIFont *base = (UIFont *)fontValue;
                 UIFontDescriptor *descriptor =
-                    [base.fontDescriptor fontDescriptorWithSymbolicTraits:
-                        base.fontDescriptor.symbolicTraits |
-                        UIFontDescriptorTraitBold];
+                    [base.fontDescriptor
+                        fontDescriptorWithSymbolicTraits:
+                            base.fontDescriptor.symbolicTraits |
+                            UIFontDescriptorTraitBold];
                 font = descriptor
                     ? [UIFont fontWithDescriptor:descriptor
                                             size:base.pointSize]
@@ -5201,43 +4265,10 @@ static NSAttributedString *LCMarkdownAttributedStringInternal(NSString *notes, C
         [out addAttribute:NSForegroundColorAttributeName
                     value:[UIColor labelColor] range:range];
     }
-    // Strip parser attributes that must never reach a label /
-    // text view from untrusted (translated / source) notes:
-    // attachments (image placeholders, deleted with their
-    // U+FFFC character), links (a translated note must not
-    // mint tappable URLs the original never had), and
-    // presentation-intent runs (block/inline structure is
-    // already rendered explicitly above; the raw attributes
-    // only confuse UIKit layout). Highlight styling above has
-    // already consumed link/code ranges, so this is last.
-    NSMutableArray<NSValue *> *attachmentRanges =
-        [NSMutableArray array];
-    [out enumerateAttribute:NSAttachmentAttributeName
-                    inRange:NSMakeRange(0, out.length) options:0
-                 usingBlock:^(id value, NSRange range,
-                              __unused BOOL *stop) {
-        if (value) {
-            [attachmentRanges addObject:
-                [NSValue valueWithRange:range]];
-        }
-    }];
-    for (NSValue *value in attachmentRanges.reverseObjectEnumerator) {
-        [out deleteCharactersInRange:value.rangeValue];
-    }
-    if (out.length) {
-        NSRange remaining = NSMakeRange(0, out.length);
-        [out removeAttribute:NSLinkAttributeName range:remaining];
-        [out removeAttribute:@"NSPresentationIntent"
-                       range:remaining];
-        [out removeAttribute:@"NSInlinePresentationIntent"
-                       range:remaining];
-    }
     [out endEditing];
     if (!out.length) {
         return nil;
     }
-    // Immutable copy: callers cache and share the result, so it
-    // must not be the mutable string still being built here.
     return [out copy];
 }
 
@@ -5428,7 +4459,7 @@ static NSString *LCMarkdownRenderKey(NSString *notes,
     NSString *colorKey = textColor == [UIColor labelColor]
         ? @"label" : (textColor.description ?: @"");
     return [NSString stringWithFormat:@"%@|%.1f|%d|%@|%@",
-        LCSHA256Hex(LCMarkdownNormalizeNewlines(notes) ?: @""),
+        LCSHA256Hex(LCUpdaterMarkdownNormalizeNewlines(notes) ?: @""),
         maxFontSize, highlightKeywords ? 1 : 0,
         colorKey,
         UIApplication.sharedApplication
@@ -5437,7 +4468,7 @@ static NSString *LCMarkdownRenderKey(NSString *notes,
 static NSMutableAttributedString *LCMarkdownPlainPlaceholder(
         NSString *notes, CGFloat maxFontSize,
         UIColor *textColor) {
-    NSString *text = [LCMarkdownNormalizeNewlines(notes)
+    NSString *text = [LCUpdaterMarkdownNormalizeNewlines(notes)
         stringByTrimmingCharactersInSet:
             [NSCharacterSet
                 whitespaceAndNewlineCharacterSet]];
@@ -5566,9 +4597,9 @@ static NSAttributedString *LCMarkdownAttributedStringPending(
     if (outPending) {
         *outPending = NO;
     }
-    notes = LCMarkdownNormalizeNewlines(notes);
+    notes = LCUpdaterMarkdownNormalizeNewlines(notes);
     if (notes.length <= LCMarkdownAsyncMinLength ||
-        notes.length > LCMarkdownMaxParseLength ||
+        notes.length > LCUpdaterMarkdownMaxParseLength ||
         ![NSThread isMainThread]) {
         return LCMarkdownParseSync(notes, maxFontSize,
                                    textColor,
@@ -11328,7 +10359,7 @@ static void LCUpdaterApplyMarkdownText(UITextView *textView,
     NSString *key = LCMarkdownRenderKey(
         plain, 0, [UIColor labelColor], YES);
     NSString *placeholder =
-        [LCMarkdownNormalizeNewlines(plain)
+        [LCUpdaterMarkdownNormalizeNewlines(plain)
         stringByTrimmingCharactersInSet:
             [NSCharacterSet
                 whitespaceAndNewlineCharacterSet]];
@@ -11406,7 +10437,7 @@ void LCUpdaterPresentFullNotes(UIViewController *host, NSString *title, NSString
                                      @"\n\n…", NULL)
         : LCLocalized(@"This release did not include update notes.");
     if (markdown) {
-        // Past LCMarkdownMaxParseLength this is nil and the
+        // Past LCUpdaterMarkdownMaxParseLength this is nil and the
         // full notes show as plain text, never truncated.
         // Large bodies show a plain placeholder while the
         // background parse runs, then swap in place.

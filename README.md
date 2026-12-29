@@ -141,6 +141,8 @@ keystream for encrypted sources is obfuscation, not encryption.
 
 ## Acknowledgements
 
+- [md4c](https://github.com/mity/md4c) — vendored Markdown parser
+  (MIT, v0.6.0, `Sources/Vendor/md4c`) for release-notes rendering.
 - [LiveContainer](https://github.com/LiveContainer/LiveContainer) — the
   host this plugin runs in: tweak loading, install flow, and the native
   Sources page it overlays.

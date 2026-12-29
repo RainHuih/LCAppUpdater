@@ -11,6 +11,7 @@
 #import "LCUpdaterAutoCheckPolicy.h"
 #import "LCUpdaterBatchPolicy.h"
 #import "LCUpdaterChangelogHighlightPolicy.h"
+#import "LCUpdaterMarkdownPolicy.h"
 #import "LCUpdaterArchiveProvenance.h"
 #import "LCUpdaterArchivePolicy.h"
 #import "LCUpdaterCore.h"
