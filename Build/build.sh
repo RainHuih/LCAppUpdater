@@ -82,12 +82,14 @@ xargs -P "$JOBS" -I SRC sh -c '
   if [ "$USE_CCACHE" -eq 1 ]; then
     ccache "$CLANG" -Wall -Wextra -Werror -fstack-protector-strong \
       -D_FORTIFY_SOURCE=2 -arch arm64 -isysroot "$SDK" \
-      -miphoneos-version-min=15.0 -fobjc-arc -Os \
+      -miphoneos-version-min=15.0 -fobjc-arc -Oz -flto=thin \
+      -fvisibility=hidden \
       -c "$src" -o "$WORK/obj/$base.o" 2>"$WORK/log/$base.log"
   else
     "$CLANG" -Wall -Wextra -Werror -fstack-protector-strong \
       -D_FORTIFY_SOURCE=2 -arch arm64 -isysroot "$SDK" \
-      -miphoneos-version-min=15.0 -fobjc-arc -Os \
+      -miphoneos-version-min=15.0 -fobjc-arc -Oz -flto=thin \
+      -fvisibility=hidden \
       -c "$src" -o "$WORK/obj/$base.o" 2>"$WORK/log/$base.log"
   fi
 ' _ SRC < "$WORK/sources.txt"
@@ -116,7 +118,8 @@ START="$(date +%s)"
 if ! "$CLANG" -arch arm64 \
   -isysroot "$SDK" \
   -miphoneos-version-min=15.0 \
-  -Os \
+  -Oz -flto=thin \
+  -Wl,-dead_strip -Wl,-no_exported_symbols \
   -dynamiclib \
   -framework Foundation \
   -framework UIKit \

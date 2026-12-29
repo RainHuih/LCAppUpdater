@@ -5,6 +5,12 @@
 #import <ImageIO/ImageIO.h>
 #import <sys/utsname.h>
 
+// Forward declarations so own-class checks below use
+// [Class class] references (dead_strip roots) instead of
+// NSClassFromString name lookups.
+@class LCUpdaterWaitingViewController;
+@class LCUpdaterUnlockViewController;
+
 
 // Forward declarations: both helpers are called from pages defined
 // earlier in this file than their definitions (LCUpdaterPushChoice
@@ -1172,15 +1178,15 @@ BOOL LCUpdaterPresenterIsTransientCard(
     return [presenter isKindOfClass:
                 [LCUpdaterCardAlertController class]] ||
         [presenter isKindOfClass:
-                NSClassFromString(@"LCUpdaterWaitingViewController")] ||
-        [presenter isKindOfClass:NSClassFromString(
-            @"LCUpdaterDownloadProgressViewController")] ||
-        [presenter isKindOfClass:NSClassFromString(
-            @"LCUpdaterConfirmInstallViewController")] ||
-        [presenter isKindOfClass:NSClassFromString(
-            @"LCUpdaterUnlockViewController")] ||
-        [presenter isKindOfClass:NSClassFromString(
-            @"LCUpdaterOnboardingViewController")] ||
+                [LCUpdaterWaitingViewController class]] ||
+        [presenter isKindOfClass:
+            [LCUpdaterDownloadProgressViewController class]] ||
+        [presenter isKindOfClass:
+            [LCUpdaterConfirmInstallViewController class]] ||
+        [presenter isKindOfClass:
+            [LCUpdaterUnlockViewController class]] ||
+        [presenter isKindOfClass:
+            [LCUpdaterOnboardingViewController class]] ||
         LCUpdaterPresenterIsSystemTransient(presenter);
 }
 
@@ -1786,7 +1792,7 @@ void LCUpdaterPresentWaitingAlertAttempt(UIViewController *host,
     // Both cards size to content (preferredContentSize,
     // maintained in their layout passes).
     BOOL ringCard = [alert isKindOfClass:
-        NSClassFromString(@"LCUpdaterDownloadProgressViewController")];
+        [LCUpdaterDownloadProgressViewController class]];
     // Measure BEFORE presenting (both cards): the detent
     // resolver reads preferredContentSize, and a height-0 read
     // fell back to a fixed tall detent that left a large empty
@@ -13474,14 +13480,11 @@ static BOOL LCUpdaterToastBlockedByController(
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         NSMutableArray<Class> *classes = [NSMutableArray array];
-        for (NSString *name in @[
-                 @"LCUpdaterWaitingViewController",
-                 @"LCUpdaterDownloadProgressViewController",
-                 @"LCUpdaterConfirmInstallViewController"]) {
-            Class cls = NSClassFromString(name);
-            if (cls) {
-                [classes addObject:cls];
-            }
+        for (Class cls in @[
+                 [LCUpdaterWaitingViewController class],
+                 [LCUpdaterDownloadProgressViewController class],
+                 [LCUpdaterConfirmInstallViewController class]]) {
+            [classes addObject:cls];
         }
         ownClasses = classes;
     });
