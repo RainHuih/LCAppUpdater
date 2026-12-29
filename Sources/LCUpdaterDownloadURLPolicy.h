@@ -305,4 +305,13 @@ LCUpdaterDirectLinkDisplayVersion(
     NSString * _Nullable actualVersion,
     NSString * _Nullable placeholderVersion);
 
+/// Percent-encoding spelling normalization for URL identity
+/// keys: decode triplets naming a character allowed literally
+/// (unreserved, plus path sub-delims when `pathChars`, so
+/// quantumsource%2B%2B.json keys like quantumsource++.json)
+/// and uppercase the hex of the rest. Reserved triplets stay
+/// encoded. Nil normalizes to @"".
+FOUNDATION_EXPORT NSString *LCUpdaterPercentNormalizedString(
+    NSString * _Nullable text, BOOL pathChars);
+
 NS_ASSUME_NONNULL_END

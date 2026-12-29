@@ -126,4 +126,16 @@ LCUpdaterTweakConflictsForCandidatesForHost(
     NSArray<LCUpdaterTweakConflictDescriptor *> *all,
     BOOL newHost);
 
+/// Normalize percent-escapes in a URL path/query spelling: an
+/// escape of an unreserved character (RFC 3986 ALPHA / DIGIT /
+/// "-" / "." / "_" / "~") decodes to that character ("%7E" and
+/// "~" are one URL); every other escape keeps its byte with hex
+/// uppercased so "%2f" and "%2F" compare equal. Reserved bytes
+/// are never decoded ("%2F" is not a path separator). Shared
+/// by the conflict precheck and the stored-binding identity
+/// (TweakState); their URL-level rules deliberately differ
+/// (query order, trailing slashes), this escape rule does not.
+NSString *LCUpdaterNormalizedPercentEscapes(
+    NSString * _Nullable value);
+
 NS_ASSUME_NONNULL_END

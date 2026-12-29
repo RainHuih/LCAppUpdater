@@ -3,6 +3,7 @@
 
 #import "LCUpdaterFallbackPolicy.h"
 #import "LCUpdaterPreferenceStorage.h"
+#import "LCUpdaterVersionOrder.h"
 
 NSString * const LCUpdaterFallbackSourceDefaultsKey =
     @"LCAppUpdaterFallbackSource";
@@ -36,38 +37,17 @@ static NSString *LCUpdaterFallbackTrimmed(NSString *value) {
 
 /// Split a trailing " (build)" suffix off a version, the form
 /// some listings carry in the version field itself
-/// ("1.2.3 (45)"). Only a final parenthesised group with no
-/// nested parens/space inside is a build; anything else is
-/// part of the version as written. Mirrors the archive-version
-/// split in the rollback policy (kept local so this file stays
-/// dependency-free).
+/// ("1.2.3 (45)"), with the shared rules in
+/// LCUpdaterVersionSplitBuildSuffix.
 static void LCUpdaterFallbackSplitVersion(NSString *version,
                                           NSString **outClean,
                                           NSString **outBuild) {
-    NSString *trimmed = LCUpdaterFallbackTrimmed(version);
-    NSString *clean = trimmed;
-    NSString *build = nil;
-    if ([trimmed hasSuffix:@")"]) {
-        NSRange open = [trimmed rangeOfString:@" ("
-                                      options:NSBackwardsSearch];
-        if (open.location != NSNotFound && open.location > 0) {
-            NSString *inner = [trimmed substringWithRange:
-                NSMakeRange(open.location + 2,
-                            trimmed.length - open.location - 3)];
-            NSString *innerTrimmed = [inner
-                stringByTrimmingCharactersInSet:
-                    [NSCharacterSet whitespaceCharacterSet]];
-            if (innerTrimmed.length &&
-                [innerTrimmed rangeOfCharacterFromSet:
-                    [NSCharacterSet characterSetWithCharactersInString:
-                        @"() \t"]].location == NSNotFound) {
-                clean = [trimmed substringToIndex:open.location];
-                build = innerTrimmed;
-            }
-        }
+    // Shared split (LCUpdaterVersionOrder); fallback matching
+    // spells an unknown/blank clean version as @"".
+    LCUpdaterVersionSplitBuildSuffix(version, outClean, outBuild);
+    if (outClean && !*outClean) {
+        *outClean = @"";
     }
-    if (outClean) { *outClean = clean; }
-    if (outBuild) { *outBuild = build; }
 }
 
 /// Effective build: the explicit build when recorded, else the

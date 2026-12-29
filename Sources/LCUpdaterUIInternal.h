@@ -73,6 +73,33 @@ extern const CGFloat kCellPaddingY;
 extern const CGFloat kTextButtonGap;
 extern const CGFloat kIconTextGap;
 
+/// Untitled inset-grouped sections: no default header/footer
+/// padding (Settings gap mechanism, Hui 2026-12-26) — nil
+/// header/footer views with 8/2 heights. Expand inside the
+/// @implementation of a table controller whose sections are
+/// all untitled; section/row counts stay per-controller.
+#define LC_UPDATER_UNTITLED_SECTION_DELEGATE \
+    - (UIView *)tableView:(UITableView *)tableView \
+        viewForHeaderInSection:(NSInteger)section { \
+        (void)tableView; (void)section; \
+        return nil; \
+    } \
+    - (UIView *)tableView:(UITableView *)tableView \
+        viewForFooterInSection:(NSInteger)section { \
+        (void)tableView; (void)section; \
+        return nil; \
+    } \
+    - (CGFloat)tableView:(UITableView *)tableView \
+        heightForHeaderInSection:(NSInteger)section { \
+        (void)tableView; (void)section; \
+        return 8; \
+    } \
+    - (CGFloat)tableView:(UITableView *)tableView \
+        heightForFooterInSection:(NSInteger)section { \
+        (void)tableView; (void)section; \
+        return 2; \
+    }
+
 /// Host tab-bar hook adapter (LCUpdaterUIHookAdapter.m): the
 /// only file allowed to replace host method implementations.
 /// The flag is the atomic hot-path gate kept in step by

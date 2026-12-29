@@ -879,11 +879,8 @@ static NSString *LCDiagnosticsRedactEncodedTokensInText(
     return text;
 }
 
-/// Every spelling of an exact secret that could appear in text:
-/// verbatim, JSON-escaped, slash-escaped, \u-escaped, and
-/// percent-encoded. Removal-only; never rendered.
-static NSArray<NSString *> *LCDiagnosticsSecretSpellings(
-    NSString *secret) {
+NSArray<NSString *> *LCUpdaterSecretSpellings(
+    NSString *secret, BOOL includeUnreservedPercentSpelling) {
     NSMutableSet<NSString *> *spellings = [NSMutableSet set];
     [spellings addObject:secret];
     NSData *json = [NSJSONSerialization
@@ -920,10 +917,23 @@ static NSArray<NSString *> *LCDiagnosticsSecretSpellings(
     [spellings addObject:unicode];
     [spellings addObject:unicodeFull];
     [spellings addObject:unicodeFullUpper];
-    NSString *percent = [secret
-        stringByAddingPercentEncodingWithAllowedCharacters:
-            [NSCharacterSet alphanumericCharacterSet]];
-    if (percent.length) {
+    NSMutableArray<NSCharacterSet *> *percentAllowed =
+        [NSMutableArray array];
+    if (includeUnreservedPercentSpelling) {
+        [percentAllowed addObject:
+            [NSCharacterSet characterSetWithCharactersInString:
+                @"ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                @"abcdefghijklmnopqrstuvwxyz0123456789-._~"]];
+    }
+    [percentAllowed addObject:
+        [NSCharacterSet alphanumericCharacterSet]];
+    for (NSCharacterSet *allowed in percentAllowed) {
+        NSString *percent = [secret
+            stringByAddingPercentEncodingWithAllowedCharacters:
+                allowed];
+        if (!percent.length) {
+            continue;
+        }
         [spellings addObject:percent];
         // Lowercase percent-hex ("%2f" for "%2F") decodes
         // identically and must not survive.
@@ -1060,7 +1070,7 @@ NSString *LCUpdaterDiagnosticsScrubbedTextWithSecrets(
         if ([secret isKindOfClass:[NSString class]] &&
             [secret length] >= 4) {
             [spellings addObjectsFromArray:
-                LCDiagnosticsSecretSpellings(secret)];
+                LCUpdaterSecretSpellings(secret, NO)];
         }
     }
     [spellings sortUsingComparator:^NSComparisonResult(

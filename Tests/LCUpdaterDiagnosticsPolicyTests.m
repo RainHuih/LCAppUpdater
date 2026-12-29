@@ -772,6 +772,32 @@ int main(void) {
         CHECK(!LCContains(unterminatedArray, @"FAKEARRAY4"),
               "unterminated credential array scrubbed to end");
 
+        // Shared secret-spelling encoder: the diagnostics set
+        // (NO) and the provider-error set (YES) differ only by
+        // the unreserved-allowed percent spelling.
+        NSArray<NSString *> *diagSpellings =
+            LCUpdaterSecretSpellings(@"sk-abc.def~ghi/jkl", NO);
+        NSArray<NSString *> *providerSpellings =
+            LCUpdaterSecretSpellings(@"sk-abc.def~ghi/jkl", YES);
+        CHECK([diagSpellings containsObject:@"sk-abc.def~ghi/jkl"] &&
+              [diagSpellings containsObject:
+                  @"sk%2Dabc%2Edef%7Eghi%2Fjkl"] &&
+              ![diagSpellings containsObject:
+                  @"sk-abc.def~ghi%2Fjkl"] &&
+              [providerSpellings containsObject:
+                  @"sk-abc.def~ghi%2Fjkl"] &&
+              [providerSpellings containsObject:
+                  @"sk%2Dabc%2Edef%7Eghi%2Fjkl"],
+              "secret spellings differ only by unreserved percent");
+        BOOL longestFirst = YES;
+        for (NSUInteger i = 1; i < providerSpellings.count; i++) {
+            if (providerSpellings[i].length >
+                providerSpellings[i - 1].length) {
+                longestFirst = NO;
+            }
+        }
+        CHECK(longestFirst, "secret spellings longest first");
+
         if (failures) {
             fprintf(stderr, "%d diagnostics policy test(s) failed\n",
                     failures);

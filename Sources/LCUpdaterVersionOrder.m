@@ -410,3 +410,42 @@ BOOL LCUpdaterVersionMatchesInstalled(NSString *version,
          [LCUpdaterVersionSafeString(installedBuild) isEqualToString:
           LCUpdaterVersionSafeString(buildVersion)]);
 }
+
+void LCUpdaterVersionSplitBuildSuffix(NSString *version,
+                                     NSString **outCleanVersion,
+                                     NSString **outBuildVersion) {
+    if (outCleanVersion) { *outCleanVersion = nil; }
+    if (outBuildVersion) { *outBuildVersion = nil; }
+    if (![version isKindOfClass:[NSString class]]) {
+        return;
+    }
+    NSString *trimmed = [version stringByTrimmingCharactersInSet:
+        [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSString *clean = trimmed;
+    NSString *build = nil;
+    // Archive versions carry the build as a trailing " (build)"
+    // (LCUpdaterArchiveVersionForSourceVersion). Only a final
+    // parenthesised group with no nested parens/space inside is a
+    // build; anything else is part of the version as written.
+    if ([trimmed hasSuffix:@")"]) {
+        NSRange open = [trimmed rangeOfString:@" ("
+                                      options:NSBackwardsSearch];
+        if (open.location != NSNotFound && open.location > 0) {
+            NSString *inner = [trimmed substringWithRange:
+                NSMakeRange(open.location + 2,
+                            trimmed.length - open.location - 3)];
+            NSString *innerTrimmed = [inner
+                stringByTrimmingCharactersInSet:
+                    [NSCharacterSet whitespaceCharacterSet]];
+            if (innerTrimmed.length &&
+                [innerTrimmed rangeOfCharacterFromSet:
+                    [NSCharacterSet characterSetWithCharactersInString:
+                        @"() \t"]].location == NSNotFound) {
+                clean = [trimmed substringToIndex:open.location];
+                build = innerTrimmed;
+            }
+        }
+    }
+    if (outCleanVersion) { *outCleanVersion = clean; }
+    if (outBuildVersion) { *outBuildVersion = build; }
+}

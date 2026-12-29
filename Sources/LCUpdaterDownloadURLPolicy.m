@@ -18,6 +18,47 @@
 @implementation LCUpdaterDownloadURLPolicyResult
 @end
 
+NSString *LCUpdaterPercentNormalizedString(NSString *text,
+                                           BOOL pathChars) {
+    if (![text containsString:@"%"]) return text ?: @"";
+    NSMutableString *out =
+        [NSMutableString stringWithCapacity:text.length];
+    NSUInteger i = 0;
+    while (i < text.length) {
+        unichar ch = [text characterAtIndex:i];
+        if (ch == '%' && i + 2 < text.length) {
+            NSString *hex =
+                [text substringWithRange:NSMakeRange(i + 1, 2)];
+            NSScanner *scanner =
+                [NSScanner scannerWithString:hex];
+            unsigned int value = 0;
+            if ([scanner scanHexInt:&value] && scanner.atEnd &&
+                value < 128) {
+                char decoded = (char)value;
+                BOOL unreserved =
+                    (decoded >= 'A' && decoded <= 'Z') ||
+                    (decoded >= 'a' && decoded <= 'z') ||
+                    (decoded >= '0' && decoded <= '9') ||
+                    decoded == '-' || decoded == '.' ||
+                    decoded == '_' || decoded == '~';
+                BOOL pathChar = pathChars &&
+                    [@"!$&'()*+,;=:@" containsString:
+                        [NSString stringWithFormat:@"%c", decoded]];
+                if (unreserved || pathChar) {
+                    [out appendFormat:@"%c", decoded];
+                } else {
+                    [out appendFormat:@"%%%02X", value];
+                }
+                i += 3;
+                continue;
+            }
+        }
+        [out appendFormat:@"%C", ch];
+        i++;
+    }
+    return out;
+}
+
 static LCUpdaterDownloadURLPolicyResult *LCUpdaterDownloadPolicyResult(
     LCUpdaterDownloadURLDecision decision,
     NSURL *resolvedURL,

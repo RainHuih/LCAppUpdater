@@ -2,6 +2,7 @@
 // Copyright (c) 2026 LCAppUpdater contributors. MIT License.
 
 #import "LCUpdaterTranslation.h"
+#import "LCUpdaterDiagnosticsPolicy.h"
 #import "LCUpdaterLocalization.h"
 #import "LCUpdaterLog.h"
 #import "LCUpdaterKeychain.h"
@@ -3051,161 +3052,6 @@ static NSString *LCTruncatedProviderError(NSString *detail) {
     return LCTruncatedText(detail, kMaxProviderErrorCharacters);
 }
 
-/// Every spelling of an exact secret a provider/gateway
-/// error echo could carry: verbatim, JSON-escaped,
-/// \u-escaped (non-ASCII style and full, either hex
-/// case), percent-encoded (unreserved-allowed and
-/// alphanumeric-only and every-byte, either hex case),
-/// base64 (standard/URL-safe, padded or not, folded),
-/// and hex. Mirrors the diagnostics spellings; the two
-/// modules cannot share code without a link dependency
-/// the host tests do not carry.
-static NSArray<NSString *> *LCProviderSecretSpellings(
-        NSString *secret) {
-    NSMutableSet<NSString *> *spellings = [NSMutableSet set];
-    [spellings addObject:secret];
-    NSData *json = [NSJSONSerialization
-        dataWithJSONObject:@[secret] options:0 error:nil];
-    if (json) {
-        NSString *encoded = [[NSString alloc] initWithData:json
-            encoding:NSUTF8StringEncoding];
-        if (encoded.length > 4) {
-            NSString *body = [encoded substringWithRange:
-                NSMakeRange(2, encoded.length - 4)];
-            [spellings addObject:body];
-            [spellings addObject:
-                [body stringByReplacingOccurrencesOfString:@"/"
-                                                withString:@"\\/"]];
-        }
-    }
-    NSMutableString *unicode = [NSMutableString string];
-    NSMutableString *unicodeFull = [NSMutableString string];
-    NSMutableString *unicodeFullUpper = [NSMutableString string];
-    for (NSUInteger i = 0; i < secret.length; i++) {
-        unichar c = [secret characterAtIndex:i];
-        if (c < 0x20 || c > 0x7E || c == '"' || c == '\\') {
-            [unicode appendFormat:@"\\u%04x", c];
-        } else {
-            [unicode appendFormat:@"%C", c];
-        }
-        [unicodeFull appendFormat:@"\\u%04x", c];
-        [unicodeFullUpper appendFormat:@"\\u%04X", c];
-    }
-    [spellings addObject:unicode];
-    [spellings addObject:unicodeFull];
-    [spellings addObject:unicodeFullUpper];
-    for (NSCharacterSet *allowed in @[
-             [NSCharacterSet characterSetWithCharactersInString:
-                 @"ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-                 @"abcdefghijklmnopqrstuvwxyz0123456789-._~"],
-             [NSCharacterSet alphanumericCharacterSet]]) {
-        NSString *percent = [secret
-            stringByAddingPercentEncodingWithAllowedCharacters:
-                allowed];
-        if (!percent.length) {
-            continue;
-        }
-        [spellings addObject:percent];
-        NSMutableString *percentLower =
-            [NSMutableString stringWithCapacity:percent.length];
-        for (NSUInteger i = 0; i < percent.length; i++) {
-            unichar c = [percent characterAtIndex:i];
-            if (c == '%' && i + 2 < percent.length) {
-                [percentLower appendFormat:@"%%%@",
-                    [[percent substringWithRange:
-                        NSMakeRange(i + 1, 2)] lowercaseString]];
-                i += 2;
-            } else {
-                [percentLower appendFormat:@"%C", c];
-            }
-        }
-        [spellings addObject:percentLower];
-    }
-    NSData *utf8 = [secret dataUsingEncoding:NSUTF8StringEncoding];
-    if (utf8.length) {
-        const unsigned char *bytes = utf8.bytes;
-        NSMutableString *percentAll = [NSMutableString string];
-        NSMutableString *percentAllLower = [NSMutableString string];
-        NSMutableString *hexLower = [NSMutableString string];
-        NSMutableString *hexUpper = [NSMutableString string];
-        for (NSUInteger i = 0; i < utf8.length; i++) {
-            [percentAll appendFormat:@"%%%02X", bytes[i]];
-            [percentAllLower appendFormat:@"%%%02x", bytes[i]];
-            [hexLower appendFormat:@"%02x", bytes[i]];
-            [hexUpper appendFormat:@"%02X", bytes[i]];
-        }
-        [spellings addObject:percentAll];
-        [spellings addObject:percentAllLower];
-        if (secret.length >= 8) {
-            [spellings addObject:hexLower];
-            [spellings addObject:hexUpper];
-        }
-        NSString *base64 = [utf8 base64EncodedStringWithOptions:0];
-        if (base64.length) {
-            NSString *urlSafe = [[base64
-                stringByReplacingOccurrencesOfString:@"+"
-                                          withString:@"-"]
-                stringByReplacingOccurrencesOfString:@"/"
-                                          withString:@"_"];
-            NSMutableArray<NSString *> *candidates =
-                [NSMutableArray array];
-            for (NSString *candidate in @[base64, urlSafe]) {
-                [candidates addObject:candidate];
-                NSUInteger end = candidate.length;
-                while (end > 0 &&
-                       [candidate characterAtIndex:end - 1] == '=') {
-                    end--;
-                }
-                if (end >= 4 && end < candidate.length) {
-                    [candidates addObject:
-                        [candidate substringToIndex:end]];
-                }
-            }
-            for (NSString *candidate in candidates) {
-                [spellings addObject:candidate];
-                for (NSNumber *width in @[@64, @76]) {
-                    if (candidate.length <=
-                            width.unsignedIntegerValue) {
-                        continue;
-                    }
-                    for (NSString *newline in @[@"\n", @"\r\n"]) {
-                        NSMutableString *folded =
-                            [NSMutableString string];
-                        NSUInteger offset = 0;
-                        while (offset < candidate.length) {
-                            NSUInteger chunk = MIN(
-                                width.unsignedIntegerValue,
-                                candidate.length - offset);
-                            if (offset) {
-                                [folded appendString:newline];
-                            }
-                            [folded appendString:
-                                [candidate substringWithRange:
-                                    NSMakeRange(offset, chunk)]];
-                            offset += chunk;
-                        }
-                        [spellings addObject:folded];
-                    }
-                }
-            }
-        }
-    }
-    // Longest first: an unpadded base64 spelling is a
-    // prefix of the padded one, and replacing it first
-    // would leave the padding behind ("k=***=="). Set
-    // order is unspecified, so sort explicitly.
-    return [[spellings allObjects]
-        sortedArrayUsingComparator:^NSComparisonResult(
-            NSString *a, NSString *b) {
-            if (a.length != b.length) {
-                return a.length > b.length
-                           ? NSOrderedAscending
-                           : NSOrderedDescending;
-            }
-            return [a compare:b];
-        }];
-}
-
 static BOOL LCDataContainsSecret(NSData *data,
                                  NSArray<NSString *> *secrets) {
     if (!data.length) {
@@ -3428,13 +3274,13 @@ static void LCUsableSecretsAndSpellings(
         [NSMutableArray array];
     for (NSString *secret in usable) {
         [spellings addObjectsFromArray:
-            LCProviderSecretSpellings(secret)];
+            LCUpdaterSecretSpellings(secret, YES)];
     }
     // Global length-descending order, not per-secret: with
     // prefix-related secrets ("abcd1234" and
     // "abcd1234wxyz9876") replacing the short one's spelling
     // first left the long secret's tail in the text. The
-    // per-secret sort inside LCProviderSecretSpellings only
+    // per-secret sort inside LCUpdaterSecretSpellings only
     // orders one secret's own spellings.
     [spellings sortUsingComparator:^NSComparisonResult(
                    NSString *a, NSString *b) {
@@ -3920,7 +3766,7 @@ NSArray<NSString *> *LCUpdaterTranslationParseModels(NSData *data,
     for (NSString *secret in ownKeys) {
         if (secret.length >= 4) {
             [ownSpellings addObjectsFromArray:
-                LCProviderSecretSpellings(secret)];
+                LCUpdaterSecretSpellings(secret, YES)];
         }
     }
     for (id entry in (NSArray *)entries) {

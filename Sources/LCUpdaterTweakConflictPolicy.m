@@ -49,7 +49,7 @@ static NSString *LCUpdaterNameKey(NSString *value) {
 /// every other escape keeps its byte with hex uppercased so
 /// "%2f" and "%2F" compare equal. Reserved bytes are never
 /// decoded ("%2F" is not a path separator).
-static NSString *LCUpdaterNormalizedPercentEscapes(NSString *value) {
+NSString *LCUpdaterNormalizedPercentEscapes(NSString *value) {
     if (![value containsString:@"%"]) {
         return value;
     }

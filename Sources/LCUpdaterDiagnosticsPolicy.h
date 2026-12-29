@@ -88,4 +88,18 @@ LCUpdaterDiagnosticsSanitizedSettingsWithSecrets(
 FOUNDATION_EXPORT NSString *LCUpdaterDiagnosticsBundleText(
     NSDictionary<NSString *, id> * _Nullable info);
 
+/// Every spelling of an exact secret that could appear in
+/// text: verbatim, JSON-escaped, slash-escaped, \u-escaped
+/// (non-ASCII style and full, either hex case),
+/// percent-encoded (alphanumeric-only and every-byte, either
+/// hex case), base64 (standard/URL-safe, padded or not,
+/// folded), and hex. Longest first. Removal-only; never
+/// rendered. Shared with the translation provider-error
+/// scrubber, which additionally removes the
+/// unreserved-allowed percent spelling
+/// (`includeUnreservedPercentSpelling`); the diagnostics
+/// bundle keeps its historical spelling set.
+FOUNDATION_EXPORT NSArray<NSString *> *LCUpdaterSecretSpellings(
+    NSString *secret, BOOL includeUnreservedPercentSpelling);
+
 NS_ASSUME_NONNULL_END

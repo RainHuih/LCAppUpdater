@@ -47,4 +47,18 @@ FOUNDATION_EXPORT BOOL LCUpdaterVersionMatchesInstalled(NSString * _Nullable ver
 FOUNDATION_EXPORT NSString *LCUpdaterVersionCanonicalComponent(
     NSString * _Nullable value, BOOL isBuild);
 
+/// Split a trailing " (build)" suffix off a version, the form
+/// some listings carry in the version field itself
+/// ("1.2.3 (45)" -> clean "1.2.3", build "45"). Only a final
+/// parenthesised group with no nested parens/space inside is a
+/// build; anything else is part of the version as written.
+/// Non-string input yields nil/nil; a blank string yields
+/// clean @"" and build nil. Callers that spell "unknown" as
+/// nil (alias identity) or @"" (fallback matching) adapt the
+/// clean result at their wrapper.
+FOUNDATION_EXPORT void LCUpdaterVersionSplitBuildSuffix(
+    NSString * _Nullable version,
+    NSString * _Nullable * _Nullable outCleanVersion,
+    NSString * _Nullable * _Nullable outBuildVersion);
+
 NS_ASSUME_NONNULL_END

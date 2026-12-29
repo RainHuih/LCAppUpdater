@@ -2,6 +2,7 @@
 // Copyright (c) 2026 LCAppUpdater contributors. MIT License.
 #import "LCUpdaterReleaseAliasPolicy.h"
 #import "LCUpdaterVersionOrder.h"
+#import "LCUpdaterDownloadURLPolicy.h"
 #import <CommonCrypto/CommonDigest.h>
 
 /// Identity marker without plaintext: query/userinfo may
@@ -41,42 +42,20 @@ static NSString *LCUpdaterAliasExistingHashMarker(NSString *value) {
 static const NSTimeInterval LCUpdaterReleaseAliasLifetime =
     100 * 365.25 * 24 * 60 * 60; // effectively permanent: expiry reintroduced #32
 
-/// Split a trailing " (build)" suffix with the same rules as
-/// LCUpdaterSplitArchiveVersion: only a final parenthesised
-/// group with no nested parens/space inside is a build; anything
-/// else (e.g. "1.2.7 (beta build)") is part of the version as
-/// written and is never stripped away.
+/// Split a trailing " (build)" suffix (shared rules in
+/// LCUpdaterVersionSplitBuildSuffix): only a final
+/// parenthesised group with no nested parens/space inside is
+/// a build; anything else (e.g. "1.2.7 (beta build)") is part
+/// of the version as written and is never stripped away.
 static void LCUpdaterAliasSplitVersion(NSString *version,
                                        NSString **outClean,
                                        NSString **outBuild) {
-    if (outClean) *outClean = nil;
-    if (outBuild) *outBuild = nil;
-    if (![version isKindOfClass:[NSString class]]) return;
-    NSString *trimmed = [version stringByTrimmingCharactersInSet:
-        [NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    NSString *clean = trimmed;
-    NSString *build = nil;
-    if ([trimmed hasSuffix:@")"]) {
-        NSRange open = [trimmed rangeOfString:@" ("
-                                      options:NSBackwardsSearch];
-        if (open.location != NSNotFound && open.location > 0) {
-            NSString *inner = [trimmed substringWithRange:
-                NSMakeRange(open.location + 2,
-                            trimmed.length - open.location - 3)];
-            NSString *innerTrimmed = [inner
-                stringByTrimmingCharactersInSet:
-                    [NSCharacterSet whitespaceCharacterSet]];
-            if (innerTrimmed.length &&
-                [innerTrimmed rangeOfCharacterFromSet:
-                    [NSCharacterSet characterSetWithCharactersInString:
-                        @"() \t"]].location == NSNotFound) {
-                clean = [trimmed substringToIndex:open.location];
-                build = innerTrimmed;
-            }
-        }
+    // Shared split (LCUpdaterVersionOrder); alias identity
+    // spells an unknown/blank clean version as nil.
+    LCUpdaterVersionSplitBuildSuffix(version, outClean, outBuild);
+    if (outClean && !(*outClean).length) {
+        *outClean = nil;
     }
-    if (outClean) *outClean = clean.length ? clean : nil;
-    if (outBuild) *outBuild = build;
 }
 /// Pre-canonical spelling (trim / strip v / lowercase only).
 /// Kept ONLY to compute the legacy key for records stored
@@ -157,46 +136,6 @@ static void LCUpdaterAliasLegacyDeclaredIdentity(
     }
 }
 
-static NSString *LCUpdaterAliasPercentNormalize(NSString *text,
-                                                BOOL pathChars) {
-    if (![text containsString:@"%"]) return text ?: @"";
-    NSMutableString *out =
-        [NSMutableString stringWithCapacity:text.length];
-    NSUInteger i = 0;
-    while (i < text.length) {
-        unichar ch = [text characterAtIndex:i];
-        if (ch == '%' && i + 2 < text.length) {
-            NSString *hex =
-                [text substringWithRange:NSMakeRange(i + 1, 2)];
-            NSScanner *scanner =
-                [NSScanner scannerWithString:hex];
-            unsigned int value = 0;
-            if ([scanner scanHexInt:&value] && scanner.atEnd &&
-                value < 128) {
-                char decoded = (char)value;
-                BOOL unreserved =
-                    (decoded >= 'A' && decoded <= 'Z') ||
-                    (decoded >= 'a' && decoded <= 'z') ||
-                    (decoded >= '0' && decoded <= '9') ||
-                    decoded == '-' || decoded == '.' ||
-                    decoded == '_' || decoded == '~';
-                BOOL pathChar = pathChars &&
-                    [@"!$&'()*+,;=:@" containsString:
-                        [NSString stringWithFormat:@"%c", decoded]];
-                if (unreserved || pathChar) {
-                    [out appendFormat:@"%c", decoded];
-                } else {
-                    [out appendFormat:@"%%%02X", value];
-                }
-                i += 3;
-                continue;
-            }
-        }
-        [out appendFormat:@"%C", ch];
-        i++;
-    }
-    return out;
-}
 /// Pre-normalization spelling, kept only to find records and
 /// tombstones written before source-key spelling
 /// normalization existed.
@@ -230,7 +169,7 @@ static NSString *LCUpdaterAliasNormalizedQuery(NSString *query) {
             continue;
         }
         NSString *normalized =
-            LCUpdaterAliasPercentNormalize(item, NO);
+            LCUpdaterPercentNormalizedString(item, NO);
         NSString *key = [normalized componentsSeparatedByString:@"="]
             .firstObject ?: @"";
         if ([keys containsObject:key]) {
@@ -390,7 +329,7 @@ static NSString *LCUpdaterAliasCleanSourceKeyDepth(
     NSMutableArray<NSString *> *segments = [NSMutableArray array];
     for (NSString *raw in [path componentsSeparatedByString:@"/"]) {
         NSString *segment =
-            LCUpdaterAliasPercentNormalize(raw, YES);
+            LCUpdaterPercentNormalizedString(raw, YES);
         if (([segment isEqualToString:@"."] ||
              [segment isEqualToString:@".."]) &&
             ![raw isEqualToString:segment]) {
@@ -472,7 +411,7 @@ static NSString *LCUpdaterAliasCleanSourceKeyDepth(
         @"%@://", defaultPort ? @"https" : scheme];
     if (userinfo.length) {
         NSString *normalizedUserinfo =
-            LCUpdaterAliasPercentNormalize(userinfo, NO);
+            LCUpdaterPercentNormalizedString(userinfo, NO);
         [key appendFormat:@"%@@",
             LCUpdaterAliasExistingHashMarker(normalizedUserinfo) ?:
                 LCUpdaterAliasHashMarker(normalizedUserinfo)];

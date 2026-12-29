@@ -14,6 +14,7 @@
 #include <stdio.h>
 #import "LCUpdaterArchivePolicy.h"
 #import "LCUpdaterRollbackPolicy.h"
+#import "LCUpdaterVersionOrder.h"
 
 static int LCFail(NSString *name) {
     fprintf(stderr, "FAIL: %s\n", name.UTF8String);
@@ -320,6 +321,20 @@ int main(void) {
         // --- B1: build-suffixed archive versions split clean+build.
         NSString *clean = nil;
         NSString *build = nil;
+        LCUpdaterVersionSplitBuildSuffix(@"  ", &clean, &build);
+        failures += LCExpect(
+            [clean isEqualToString:@""] && build == nil,
+            @"shared split blank version is empty clean, no build");
+        LCUpdaterVersionSplitBuildSuffix(nil, &clean, &build);
+        failures += LCExpect(
+            clean == nil && build == nil,
+            @"shared split nil version is nil/nil");
+        LCUpdaterVersionSplitBuildSuffix(@"1.2 (beta build)",
+                                         &clean, &build);
+        failures += LCExpect(
+            [clean isEqualToString:@"1.2 (beta build)"] &&
+            build == nil,
+            @"shared split keeps spaced suffix in version");
         LCUpdaterSplitArchiveVersion(@"1.2.3 (45)", &clean, &build);
         failures += LCExpect(
             [clean isEqualToString:@"1.2.3"] &&

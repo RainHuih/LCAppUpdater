@@ -1,6 +1,7 @@
 // LCAppUpdater — Foundation-only state for tweak update sources and backups.
 
 #import "LCUpdaterTweakState.h"
+#import "LCUpdaterTweakConflictPolicy.h"
 #import <ctype.h>
 #import <dirent.h>
 #import <errno.h>
@@ -258,47 +259,6 @@ static NSString *LCTweakStateNormalizedRepo(NSString *repo) {
     return LCTweakStateNameKey(value);
 }
 
-/// Decodes percent-escapes of unreserved characters
-/// ("%7E" -> "~") and uppercases the hex of the rest.
-/// Reserved bytes stay escaped ("%2F" is not "/").
-static NSString *LCTweakStateNormalizedEscapes(NSString *value) {
-    if (![value containsString:@"%"]) {
-        return value;
-    }
-    NSMutableString *out =
-        [NSMutableString stringWithCapacity:value.length];
-    NSCharacterSet *hex = [NSCharacterSet
-        characterSetWithCharactersInString:@"0123456789abcdefABCDEF"];
-    for (NSUInteger i = 0; i < value.length; i++) {
-        unichar c = [value characterAtIndex:i];
-        if (c == '%' && i + 2 < value.length &&
-            [hex characterIsMember:[value characterAtIndex:i + 1]] &&
-            [hex characterIsMember:[value characterAtIndex:i + 2]]) {
-            unichar hi = [value characterAtIndex:i + 1];
-            unichar lo = [value characterAtIndex:i + 2];
-            unsigned byte = (unsigned)strtoul(
-                [[NSString stringWithFormat:@"%C%C", hi, lo]
-                    UTF8String], NULL, 16);
-            BOOL unreserved =
-                (byte >= 'A' && byte <= 'Z') ||
-                (byte >= 'a' && byte <= 'z') ||
-                (byte >= '0' && byte <= '9') ||
-                byte == '-' || byte == '.' || byte == '_' ||
-                byte == '~';
-            if (unreserved) {
-                [out appendFormat:@"%C", (unichar)byte];
-            } else {
-                [out appendFormat:@"%%%C%C",
-                    (unichar)toupper(hi), (unichar)toupper(lo)];
-            }
-            i += 2;
-        } else {
-            [out appendFormat:@"%C", c];
-        }
-    }
-    return out;
-}
-
 static NSString *LCTweakStateNormalizedURL(NSString *urlString) {
     NSString *value = LCTweakStateTrimmed(urlString);
     if (!value.length) {
@@ -333,7 +293,7 @@ static NSString *LCTweakStateNormalizedURL(NSString *urlString) {
             components.port.integerValue == defaultPort) {
             components.port = nil;
         }
-        NSString *path = LCTweakStateNormalizedEscapes(
+        NSString *path = LCUpdaterNormalizedPercentEscapes(
             components.percentEncodedPath ?: @"");
         // Trailing path slashes are spelling, not identity —
         // but only in the path: stripping the whole string
@@ -345,7 +305,7 @@ static NSString *LCTweakStateNormalizedURL(NSString *urlString) {
         components.percentEncodedPath = path;
         if (components.percentEncodedQuery.length) {
             components.percentEncodedQuery =
-                LCTweakStateNormalizedEscapes(
+                LCUpdaterNormalizedPercentEscapes(
                     components.percentEncodedQuery);
         }
         NSString *normalized = components.string;

@@ -229,12 +229,12 @@ run_test LCUpdaterMachO "" Sources/LCUpdaterMachO.m Tests/LCUpdaterMachOTests.m
 run_test LCUpdaterReleaseSelection "" Sources/LCUpdaterVersionOrder.m Sources/LCUpdaterReleaseSelection.m Tests/LCUpdaterReleaseSelectionTests.m
 run_test LCUpdaterArchivePolicy "" Sources/LCUpdaterVersionOrder.m Sources/LCUpdaterArchivePolicy.m Tests/LCUpdaterArchivePolicyTests.m
 run_test LCUpdaterDisplayPolicy "" Sources/LCUpdaterDisplayPolicy.m Tests/LCUpdaterDisplayPolicyTests.m
-run_test LCUpdaterTweakState "" Sources/LCUpdaterTweakState.m Tests/LCUpdaterTweakStateTests.m
+run_test LCUpdaterTweakState "" Sources/LCUpdaterTweakConflictPolicy.m Sources/LCUpdaterTweakState.m Tests/LCUpdaterTweakStateTests.m
 run_test LCUpdaterBrowsePolicy "" Sources/LCUpdaterBrowsePolicy.m Tests/LCUpdaterBrowsePolicyTests.m
 run_test LCUpdaterDownloadURLPolicy "" Sources/LCUpdaterDownloadURLPolicy.m Tests/LCUpdaterDownloadURLPolicyTests.m
 run_test LCUpdaterArchiveProvenance "" Sources/LCUpdaterDownloadURLPolicy.m Sources/LCUpdaterVersionOrder.m Sources/LCUpdaterArchivePolicy.m Sources/LCUpdaterArchiveProvenance.m Sources/LCUpdaterArchiveStore.m Sources/LCUpdaterFileHashPolicy.m Tests/LCUpdaterArchiveProvenanceTests.m
 run_test LCUpdaterTargetPolicy "" Sources/LCUpdaterVersionOrder.m Sources/LCUpdaterDownloadURLPolicy.m Sources/LCUpdaterArchivePolicy.m Sources/LCUpdaterArchiveProvenance.m Sources/LCUpdaterReleaseAliasPolicy.m Sources/LCUpdaterTargetPolicy.m Tests/LCUpdaterTargetPolicyTests.m
-run_test LCUpdaterReleaseAliasPolicy "" Sources/LCUpdaterVersionOrder.m Sources/LCUpdaterReleaseAliasPolicy.m Tests/LCUpdaterReleaseAliasPolicyTests.m
+run_test LCUpdaterReleaseAliasPolicy "" Sources/LCUpdaterVersionOrder.m Sources/LCUpdaterDownloadURLPolicy.m Sources/LCUpdaterReleaseAliasPolicy.m Tests/LCUpdaterReleaseAliasPolicyTests.m
 run_test LCUpdaterPresentationPolicy "" Sources/LCUpdaterPresentationPolicy.m Tests/LCUpdaterPresentationPolicyTests.m
 run_test LCUpdaterHostAppsPolicy "" Sources/LCUpdaterHostAppsPolicy.m Tests/LCUpdaterHostAppsPolicyTests.m
 run_test LCUpdaterDevWhitelistPolicy "" Sources/LCUpdaterDevWhitelistPolicy.m Tests/LCUpdaterDevWhitelistPolicyTests.m
@@ -247,13 +247,13 @@ run_test LCUpdaterBatchPolicy "" Sources/LCUpdaterVersionOrder.m Sources/LCUpdat
 run_test LCUpdaterSourceDecode "-lz" Sources/LCUpdaterSourceDecode.m Sources/LCUpdaterBundledKeystream.m Sources/LCUpdaterLocalization.m Tests/LCUpdaterSourceDecodeTests.m
 run_test LCUpdaterAutoCheckPolicy "" Sources/LCUpdaterAutoCheckPolicy.m Tests/LCUpdaterAutoCheckPolicyTests.m
 run_test LCUpdaterGitHubSearchPolicy "" Sources/LCUpdaterGitHubSearchPolicy.m Tests/LCUpdaterGitHubSearchPolicyTests.m
-run_test LCUpdaterTranslation "-framework Security -lz" Sources/LCUpdaterTranslation.m Sources/LCUpdaterKeychain.m Sources/LCUpdaterLocalization.m Tests/LCUpdaterLogStub.m Tests/LCUpdaterTranslationTests.m
+run_test LCUpdaterTranslation "-framework Security -lz" Sources/LCUpdaterTranslation.m Sources/LCUpdaterDiagnosticsPolicy.m Sources/LCUpdaterKeychain.m Sources/LCUpdaterLocalization.m Tests/LCUpdaterLogStub.m Tests/LCUpdaterTranslationTests.m
 run_test LCUpdaterKeychain "-framework Security" Sources/LCUpdaterKeychain.m Tests/LCUpdaterKeychainTests.m
 run_test LCUpdaterUnlockPolicy "" Sources/LCUpdaterUnlockPolicy.m Tests/LCUpdaterUnlockPolicyTests.m
 run_test LCUpdaterSpeedIPAInfo "-lz" Sources/LCUpdaterDownloadSpeedPolicy.m Sources/LCUpdaterVersionOrder.m Sources/LCUpdaterIPAInfo.m Tests/LCUpdaterSpeedIPAInfoTests.m
 run_test LCUpdaterRepoImportPolicy "" Sources/LCUpdaterRepoImportPolicy.m Tests/LCUpdaterRepoImportPolicyTests.m
 run_test LCUpdaterLocalization "-lz" Sources/LCUpdaterLocalization.m Tests/LCUpdaterLocalizationTests.m
-run_test LCUpdaterFallbackPolicy "" Sources/LCUpdaterFallbackPolicy.m Tests/LCUpdaterFallbackPolicyTests.m
+run_test LCUpdaterFallbackPolicy "" Sources/LCUpdaterVersionOrder.m Sources/LCUpdaterFallbackPolicy.m Tests/LCUpdaterFallbackPolicyTests.m
 run_test LCUpdaterRollbackPolicy "" Sources/LCUpdaterVersionOrder.m Sources/LCUpdaterArchivePolicy.m Sources/LCUpdaterRollbackPolicy.m Tests/LCUpdaterRollbackPolicyTests.m
 run_test LCUpdaterChangelogHighlightPolicy "" Sources/LCUpdaterChangelogHighlightPolicy.m Tests/LCUpdaterChangelogHighlightPolicyTests.m
 run_test LCUpdaterMarkdownPolicy "" Sources/LCUpdaterMarkdownPolicy.m Sources/Vendor/md4c/md4c.c Tests/LCUpdaterMarkdownPolicyTests.m

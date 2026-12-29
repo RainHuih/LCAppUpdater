@@ -354,6 +354,12 @@ int main(void) {
               conflicts[0].kind == LCUpdaterTweakConflictSameSource,
               "unknown-member deb across folders warns");
 
+        // Shared escape normalizer (conflict precheck +
+        // stored-binding identity in TweakState).
+        CHECK([LCUpdaterNormalizedPercentEscapes(@"%7e%2f%41")
+                  isEqualToString:@"~%2FA"],
+              "normalized escapes decode unreserved only");
+
         if (failures) {
             NSLog(@"%d tweak conflict policy test(s) failed", failures);
             return 1;

@@ -37,51 +37,6 @@ static NSString *LCUpdaterTrimmedBundleID(NSString *bundleIdentifier) {
         [NSCharacterSet whitespaceAndNewlineCharacterSet]];
 }
 
-/// Percent-encoding spelling normalization: decode triplets
-/// naming a character allowed literally (unreserved, plus
-/// path sub-delims in paths, so quantumsource%2B%2B.json
-/// keys like quantumsource++.json) and uppercase the hex
-/// of the rest. Reserved triplets stay encoded.
-static NSString *LCUpdaterPercentNormalize(NSString *text,
-                                           BOOL pathChars) {
-    if (![text containsString:@"%"]) return text ?: @"";
-    NSMutableString *out =
-        [NSMutableString stringWithCapacity:text.length];
-    NSUInteger i = 0;
-    while (i < text.length) {
-        unichar ch = [text characterAtIndex:i];
-        if (ch == '%' && i + 2 < text.length) {
-            NSString *hex =
-                [text substringWithRange:NSMakeRange(i + 1, 2)];
-            NSScanner *scanner =
-                [NSScanner scannerWithString:hex];
-            unsigned int value = 0;
-            if ([scanner scanHexInt:&value] && scanner.atEnd &&
-                value < 128) {
-                char decoded = (char)value;
-                BOOL unreserved =
-                    (decoded >= 'A' && decoded <= 'Z') ||
-                    (decoded >= 'a' && decoded <= 'z') ||
-                    (decoded >= '0' && decoded <= '9') ||
-                    decoded == '-' || decoded == '.' ||
-                    decoded == '_' || decoded == '~';
-                BOOL pathChar = pathChars &&
-                    [@"!$&'()*+,;=:@" containsString:
-                        [NSString stringWithFormat:@"%c", decoded]];
-                if (unreserved || pathChar) {
-                    [out appendFormat:@"%c", decoded];
-                } else {
-                    [out appendFormat:@"%%%02X", value];
-                }
-                i += 3;
-                continue;
-            }
-        }
-        [out appendFormat:@"%C", ch];
-        i++;
-    }
-    return out;
-}
 static NSString *LCUpdaterCanonicalizePath(NSString *path) {
     if (path.length == 0) {
         return @"";
@@ -92,7 +47,7 @@ static NSString *LCUpdaterCanonicalizePath(NSString *path) {
     BOOL removedTrailingDotSegment = NO;
     for (NSUInteger i = 0; i < segments.count; i++) {
         NSString *segment =
-            LCUpdaterPercentNormalize(segments[i], YES);
+            LCUpdaterPercentNormalizedString(segments[i], YES);
         if (([segment isEqualToString:@"."] ||
              [segment isEqualToString:@".."]) &&
             ![segments[i] isEqualToString:segment]) {
@@ -387,7 +342,7 @@ static NSString *LCUpdaterCanonicalArchiveURLStringInternal(
         if (!digest) {
             // An empty query is still distinct from no query; hash a
             // sentinel because the digest helper rejects empty input.
-            digest = LCUpdaterArchiveHexDigest(query.length ? LCUpdaterPercentNormalize(query, NO) : @"\0empty-query");
+            digest = LCUpdaterArchiveHexDigest(query.length ? LCUpdaterPercentNormalizedString(query, NO) : @"\0empty-query");
         }
         if (!digest.length) {
             return nil;

@@ -843,5 +843,16 @@ int main(void) {
         LCUpdaterDirectLinkDisplayVersion(nil, @"local") == nil,
         @"local placeholder sentinel hides like direct");
 
+    // Shared percent-normalizer (archive provenance + release
+    // alias identity keys).
+    failures += LCCheck(
+        [LCUpdaterPercentNormalizedString(@"a%2fb%7ec%2Bd", NO)
+            isEqualToString:@"a%2Fb~c%2Bd"] &&
+        [LCUpdaterPercentNormalizedString(@"a%2fb%7ec%2Bd", YES)
+            isEqualToString:@"a%2Fb~c+d"] &&
+        [LCUpdaterPercentNormalizedString(nil, NO)
+            isEqualToString:@""],
+        @"percent normalize decodes unreserved, keeps reserved");
+
     return failures == 0 ? 0 : 1;
 }

@@ -7746,6 +7746,38 @@ didReceiveResponse:(NSURLResponse *)response
         stringByAppendingPathComponent:fileName];
 }
 
+/// Shared resume-map record for the single/multi/staged
+/// journals: credential-free canonical identity fields only.
+/// Callers add their journal-specific sub-record ("multi" /
+/// "staged") to the mutable result. `receivedBytes` is the
+/// proven received count the journal may claim (0 when the
+/// partial could not be synced).
+- (NSMutableDictionary *)resumeMapEntryForDownload:
+        (LCUpdaterAppDownload *)download
+    identity:(LCUpdaterArchiveIdentity *)identity
+    fileName:(NSString *)fileName
+    receivedBytes:(int64_t)receivedBytes {
+    return [@{
+        @"file": fileName,
+        @"appName": download.appName ?: @"",
+        @"version": download.version ?: @"",
+        @"bundleIdentifier": download.bundleIdentifier ?: @"",
+        @"declaredBundleIdentifier":
+            download.declaredBundleIdentifier ?: [NSNull null],
+        @"sourceURL": identity.canonicalSourceURL,
+        @"canonicalSourceURL": identity.canonicalSourceURL,
+        @"canonicalDownloadURL": identity.canonicalDownloadURL,
+        @"downloadScheme": identity.downloadScheme,
+        @"sourceIsGitHub": @(download.sourceIsGitHub),
+        @"sourceName": download.sourceName ?: @"",
+        @"sourceKey": LCUpdaterNormalizedSourceKey(download.sourceKey) ?: @"",
+        @"provenanceVersion": @(LCUpdaterArchiveProvenanceSchemaVersion),
+        @"size": LCUpdaterNormalizedDeclaredSize(download.expectedSize) ?: [NSNull null],
+        @"sha256": LCUpdaterNormalizedDeclaredSHA256(download.expectedSHA256) ?: @"",
+        @"received": @(receivedBytes)
+    } mutableCopy];
+}
+
 /// Persist one resume blob + its redacted map entry. Returns NO
 /// (persisting nothing, and clearing any older blob/entry so the
 /// map never dangles) when the download URL itself carries a
@@ -7793,25 +7825,10 @@ didReceiveResponse:(NSURLResponse *)response
         download.resumeFileName = nil;
         return NO;
     }
-    map[key] = @{
-        @"file": fileName,
-        @"appName": download.appName ?: @"",
-        @"version": download.version ?: @"",
-        @"bundleIdentifier": download.bundleIdentifier ?: @"",
-        @"declaredBundleIdentifier":
-            download.declaredBundleIdentifier ?: [NSNull null],
-        @"sourceURL": identity.canonicalSourceURL,
-        @"canonicalSourceURL": identity.canonicalSourceURL,
-        @"canonicalDownloadURL": identity.canonicalDownloadURL,
-        @"downloadScheme": identity.downloadScheme,
-        @"sourceIsGitHub": @(download.sourceIsGitHub),
-        @"sourceName": download.sourceName ?: @"",
-        @"sourceKey": LCUpdaterNormalizedSourceKey(download.sourceKey) ?: @"",
-        @"provenanceVersion": @(LCUpdaterArchiveProvenanceSchemaVersion),
-        @"size": LCUpdaterNormalizedDeclaredSize(download.expectedSize) ?: [NSNull null],
-        @"sha256": LCUpdaterNormalizedDeclaredSHA256(download.expectedSHA256) ?: @"",
-        @"received": @(download.receivedBytes)
-    };
+    map[key] = [self resumeMapEntryForDownload:download
+                                      identity:identity
+                                      fileName:fileName
+                                 receivedBytes:download.receivedBytes];
     [[NSUserDefaults standardUserDefaults] setObject:map forKey:LCUpdaterAppDownloadResumeMapDefaultsKey];
     // Kill-process durability, same as the multi journal: a
     // blob on disk whose map entry never reached defaults
@@ -7978,32 +7995,20 @@ didReceiveResponse:(NSURLResponse *)response
                ?: [NSMutableArray array])
         : [NSMutableArray array];
     [completed sortUsingSelector:@selector(compare:)];
-    map[key] = @{
-        @"file": download.resumeFileName,
-        @"appName": download.appName ?: @"",
-        @"version": download.version ?: @"",
-        @"bundleIdentifier": download.bundleIdentifier ?: @"",
-        @"declaredBundleIdentifier":
-            download.declaredBundleIdentifier ?: [NSNull null],
-        @"sourceURL": identity.canonicalSourceURL,
-        @"canonicalSourceURL": identity.canonicalSourceURL,
-        @"canonicalDownloadURL": identity.canonicalDownloadURL,
-        @"downloadScheme": identity.downloadScheme,
-        @"sourceIsGitHub": @(download.sourceIsGitHub),
-        @"sourceName": download.sourceName ?: @"",
-        @"sourceKey": LCUpdaterNormalizedSourceKey(download.sourceKey) ?: @"",
-        @"provenanceVersion": @(LCUpdaterArchiveProvenanceSchemaVersion),
-        @"size": LCUpdaterNormalizedDeclaredSize(download.expectedSize) ?: [NSNull null],
-        @"sha256": LCUpdaterNormalizedDeclaredSHA256(download.expectedSHA256) ?: @"",
-        @"received": @(partialSynced ? download.receivedBytes : 0),
-        @"multi": @{
-            @"total": @(download.multiTotalBytes),
-            @"chunkBytes": @(LCUpdaterRangeDownloadChunkBytes),
-            @"completed": completed,
-            @"etag": download.multiETag ?: @"",
-            @"lastModified": download.multiLastModified ?: @"",
-        },
+    NSMutableDictionary *entry =
+        [self resumeMapEntryForDownload:download
+                               identity:identity
+                               fileName:download.resumeFileName
+                          receivedBytes:partialSynced
+                              ? download.receivedBytes : 0];
+    entry[@"multi"] = @{
+        @"total": @(download.multiTotalBytes),
+        @"chunkBytes": @(LCUpdaterRangeDownloadChunkBytes),
+        @"completed": completed,
+        @"etag": download.multiETag ?: @"",
+        @"lastModified": download.multiLastModified ?: @"",
     };
+    map[key] = entry;
     [[NSUserDefaults standardUserDefaults] setObject:map forKey:LCUpdaterAppDownloadResumeMapDefaultsKey];
     // Kill-process durability: defaults cache must reach disk.
     [[NSUserDefaults standardUserDefaults] synchronize];
@@ -8057,28 +8062,15 @@ didReceiveResponse:(NSURLResponse *)response
     }
     download.resumeFileName = fileName;
     NSMutableDictionary *map = [[[NSUserDefaults standardUserDefaults] dictionaryForKey:LCUpdaterAppDownloadResumeMapDefaultsKey] ?: @{} mutableCopy];
-    map[key] = @{
-        @"file": fileName,
-        @"appName": download.appName ?: @"",
-        @"version": download.version ?: @"",
-        @"bundleIdentifier": download.bundleIdentifier ?: @"",
-        @"declaredBundleIdentifier":
-            download.declaredBundleIdentifier ?: [NSNull null],
-        @"sourceURL": identity.canonicalSourceURL,
-        @"canonicalSourceURL": identity.canonicalSourceURL,
-        @"canonicalDownloadURL": identity.canonicalDownloadURL,
-        @"downloadScheme": identity.downloadScheme,
-        @"sourceIsGitHub": @(download.sourceIsGitHub),
-        @"sourceName": download.sourceName ?: @"",
-        @"sourceKey": LCUpdaterNormalizedSourceKey(download.sourceKey) ?: @"",
-        @"provenanceVersion": @(LCUpdaterArchiveProvenanceSchemaVersion),
-        @"size": LCUpdaterNormalizedDeclaredSize(download.expectedSize) ?: [NSNull null],
-        @"sha256": LCUpdaterNormalizedDeclaredSHA256(download.expectedSHA256) ?: @"",
-        @"received": @(size),
-        @"staged": @{
-            @"size": @(size),
-        },
+    NSMutableDictionary *entry =
+        [self resumeMapEntryForDownload:download
+                               identity:identity
+                               fileName:fileName
+                          receivedBytes:size];
+    entry[@"staged"] = @{
+        @"size": @(size),
     };
+    map[key] = entry;
     [[NSUserDefaults standardUserDefaults] setObject:map forKey:LCUpdaterAppDownloadResumeMapDefaultsKey];
     [[NSUserDefaults standardUserDefaults] synchronize];
     return YES;
