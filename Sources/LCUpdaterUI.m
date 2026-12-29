@@ -176,7 +176,7 @@ static const CGFloat kLCDownloadCardMaxHeight = 260;
 // LCUpdaterCardHeightPolicy (host-tested, route-E r2 M2).
 void LCUpdaterLogCardFit(NSString *name, CGFloat detent,
                          CGFloat content, UIView *view) {
-    LCUpdaterLog(@"CardFit %@ detent=%.0f content=%.0f "
+    LCLogDebug(@"CardFit %@ detent=%.0f content=%.0f "
                  @"safeBottom=%.0f bottomInset=%.0f viewH=%.0f",
                  name, detent, content,
                  view.safeAreaInsets.bottom,
@@ -312,7 +312,7 @@ CGFloat LCUpdaterStackContentHeight(UIStackView *stack, CGFloat width) {
 
 void LCUpdaterLogDetentResolve(NSString *name, CGFloat height,
                                CGFloat maximum) {
-    LCUpdaterLog(@"CardFitResolve %@ height=%.0f max=%.0f",
+    LCLogDebug(@"CardFitResolve %@ height=%.0f max=%.0f",
                  name, height, maximum);
 }
 CGFloat LCUpdaterStackFrameHeight(UIStackView *stack, CGFloat width) {
@@ -1300,7 +1300,7 @@ static void LCUpdaterPresentFromHostAttempt(
     // host at entry is different: it asks for the current
     // top host, and its retries keep re-resolving it.
     if (hostWasProvided && !host) {
-        LCUpdaterLog(@"Presentation dropped (host gone): %@",
+        LCLogWarn(@"Presentation dropped (host gone): %@",
                      NSStringFromClass([controller class]));
         LCUpdaterDiscardDroppedCardAlert(controller);
         if (onResolved) { onResolved(NO); }
@@ -1341,7 +1341,7 @@ static void LCUpdaterPresentFromHostAttempt(
                                                 onResolved);
             });
         } else {
-            LCUpdaterLog(@"Presentation dropped (controller dismissing): %@",
+            LCLogWarn(@"Presentation dropped (controller dismissing): %@",
                          NSStringFromClass([controller class]));
             LCUpdaterDiscardDroppedCardAlert(controller);
             if (onResolved) { onResolved(NO); }
@@ -1365,7 +1365,7 @@ static void LCUpdaterPresentFromHostAttempt(
                                                 onResolved);
             });
         } else {
-            LCUpdaterLog(@"Presentation dropped (host covered): %@",
+            LCLogWarn(@"Presentation dropped (host covered): %@",
                          NSStringFromClass([controller class]));
             LCUpdaterDiscardDroppedCardAlert(controller);
             if (onResolved) { onResolved(NO); }
@@ -1391,7 +1391,7 @@ static void LCUpdaterPresentFromHostAttempt(
                                                 onResolved);
             });
         } else {
-            LCUpdaterLog(@"Presentation dropped (presenter busy): %@",
+            LCLogWarn(@"Presentation dropped (presenter busy): %@",
                          NSStringFromClass([controller class]));
             LCUpdaterDiscardDroppedCardAlert(controller);
             if (onResolved) { onResolved(NO); }
@@ -1424,7 +1424,7 @@ static void LCUpdaterPresentFromHostAttempt(
                                             hostWasProvided,
                                             onResolved);
         } else {
-            LCUpdaterLog(@"Presentation dropped (not landed): %@",
+            LCLogWarn(@"Presentation dropped (not landed): %@",
                          NSStringFromClass([controller class]));
             LCUpdaterDiscardDroppedCardAlert(controller);
             if (onResolved) { onResolved(NO); }
@@ -1500,7 +1500,7 @@ BOOL LCUpdaterBeginWaitingOperation(NSString *key, id alert) {
     }
     NSString *conflict = LCUpdaterConflictingOperationKey(key);
     if (conflict) {
-        LCUpdaterLog(@"Operation already in flight (%@), ignoring re-entry: %@",
+        LCLogDebug(@"Operation already in flight (%@), ignoring re-entry: %@",
                      conflict, key);
         return NO;
     }
@@ -1587,7 +1587,7 @@ void LCUpdaterPresentResultAttempt(UIViewController *host,
     if (deadline && attempt > 0 &&
         [[NSDate date] compare:deadline] != NSOrderedAscending &&
         !result.presentingViewController) {
-        LCUpdaterLog(@"Result dropped (stale, past deadline): %@",
+        LCLogWarn(@"Result dropped (stale, past deadline): %@",
                      result.title ?: NSStringFromClass([result class]));
         LCUpdaterDiscardDroppedCardAlert(result);
         if (onDrop) { onDrop(); }
@@ -1615,7 +1615,7 @@ void LCUpdaterPresentResultAttempt(UIViewController *host,
     // PresentResult callers pass requireVisibleTop NO and
     // keep the queue-until-free behaviour unchanged.
     if (requireVisibleTop && !LCUpdaterHostIsVisibleTop(host)) {
-        LCUpdaterLog(@"Result dropped (host no longer visible top): %@",
+        LCLogWarn(@"Result dropped (host no longer visible top): %@",
                      result.title ?: NSStringFromClass([result class]));
         LCUpdaterDiscardDroppedCardAlert(result);
         if (onDrop) { onDrop(); }
@@ -1664,7 +1664,7 @@ void LCUpdaterPresentResultAttempt(UIViewController *host,
                                               onPresented, onDrop);
             });
         } else {
-            LCUpdaterLog(@"Result not presented (host busy): %@",
+            LCLogDebug(@"Result not presented (host busy): %@",
                          result.title ?: NSStringFromClass([result class]));
             LCUpdaterDiscardDroppedCardAlert(result);
             if (onDrop) { onDrop(); }
@@ -1738,7 +1738,7 @@ void LCUpdaterPresentWaitingAlertAttempt(UIViewController *host,
         // whatever replaced it. Release the guard and run
         // onFailure (pin release / error) like the busy
         // exhaustion below.
-        LCUpdaterLog(@"Waiting card not presented (host gone)");
+        LCLogWarn(@"Waiting card not presented (host gone)");
         LCUpdaterEndWaitingOperation(alert);
         if (onFailure) { onFailure(); }
         return;
@@ -1777,7 +1777,7 @@ void LCUpdaterPresentWaitingAlertAttempt(UIViewController *host,
             });
             return;
         }
-        LCUpdaterLog(@"Waiting card not presented (host busy)");
+        LCLogWarn(@"Waiting card not presented (host busy)");
         LCUpdaterEndWaitingOperation(alert);
         if (onFailure) { onFailure(); }
         return;
@@ -1876,7 +1876,7 @@ void LCUpdaterPresentWaitingAlertAttempt(UIViewController *host,
             }
             return;
         }
-        LCUpdaterLog(@"Waiting card not presented (refused)");
+        LCLogWarn(@"Waiting card not presented (refused)");
         LCUpdaterEndWaitingOperation(alert);
         if (onFailure) { onFailure(); }
     }];
@@ -7074,7 +7074,7 @@ static void LCUpdaterPresentDownloadProgressAttemptImpl(
         // instead of presenting on whatever replaced it.
         // The download itself continues and its completion
         // still reports; the Downloads page shows progress.
-        LCUpdaterLog(@"Download progress card not presented (host gone): %@",
+        LCLogInfo(@"Download progress card not presented (host gone): %@",
                      card.manualTitle ?: card.download.appName);
         return;
     }
@@ -7115,7 +7115,7 @@ static void LCUpdaterPresentDownloadProgressAttemptImpl(
                     weakHost, card, attempt + 1, hostWasProvided);
             });
         } else {
-            LCUpdaterLog(@"Download progress card not presented (host busy): %@",
+            LCLogInfo(@"Download progress card not presented (host busy): %@",
                          card.manualTitle ?: card.download.appName);
         }
         return;
@@ -7177,7 +7177,7 @@ static void LCUpdaterPresentDownloadProgressAttemptImpl(
                         hostWasProvided);
                 });
         } else {
-            LCUpdaterLog(
+            LCLogWarn(
                 @"Download progress card not presented (refused): %@",
                 card.manualTitle ?: card.download.appName);
         }
@@ -7611,7 +7611,7 @@ void LCUpdaterDownloadThenInstallWithOptions(UIViewController *host,
     NSMutableDictionary<NSString *, NSString *> *inFlight =
         LCUpdaterDownloadInstallInFlight();
     if (inFlight[state.flowKey]) {
-        LCUpdaterLog(@"Download install already in flight, ignoring "
+        LCLogInfo(@"Download install already in flight, ignoring "
                      @"duplicate: %@ %@ (%@)", appName ?: @"",
                      toVersion ?: @"", version.buildVersion ?: @"");
         return;
@@ -7872,7 +7872,7 @@ static void LCUpdaterRefreshFlowInstalledState(
         LCUpdaterRefreshFlowBackupStatus(state, archives);
         return;
     }
-    LCUpdaterLog(@"Installed version changed before confirm "
+    LCLogInfo(@"Installed version changed before confirm "
                  @"(%@ %@ -> %@ %@); re-judging direction/backup",
                  bundleIdentifier,
                  state.fromVersion ?: @"none",
@@ -8436,7 +8436,7 @@ LCUpdaterPendingDownloadOutcomes(void) {
                   ![entryToken isEqualToString:token]) ||
                  (!entry && recordToken.length &&
                   ![recordToken isEqualToString:token]))) {
-                LCUpdaterLog(@"Stale download notification tap: %@",
+                LCLogWarn(@"Stale download notification tap: %@",
                              identifier);
                 return;
             }
@@ -8484,7 +8484,7 @@ LCUpdaterPendingDownloadOutcomes(void) {
                         tapArchivePath];
             }
             if (record) { LCUpdaterReleasePersistedBackup(record); }
-            LCUpdaterLog(@"Download notification tap with no "
+            LCLogInfo(@"Download notification tap with no "
                          @"pending outcome: %@", identifier);
         });
     });
@@ -8671,7 +8671,7 @@ static void LCUpdaterDownloadThenInstallAttempt(
         state.attemptIdentity =
             LCUpdaterDisplayIdentityForVersionWithCurrentSources(
                 fallbackVersion);
-        LCUpdaterLog(@"Download fallback %lu/%lu: %@ %@ from %@",
+        LCLogInfo(@"Download fallback %lu/%lu: %@ %@ from %@",
                      (unsigned long)state.fallbacksUsed,
                      (unsigned long)LCUpdaterFallbackMaxAttempts,
                      appName ?: @"", state.attemptToVersion ?: @"",
@@ -8821,7 +8821,7 @@ static void LCUpdaterDownloadThenInstallAttempt(
             appName, bundleIdentifier, version);
     }
     if (!policy.allowed || !request) {
-        LCUpdaterLog(@"Install rejected by download policy: %@ %@ (%@, %@)",
+        LCLogWarn(@"Install rejected by download policy: %@ %@ (%@, %@)",
                      appName ?: @"", toVersion ?: @"",
                      policy.reason ?: @"missing",
                      LCUpdaterDiagnosticSourceOrigin(version.downloadURL));
@@ -9026,7 +9026,7 @@ static void LCUpdaterDownloadThenInstallAttempt(
                                                   : LCUpdaterAliasAssetKeyForVersion(version, policy)
                                              backupPath:state.backupPath
                                       backupDesignation:state.backupDesignation];
-                    LCUpdaterLog(@"Install handoff (downloaded): %@ %@ -> %@",
+                    LCLogInfo(@"Install handoff (downloaded): %@ %@ -> %@",
                                  state.directLink
                                      ? (state.actualAppName ?: appName)
                                      : finished.appName,
@@ -9192,7 +9192,7 @@ static void LCUpdaterDownloadThenInstallAttempt(
                             }
                             if (verdict != LCUpdaterIPAIdentityOK ||
                                 sizeMismatch) {
-                                LCUpdaterLog(@"Install identity/size mismatch for %@, presenting confirm",
+                                LCLogWarn(@"Install identity/size mismatch for %@, presenting confirm",
                                              bundleIdentifier ?: @"");
                             }
                             // Backgrounded: park the confirm
@@ -9259,7 +9259,7 @@ static void LCUpdaterDownloadThenInstallAttempt(
                                           : LCUpdaterAliasAssetKeyForVersion(version, policy)
                                      backupPath:state.backupPath
                               backupDesignation:state.backupDesignation];
-            LCUpdaterLog(@"Install handoff (archived): %@ %@ -> %@",
+            LCLogInfo(@"Install handoff (archived): %@ %@ -> %@",
                          state.directLink
                              ? (state.actualAppName ?: appName)
                              : appName,
@@ -9422,7 +9422,7 @@ static void LCUpdaterDownloadThenInstallAttempt(
                                 installArchived(info.bundleIdentifier);
                                 return;
                             }
-                            LCUpdaterLog(@"Install identity/size mismatch for %@, presenting confirm",
+                            LCLogWarn(@"Install identity/size mismatch for %@, presenting confirm",
                                          bundleIdentifier ?: @"");
                             LCUpdaterGateDownloadOutcome(
                                 state.backgrounded,
@@ -9452,7 +9452,7 @@ static void LCUpdaterDownloadThenInstallAttempt(
                     startDownload();
                     return;
                 }
-                LCUpdaterLog(@"Provenance-matched archive failed content verification, deleting and re-downloading: %@", archived.lastPathComponent);
+                LCLogWarn(@"Provenance-matched archive failed content verification, deleting and re-downloading: %@", archived.lastPathComponent);
                 [manager deleteArchivedFileAtPath:archived.path completion:^(__unused NSError *deleteError) {
                     startDownload();
                 }];
@@ -9484,7 +9484,7 @@ void LCUpdaterPresentDirectIPADownload(UIViewController *host,
     LCUpdaterDownloadURLPolicyResult *policy =
         LCUpdaterEvaluateDirectIPADownloadURL(url);
     if (!policy.allowed || !policy.resolvedURL) {
-        LCUpdaterLog(@"Direct IPA link rejected (%@, %@)",
+        LCLogWarn(@"Direct IPA link rejected (%@, %@)",
                      policy.reason ?: @"missing",
                      LCUpdaterDiagnosticSourceOrigin(url));
         LCUpdaterShowToastGlobal(
@@ -9526,7 +9526,7 @@ void LCUpdaterPresentDirectIPADownload(UIViewController *host,
     NSMutableDictionary<NSString *, NSString *> *inFlight =
         LCUpdaterDownloadInstallInFlight();
     if (inFlight[state.flowKey]) {
-        LCUpdaterLog(@"Direct IPA download already in flight: %@",
+        LCLogInfo(@"Direct IPA download already in flight: %@",
                      LCUpdaterDiagnosticSourceOrigin(url));
         LCUpdaterShowToastGlobal(
             LCLocalizedFormat(@"Downloading… %@", appName),
@@ -9639,7 +9639,7 @@ static void LCUpdaterStartLocalIPAImport(
             UIViewController *controller =
                 weakHost ?: LCUpdaterHostTopViewController();
             if (!identityURL || !sha256.length) {
-                LCUpdaterLog(@"Local IPA import rejected: %@",
+                LCLogWarn(@"Local IPA import rejected: %@",
                              fileURL.lastPathComponent ?: @"");
                 LCUpdaterShowToastGlobal(
                     LCLocalized(@"This file is not a supported IPA file."),
@@ -10407,7 +10407,7 @@ void LCUpdaterPresentFullNotes(UIViewController *host, NSString *title, NSString
     if (LCUpdaterFullNotesPresenting ||
         (LCUpdaterFullNotesNav.presentingViewController &&
          !LCUpdaterFullNotesNav.isBeingDismissed)) {
-        LCUpdaterLog(@"Full notes dropped (already presenting)");
+        LCLogWarn(@"Full notes dropped (already presenting)");
         return;
     }
     // Presentation goes through LCUpdaterPresentFromHost
@@ -11474,7 +11474,7 @@ static LCUpdaterMatchIndexEntry *LCUpdaterMatchIndexEnsure(
         if (waitFor) {
             if (waitFor.builderThread ==
                     [NSThread currentThread]) {
-                LCUpdaterLog(@"MatchIndex re-entry during build; "
+                LCLogDebug(@"MatchIndex re-entry during build; "
                              @"building uncached copy");
                 return LCUpdaterMatchIndexBuild(snapshot);
             }
@@ -11501,7 +11501,7 @@ static LCUpdaterMatchIndexEntry *LCUpdaterMatchIndexEnsure(
                         LCUpdaterMatchIndexTimedOutBuild = waitFor;
                     }
                 }
-                LCUpdaterLog(@"MatchIndex wait timed out "
+                LCLogWarn(@"MatchIndex wait timed out "
                              @"(main=%d); degrading",
                              mainThread ? 1 : 0);
                 return LCUpdaterMatchIndexDegradedEntry(snapshot);
@@ -11820,7 +11820,7 @@ static void LCUpdaterClaimsBuild(
     // winner cache: B bound matches, C total candidates,
     // subset actually evidence-scanned, wall ms. If ms
     // stays small with subset << B*C, no further cache.
-    LCUpdaterLog(@"ClaimsBuild B=%lu C=%lu subset=%lu %.1fms",
+    LCLogDebug(@"ClaimsBuild B=%lu C=%lu subset=%lu %.1fms",
         (unsigned long)entry.boundMatches.count,
         (unsigned long)entry.candidates.count,
         (unsigned long)subsetTotal,
@@ -11896,7 +11896,7 @@ static LCUpdaterMatchIndexEntry *LCUpdaterClaimsEnsure(
                 // an uncached copy rather than deadlock.
                 // Caches are copied so the outer build's
                 // memoization is untouched.
-                LCUpdaterLog(@"Claims re-entry during build; "
+                LCLogDebug(@"Claims re-entry during build; "
                              @"building uncached copy");
                 LCUpdaterMatchIndexEntry *copy =
                     [[LCUpdaterMatchIndexEntry alloc] init];
@@ -11952,7 +11952,7 @@ static LCUpdaterMatchIndexEntry *LCUpdaterClaimsEnsure(
                         LCUpdaterClaimsTimedOutBuild = waitFor;
                     }
                 }
-                LCUpdaterLog(@"Claims wait timed out "
+                LCLogWarn(@"Claims wait timed out "
                              @"(main=%d); degrading",
                              mainThread ? 1 : 0);
                 // Entry without fresh claims: resolve uses
@@ -12658,7 +12658,7 @@ void LCUpdaterRefreshToastBottomConstant(void) {
         // One line per Y change: the menu-teleport bug
         // (2026-12-27) had no numbers to show which
         // presented controller drove the constant.
-        LCUpdaterLog(@"Toast Y %.1f -> %.1f top=%@ sheet=%@",
+        LCLogDebug(@"Toast Y %.1f -> %.1f top=%@ sheet=%@",
             LCUpdaterCurrentToastBottomConstraint.constant,
             constant,
             topPresented
@@ -12796,7 +12796,7 @@ static void LCUpdaterToastAdvanceQueue(void) {
         if (now - [candidate[@"enqueuedAt"] doubleValue] <= ttl) {
             next = candidate; break;
         }
-        LCUpdaterLog(@"Toast dropped (stale): %@",
+        LCLogWarn(@"Toast dropped (stale): %@",
                      candidate[@"text"]);
         LCUpdaterToastFireOutcomes(candidate[@"outcomes"], NO);
     }
@@ -13299,7 +13299,7 @@ void LCUpdaterShowToastStyledWithOperation(
                 }
             }
             if (evict == NSNotFound) {
-                LCUpdaterLog(@"Toast dropped (queue full): %@",
+                LCLogWarn(@"Toast dropped (queue full): %@",
                              text);
                 LCUpdaterToastFireOutcome(outcome, NO);
                 LCUpdaterToastAdvanceQueue();
@@ -13312,7 +13312,7 @@ void LCUpdaterShowToastStyledWithOperation(
             [LCUpdaterToastQueue removeObjectAtIndex:evict];
             LCUpdaterToastFireOutcomes(evicted, NO);
         } else {
-            LCUpdaterLog(@"Toast dropped (queue full): %@", text);
+            LCLogWarn(@"Toast dropped (queue full): %@", text);
             LCUpdaterToastFireOutcome(outcome, NO);
             LCUpdaterToastAdvanceQueue();
             return;
@@ -13573,7 +13573,7 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
             LCUpdaterPendingToastDeadline) {
         // Blocked past its TTL: showing it now would
         // surface stale news and jam the queue behind it.
-        LCUpdaterLog(@"Toast dropped (blocked past TTL): %@", text);
+        LCLogWarn(@"Toast dropped (blocked past TTL): %@", text);
         LCUpdaterPendingToastText = nil;
         LCUpdaterPendingToastOperation = nil;
         NSMutableArray<LCUpdaterToastOutcome> *dropped =
@@ -13597,7 +13597,7 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
         // shown a moment later.
         UIView *fallback = LCUpdaterToastFallbackHostView();
         if (!fallback) {
-            LCUpdaterLog(@"Toast dropped (host gone): %@", text);
+            LCLogWarn(@"Toast dropped (host gone): %@", text);
             LCUpdaterPendingToastText = nil;
             LCUpdaterPendingToastOperation = nil;
             NSMutableArray<LCUpdaterToastOutcome> *dropped =
@@ -13630,7 +13630,7 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
                                           attempt + 1, generation);
             });
         } else {
-            LCUpdaterLog(@"Toast dropped (host blocked): %@", text);
+            LCLogWarn(@"Toast dropped (host blocked): %@", text);
             LCUpdaterPendingToastText = nil;
             LCUpdaterPendingToastOperation = nil;
             NSMutableArray<LCUpdaterToastOutcome> *dropped =
@@ -13822,7 +13822,7 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
     // when no capsule shares the hierarchy.
     dispatch_async(dispatch_get_main_queue(), ^{
         if (toast.superview != hostView) { return; }
-        LCUpdaterLog(
+        LCLogDebug(
             @"Toast frame %@ capsule %@ safeBottom %.1f "
             @"bottomConstant %.1f host %@ diag %@",
             NSStringFromCGRect(toast.frame),
@@ -14022,7 +14022,7 @@ NSString *LCUpdaterSnapshotDisplaySignatureCached(
     // snapshot (the LRU serves repeats), so a device log
     // shows whether seals are landing. A sealed snapshot
     // never reaches here.
-    LCUpdaterLog(@"BrowseTiming signature fallback (unsealed): "
+    LCLogDebug(@"BrowseTiming signature fallback (unsealed): "
                  @"%.1fms library=%lu",
         sigMs, (unsigned long)snapshot.library.count);
     @synchronized (LCUpdaterSignatureLockToken()) {

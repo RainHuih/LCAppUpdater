@@ -808,7 +808,7 @@ static void LCUpdaterPresentConfirmSheetAttempt(
     // resolves as cancelled, releasing the pin.
     if (deadline && attempt > 0 &&
         [[NSDate date] compare:deadline] != NSOrderedAscending) {
-        LCUpdaterLog(@"Confirm sheet not presented (stale): %@",
+        LCLogWarn(@"Confirm sheet not presented (stale): %@",
                      sheet.appName);
         [sheet resolveAsCancelledWithoutPresentation];
         return;
@@ -874,7 +874,7 @@ static void LCUpdaterPresentConfirmSheetAttempt(
             });
             return;
         }
-        LCUpdaterLog(@"Confirm sheet not presented (host busy): %@", sheet.appName);
+        LCLogDebug(@"Confirm sheet not presented (host busy): %@", sheet.appName);
         [sheet resolveAsCancelledWithoutPresentation];
         return;
     }
@@ -1059,7 +1059,7 @@ void LCUpdaterConfirmInstallQueued(UIViewController *host, BOOL queued,
         }
     }
     if (alreadyLive) {
-        LCUpdaterLog(@"Confirm dropped (already live): %@",
+        LCLogWarn(@"Confirm dropped (already live): %@",
                      ipaPath.lastPathComponent);
         if (onCancel) { onCancel(); }
         return;
@@ -1232,7 +1232,7 @@ void LCUpdaterConfirmInstallQueued(UIViewController *host, BOOL queued,
             return;
         }
         parseResolved = YES;
-        LCUpdaterLog(@"Confirm IPA parse timed out: %@",
+        LCLogWarn(@"Confirm IPA parse timed out: %@",
                      ipaPath.lastPathComponent);
         presentWithInfo(nil);
     });

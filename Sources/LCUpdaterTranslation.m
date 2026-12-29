@@ -1913,7 +1913,7 @@ static BOOL LCAttemptFallbackKeyMigration(NSDictionary *snapshot,
                 encoding:NSUTF8StringEncoding]) : nil;
         if (![readback isEqualToString:fallback] ||
             !stillFallback()) {
-            LCUpdaterLog(
+            LCLogWarn(
                 @"Translation key migration readback mismatch "
                 @"(status %d); fallback stays authoritative",
                 (int)readStatus);
@@ -1926,7 +1926,7 @@ static BOOL LCAttemptFallbackKeyMigration(NSDictionary *snapshot,
     [defaults removeObjectForKey:LCFallbackKeyForProvider(provider)];
     LCInvalidateAPIKeyMemo();
     [LCConfigCaptureLock() unlock];
-    LCUpdaterLog(@"Translation key migrated UserDefaults -> Keychain");
+    LCLogInfo(@"Translation key migrated UserDefaults -> Keychain");
     return YES;
 }
 
@@ -2030,7 +2030,7 @@ static NSString *LCUpdaterTranslationAPIKeyReadUncached(
         }
     }
     if (LCUpdaterTranslationKeychainReadIsRetryable(status)) {
-        LCUpdaterLog(@"Translation key Keychain read failed: %d", (int)status);
+        LCLogError(@"Translation key Keychain read failed: %d", (int)status);
         if (outRetryable) {
             *outRetryable = YES;
         }
@@ -2352,7 +2352,7 @@ static BOOL LCCleanLegacyKeyStores(NSUserDefaults *defaults) {
     [defaults removeObjectForKey:kFallbackKey];
     if (status != errSecSuccess &&
         status != errSecItemNotFound) {
-        LCUpdaterLog(@"Translation legacy key Keychain delete "
+        LCLogDebug(@"Translation legacy key Keychain delete "
                      @"failed: %d", (int)status);
         return NO;
     }
@@ -2436,7 +2436,7 @@ LCAPIKeyWriteLocked(NSString *key, BOOL allowPlaintext) {
         BOOL deleted = deleteStatus == errSecSuccess ||
             deleteStatus == errSecItemNotFound;
         if (!deleted) {
-            LCUpdaterLog(@"Translation key Keychain delete failed: %d",
+            LCLogError(@"Translation key Keychain delete failed: %d",
                          (int)deleteStatus);
         }
         // Legacy single-account cleanup, both stores. Its
@@ -2555,7 +2555,7 @@ LCAPIKeyWriteLocked(NSString *key, BOOL allowPlaintext) {
     BOOL staleItem = deleteStatus != errSecSuccess &&
         deleteStatus != errSecItemNotFound;
     if (staleItem) {
-        LCUpdaterLog(@"Translation key Keychain delete failed: %d",
+        LCLogError(@"Translation key Keychain delete failed: %d",
                      (int)deleteStatus);
     }
     if (effectiveOrigin.length) {

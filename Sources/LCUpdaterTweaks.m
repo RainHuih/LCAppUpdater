@@ -304,7 +304,7 @@ static NSString *LCTweakPublicHTTPMessage(void) {
 /// only, credentials stripped) so an allowed LAN fetch is
 /// never mistaken for an https one.
 static void LCTweakLogLocalHTTP(NSURL *url, NSString *context) {
-    LCUpdaterLog(@"Plain HTTP tweak %@ from local-network host %@ "
+    LCLogDebug(@"Plain HTTP tweak %@ from local-network host %@ "
                  @"(public HTTP sources require HTTPS)",
                  context, LCUpdaterDiagnosticSourceOrigin(url));
 }
@@ -868,7 +868,7 @@ static void LCTweakTryPatchRPath(NSString *path) {
     // that our validator rejected, failing self-update
     // rpath-verify on device 2026-12-27.
     if (!LCUpdaterPatchRPathsAtPath(path)) {
-        LCUpdaterLog(@"Tweak rpath patch skipped for %@: no header pad or not Mach-O",
+        LCLogWarn(@"Tweak rpath patch skipped for %@: no header pad or not Mach-O",
                      path.lastPathComponent);
     }
 }
@@ -2199,7 +2199,7 @@ static NSString * const LCUpdaterTweakDebMembersDefaultsKey =
         if (S_ISDIR(globalStat.st_mode)) {
             return YES;
         }
-        LCUpdaterLog(@"Global tweak folder %@ is not a "
+        LCLogWarn(@"Global tweak folder %@ is not a "
                      @"directory; leaving it alone",
                      globalDir.lastPathComponent);
         return NO;
@@ -2219,7 +2219,7 @@ static NSString * const LCUpdaterTweakDebMembersDefaultsKey =
         S_ISDIR(globalStat.st_mode)) {
         return YES;
     }
-    LCUpdaterLog(@"Could not create global tweak folder: %@",
+    LCLogError(@"Could not create global tweak folder: %@",
                  createError);
     return NO;
 }
@@ -2363,7 +2363,7 @@ static NSString * const LCUpdaterTweakDebMembersDefaultsKey =
             if (!twinMoved &&
                 LCUpdaterTweakMoveNameConflicts(name,
                                                 globalNames)) {
-                LCUpdaterLog(@"Global migration: %@ already "
+                LCLogDebug(@"Global migration: %@ already "
                              @"exists in global/, leaving "
                              @"the root copy in place", name);
                 left++;
@@ -2381,7 +2381,7 @@ static NSString * const LCUpdaterTweakDebMembersDefaultsKey =
                 [movedBaseKeys addObject:baseKey];
             } else {
                 left++;
-                LCUpdaterLog(@"Global migration: could not "
+                LCLogError(@"Global migration: could not "
                              @"move %@ into global/: %@",
                              name, moveError);
             }
@@ -2394,7 +2394,7 @@ static NSString * const LCUpdaterTweakDebMembersDefaultsKey =
         @synchronized (self) {
             [_scanCache removeAllObjects];
         }
-        LCUpdaterLog(@"Global migration: moved %lu root "
+        LCLogDebug(@"Global migration: moved %lu root "
                      @"tweak(s) into global/, %lu left in "
                      @"place", (unsigned long)moved,
                      (unsigned long)left);
@@ -2616,7 +2616,7 @@ static NSString * const LCUpdaterTweakDebMembersDefaultsKey =
     [defaults setObject:next
                  forKey:@"LCUpdaterSelfMovedRelativePath"];
     [defaults synchronize];
-    LCUpdaterLog(@"Moved-self path follows rename: %@ -> %@",
+    LCLogDebug(@"Moved-self path follows rename: %@ -> %@",
                  movedSelf, next);
 }
 
@@ -2642,7 +2642,7 @@ static NSString * const LCUpdaterTweakDebMembersDefaultsKey =
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
     [defaults removeObjectForKey:@"LCUpdaterSelfMovedRelativePath"];
     [defaults synchronize];
-    LCUpdaterLog(@"Moved-self path cleared (deleted under %@)",
+    LCLogInfo(@"Moved-self path cleared (deleted under %@)",
                  prefix);
 }
 
@@ -3086,7 +3086,7 @@ static NSString * const LCUpdaterTweakDebMembersDefaultsKey =
         }
         [[manager sharedStateLock] unlock];
         if (queued) {
-            LCUpdaterLog(@"Orphan binding prompt(s) queued "
+            LCLogWarn(@"Orphan binding prompt(s) queued "
                          @"for %@ (%lu candidate(s))",
                          relativePath, (unsigned long)queued);
             dispatch_async(dispatch_get_main_queue(), ^{
@@ -3175,7 +3175,7 @@ static NSString * const LCUpdaterTweakDebMembersDefaultsKey =
     [self removePendingOrphanTransferFrom:orphanKey
                                        to:relativePath];
     [self prunePendingOrphanTransfersLocked];
-    LCUpdaterLog(@"Orphan binding transferred: %@ -> %@",
+    LCLogWarn(@"Orphan binding transferred: %@ -> %@",
                  orphanKey, relativePath);
     return YES;
 }
@@ -3198,7 +3198,7 @@ static NSString * const LCUpdaterTweakDebMembersDefaultsKey =
         // changes (target restored, orphan state moves).
         [self removePendingOrphanTransferFrom:orphanKey
                                            to:relativePath];
-        LCUpdaterLog(@"Orphan binding transfer failed and "
+        LCLogError(@"Orphan binding transfer failed and "
                      @"was dequeued: %@ -> %@",
                      orphanKey, relativePath);
     }
@@ -3269,7 +3269,7 @@ static NSString * const LCUpdaterTweakDebMembersDefaultsKey =
     if (requireExistingFile &&
         ![self orphanTargetIsValidFile:relativePath
                                    root:[self tweaksRootPath]]) {
-        LCUpdaterLog(@"Refused to save tweak source for %@ "
+        LCLogWarn(@"Refused to save tweak source for %@ "
                      @"(file no longer at that path)",
                      relativePath);
         return NO;
@@ -3279,7 +3279,7 @@ static NSString * const LCUpdaterTweakDebMembersDefaultsKey =
         // the editor, an import's known-source binding, or a
         // restored registry re-save. LAN http was confirmed in
         // the editor ("Insecure HTTP Source") and is logged.
-        LCUpdaterLog(@"Refused to save public HTTP tweak source %@ "
+        LCLogWarn(@"Refused to save public HTTP tweak source %@ "
                      @"for %@ (HTTPS required)",
                      LCUpdaterDiagnosticSourceOrigin(
                          LCSafeURL(source.urlString, nil)),
@@ -3530,7 +3530,7 @@ static BOOL LCTweakMultiLCGuardAllows(NSError **error) {
     if (status <= 0) {
         return YES;
     }
-    LCUpdaterLog(@"Tweak mutation refused: multiLCStatus=%ld "
+    LCLogWarn(@"Tweak mutation refused: multiLCStatus=%ld "
                  @"(non-main LiveContainer)", (long)status);
     if (error) {
         *error = LCTweakError(LCLocalized(
@@ -3624,7 +3624,7 @@ static BOOL LCTweakMultiLCGuardAllows(NSError **error) {
         BOOL markerOK = enabled
             ? LCUpdaterUIAddOnsClearTombstone(markerRoot)
             : LCUpdaterUIAddOnsWriteTombstone(markerRoot);
-        LCUpdaterLog(@"UIAddOns self %@ tombstone %@ root=%@",
+        LCLogDebug(@"UIAddOns self %@ tombstone %@ root=%@",
                      enabled ? @"enabled" : @"disabled",
                      markerOK ? @"updated" : @"FAILED",
                      markerRoot.lastPathComponent);
@@ -3644,7 +3644,7 @@ static BOOL LCTweakMultiLCGuardAllows(NSError **error) {
             ? LCUpdaterUIAddOnsWriteTombstone(markerRoot)
             : LCUpdaterUIAddOnsClearTombstone(markerRoot);
         if (!markerOK) {
-            LCUpdaterLog(@"UIAddOns self tombstone rollback "
+            LCLogDebug(@"UIAddOns self tombstone rollback "
                          @"FAILED root=%@",
                          markerRoot.lastPathComponent);
         }
@@ -3663,7 +3663,7 @@ static BOOL LCTweakMultiLCGuardAllows(NSError **error) {
     // leaving rollback to find a split/orphaned backup set.
     // Now the file move rolls back and the failure surfaces.
     if (!LCUpdaterMoveTweakBackups([self tweakBackupsRootPath], item.relativePath, newRelativePath, item.isFolder)) {
-        LCUpdaterLog(@"Backup migration failed for %@ -> %@", item.relativePath, newRelativePath);
+        LCLogError(@"Backup migration failed for %@ -> %@", item.relativePath, newRelativePath);
         [[NSFileManager defaultManager] moveItemAtPath:newPath
                                                 toPath:fullPath
                                                  error:nil];
@@ -3810,7 +3810,7 @@ static BOOL LCTweakMultiLCGuardAllows(NSError **error) {
         LCUpdaterUIAddOnsTombstoneExists(markerRoot);
     if (uiAddOnsSelf) {
         BOOL markerOK = LCUpdaterUIAddOnsWriteTombstone(markerRoot);
-        LCUpdaterLog(@"UIAddOns self deleted tombstone %@ root=%@",
+        LCLogInfo(@"UIAddOns self deleted tombstone %@ root=%@",
                      markerOK ? @"written" : @"FAILED",
                      markerRoot.lastPathComponent);
         if (!markerOK) {
@@ -3829,7 +3829,7 @@ static BOOL LCTweakMultiLCGuardAllows(NSError **error) {
             !(markerExistedBefore
                   ? LCUpdaterUIAddOnsWriteTombstone(markerRoot)
                   : LCUpdaterUIAddOnsClearTombstone(markerRoot))) {
-            LCUpdaterLog(@"UIAddOns self tombstone rollback "
+            LCLogDebug(@"UIAddOns self tombstone rollback "
                          @"FAILED root=%@",
                          markerRoot.lastPathComponent);
         }
@@ -3874,7 +3874,7 @@ static BOOL LCTweakMultiLCGuardAllows(NSError **error) {
     [self discardCachedUpdateResultsForRelativePath:item.relativePath];
     if (!twinExists &&
         !LCUpdaterRemoveTweakBackups([self tweakBackupsRootPath], item.relativePath, item.isFolder)) {
-        LCUpdaterLog(@"Backup cleanup failed for %@", item.relativePath);
+        LCLogError(@"Backup cleanup failed for %@", item.relativePath);
     }
     if (claim) {
         [self releaseOperationKeys:@[item.relativePath]];
@@ -4154,7 +4154,7 @@ static BOOL LCTweakMultiLCGuardAllows(NSError **error) {
     // migration cancels the rename instead of reporting
     // success over a split backup set.
     if (!LCUpdaterMoveTweakBackups([self tweakBackupsRootPath], item.relativePath, newRelativePath, item.isFolder)) {
-        LCUpdaterLog(@"Backup migration failed for %@ -> %@", item.relativePath, newRelativePath);
+        LCLogError(@"Backup migration failed for %@ -> %@", item.relativePath, newRelativePath);
         [[NSFileManager defaultManager] moveItemAtPath:newPath
                                                 toPath:fullPath
                                                  error:nil];
@@ -4387,7 +4387,7 @@ static BOOL LCTweakMultiLCGuardAllows(NSError **error) {
         BOOL markerOK = markerWrite
             ? LCUpdaterUIAddOnsWriteTombstone(root)
             : LCUpdaterUIAddOnsClearTombstone(root);
-        LCUpdaterLog(@"UIAddOns self moved %@ tombstone %@",
+        LCLogDebug(@"UIAddOns self moved %@ tombstone %@",
                      markerWrite ? @"out" : @"in",
                      markerOK ? @"updated" : @"FAILED");
         if (!markerOK) {
@@ -4408,7 +4408,7 @@ static BOOL LCTweakMultiLCGuardAllows(NSError **error) {
             ? LCUpdaterUIAddOnsWriteTombstone(root)
             : LCUpdaterUIAddOnsClearTombstone(root);
         if (!markerOK) {
-            LCUpdaterLog(@"UIAddOns self tombstone rollback FAILED");
+            LCLogError(@"UIAddOns self tombstone rollback FAILED");
         }
     };
     NSError *moveError = nil;
@@ -4437,19 +4437,19 @@ static BOOL LCTweakMultiLCGuardAllows(NSError **error) {
               &twinStat) == 0 &&
         !S_ISLNK(twinStat.st_mode);
     if (twinStays) {
-        LCUpdaterLog(@"Move %@ -> %@: twin remains, "
+        LCLogDebug(@"Move %@ -> %@: twin remains, "
                      @"backups stay with twin",
                      item.relativePath, newRelativePath);
     }
     if (!twinStays &&
         !LCUpdaterMoveTweakBackups([self tweakBackupsRootPath],
                                    item.relativePath, newRelativePath, NO)) {
-        LCUpdaterLog(@"Backup migration failed for %@ -> %@",
+        LCLogError(@"Backup migration failed for %@ -> %@",
                      item.relativePath, newRelativePath);
         NSError *rollbackError = nil;
         if (![fm moveItemAtPath:newPath toPath:fullPath
                            error:&rollbackError]) {
-            LCUpdaterLog(@"Move rollback failed %@ -> %@: %@",
+            LCLogError(@"Move rollback failed %@ -> %@: %@",
                          newPath, fullPath, rollbackError);
         }
         rollbackMarker();
@@ -4531,7 +4531,7 @@ static BOOL LCTweakMultiLCGuardAllows(NSError **error) {
                                            NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         if (!finished) {
-            LCUpdaterLog(@"Tweak signing timed out (%lu files)",
+            LCLogWarn(@"Tweak signing timed out (%lu files)",
                          (unsigned long)urls.count);
             done(NO, LCLocalized(@"Signing did not finish in time."));
         }
@@ -4786,7 +4786,7 @@ static NSNumber *LCTweakContentLength(NSString *value) {
         [self saveSource:current forRelativePath:relativePath
           fillMissingSHA:NO requireExistingFile:NO
           allowSecondaryInstance:YES];
-        LCUpdaterLog(@"Backfilled installed version %@ for %@",
+        LCLogInfo(@"Backfilled installed version %@ for %@",
                      version, relativePath);
     }
     [[self sharedStateLock] unlock];
@@ -4873,7 +4873,7 @@ static NSNumber *LCTweakContentLength(NSString *value) {
             source.installedSHA256.length > 0 &&
             [strongSelf headBaselineMatchesSource:source response:response]) {
             // Unchanged since the last check: no download, no update.
-            LCUpdaterLog(@"HEAD unchanged, skipped download: %@", LCUpdaterDiagnosticSourceOrigin(url));
+            LCLogWarn(@"HEAD unchanged, skipped download: %@", LCUpdaterDiagnosticSourceOrigin(url));
             LCUpdaterTweakUpdateInfo *result = [[LCUpdaterTweakUpdateInfo alloc] init];
             result.available = NO;
             result.version = LCUpdaterVersionFromFileName(url.lastPathComponent);
@@ -5525,7 +5525,7 @@ static NSNumber *LCTweakContentLength(NSString *value) {
             [manager persistTweakCheckResultSucceeded:
                          manager->_backgroundTweakCheckSucceeded
                 identifiers:identifiers];
-            LCUpdaterLog(@"Background tweak update check: %lu available",
+            LCLogInfo(@"Background tweak update check: %lu available",
                          (unsigned long)identifiers.count);
             LCUpdaterEvaluateUpdateNotification();
         }];
@@ -5826,7 +5826,7 @@ static NSDictionary *LCTweakJournalDestinationIdentity(
     if (!data.length ||
         ![data writeToFile:path options:NSDataWritingAtomic
                      error:nil]) {
-        LCUpdaterLog(@"Install journal %@ rollback-failure "
+        LCLogInfo(@"Install journal %@ rollback-failure "
                      @"identity record could not be written",
                      dir.lastPathComponent);
         return NO;
@@ -5863,7 +5863,7 @@ static NSDictionary *LCTweakJournalDestinationIdentity(
         if (markerFd < 0) {
             if ([self journalLogOnceForDir:journalDir
                                     suffix:@"#attempted"]) {
-                LCUpdaterLog(@"Install journal %@ rollback %@; "
+                LCLogInfo(@"Install journal %@ rollback %@; "
                              @"not rolling back blind",
                              journalDir.lastPathComponent,
                              markerError == EEXIST
@@ -5953,7 +5953,7 @@ static NSDictionary *LCTweakJournalDestinationIdentity(
             if (!failedEntry || !identityValid ||
                 ![failedEntry[@"failed"]
                     isKindOfClass:[NSNumber class]]) {
-                LCUpdaterLog(@"Install journal rollback-failure "
+                LCLogInfo(@"Install journal rollback-failure "
                              @"record malformed for %@; not "
                              @"rolling back blind", relativePath);
                 restored = NO;
@@ -5969,7 +5969,7 @@ static NSDictionary *LCTweakJournalDestinationIdentity(
                 // deleted it. Writing the snapshot back would
                 // undo that intervention; the entry is
                 // resolved, not restorable.
-                LCUpdaterLog(@"Install journal rollback "
+                LCLogInfo(@"Install journal rollback "
                              @"resolved for %@ (destination "
                              @"deleted since the failed "
                              @"attempt); not restoring it",
@@ -5990,7 +5990,7 @@ static NSDictionary *LCTweakJournalDestinationIdentity(
                         currentIdentity[@"sha256"]];
             }
             if (!unchanged && !alreadyRestored) {
-                LCUpdaterLog(@"Install journal rollback "
+                LCLogInfo(@"Install journal rollback "
                              @"superseded for %@ (destination "
                              @"changed since the failed "
                              @"attempt); leaving it alone",
@@ -6083,7 +6083,7 @@ static NSDictionary *LCTweakJournalDestinationIdentity(
             // The attempted marker (stamped before this
             // rollback) keeps recovery from blind-retrying
             // without the identity record.
-            LCUpdaterLog(@"Install journal identity record "
+            LCLogInfo(@"Install journal identity record "
                          @"write failed; automatic rollback "
                          @"is blocked until it can be written");
         }
@@ -6094,7 +6094,7 @@ static NSDictionary *LCTweakJournalDestinationIdentity(
     // retry, with the identity record above gating it.
     if (![self writeRollbackFailedIdentitiesForJournal:journal
                                  failedRelativePaths:failedPaths]) {
-        LCUpdaterLog(@"Install journal identity record "
+        LCLogInfo(@"Install journal identity record "
                      @"write failed; automatic rollback "
                      @"is blocked until it can be written");
     }
@@ -6126,7 +6126,7 @@ static NSDictionary *LCTweakJournalDestinationIdentity(
     if (![[NSData data] writeToFile:marker
                             options:NSDataWritingAtomic
                               error:&markerError]) {
-        LCUpdaterLog(@"Install journal commit marker failed: %@",
+        LCLogError(@"Install journal commit marker failed: %@",
                      markerError.localizedDescription ?: @"unknown");
         return NO;
     }
@@ -6149,7 +6149,7 @@ static NSDictionary *LCTweakJournalDestinationIdentity(
     // discarding the only rollback copy. (After a rollback
     // that retry is idempotent.)
     if (![self markJournalCommitted:journal]) {
-        LCUpdaterLog(@"Install journal kept: commit marker "
+        LCLogInfo(@"Install journal kept: commit marker "
                      @"could not be written");
         return NO;
     }
@@ -6383,7 +6383,7 @@ static BOOL LCTweakNameIsBackupStaging(NSString *name) {
             if (!manifestData.length) {
                 if ([self journalLogOnceForDir:dir
                                        suffix:@"#manifest"]) {
-                    LCUpdaterLog(@"Install journal %@ manifest is "
+                    LCLogInfo(@"Install journal %@ manifest is "
                                  @"unreadable; leaving it in place",
                                  name);
                 }
@@ -6403,7 +6403,7 @@ static BOOL LCTweakNameIsBackupStaging(NSString *name) {
                     if (![_journalInvalidLoggedDirs
                             containsObject:dir]) {
                         [_journalInvalidLoggedDirs addObject:dir];
-                        LCUpdaterLog(@"Install journal %@ is "
+                        LCLogInfo(@"Install journal %@ is "
                                      @"unreadable; leaving it "
                                      @"in place", name);
                     }
@@ -6470,7 +6470,7 @@ static BOOL LCTweakNameIsBackupStaging(NSString *name) {
                     if (![_journalInvalidLoggedDirs
                             containsObject:dir]) {
                         [_journalInvalidLoggedDirs addObject:dir];
-                        LCUpdaterLog(@"Install journal %@ failed "
+                        LCLogError(@"Install journal %@ failed "
                                      @"validation; leaving it "
                                      @"in place", name);
                     }
@@ -6513,7 +6513,7 @@ static BOOL LCTweakNameIsBackupStaging(NSString *name) {
                     [self releaseOperationKeys:claimPaths];
                     if ([self journalLogOnceForDir:dir
                                            suffix:@"#failed"]) {
-                        LCUpdaterLog(@"Install journal %@ rollback-"
+                        LCLogInfo(@"Install journal %@ rollback-"
                                      @"failure record unreadable; "
                                      @"not rolling back blind",
                                      name);
@@ -6545,7 +6545,7 @@ static BOOL LCTweakNameIsBackupStaging(NSString *name) {
             if (rolledBack ||
                 [self journalLogOnceForDir:dir
                                    suffix:@"#rollback"]) {
-                LCUpdaterLog(@"Recovered install journal %@: %@",
+                LCLogInfo(@"Recovered install journal %@: %@",
                              name, rolledBack ? @"rolled back"
                                               : @"rollback failed, kept");
             }
@@ -7034,7 +7034,7 @@ static BOOL LCTweakNameIsBackupStaging(NSString *name) {
             !S_ISLNK(orphanStat.st_mode)) {
             [fm removeItemAtPath:orphanDir error:nil];
         }
-        LCUpdaterLog(@"Backup failed for %@: unsafe backup path or copy failed", relativePath);
+        LCLogError(@"Backup failed for %@: unsafe backup path or copy failed", relativePath);
         return NO;
     }
     NSString *stagingDir =
@@ -7077,7 +7077,7 @@ static BOOL LCTweakNameIsBackupStaging(NSString *name) {
             !S_ISLNK(stagingStat.st_mode)) {
             [fm removeItemAtPath:stagingDir error:nil];
         }
-        LCUpdaterLog(@"Backup sync failed for %@", relativePath);
+        LCLogError(@"Backup sync failed for %@", relativePath);
         return NO;
     }
     struct stat finalStat;
@@ -7150,7 +7150,7 @@ static BOOL LCTweakNameIsBackupStaging(NSString *name) {
             !S_ISLNK(stagingStat.st_mode)) {
             [fm removeItemAtPath:stagingDir error:nil];
         }
-        LCUpdaterLog(@"Backup publish failed for %@", relativePath);
+        LCLogError(@"Backup publish failed for %@", relativePath);
         return NO;
     }
     // Staging file/dir cleanup (the rename path moved the
@@ -7197,7 +7197,7 @@ static BOOL LCTweakNameIsBackupStaging(NSString *name) {
             [self releaseOperationKeys:@[item.relativePath]];
         }
         if (item) {
-            LCUpdaterLog(@"Rollback %@: %@", item.displayName, ok ? @"succeeded" : (message ?: @"failed"));
+            LCLogDebug(@"Rollback %@: %@", item.displayName, ok ? @"succeeded" : (message ?: @"failed"));
         }
         dispatch_async(dispatch_get_main_queue(), ^{
             if (completion) {
@@ -7289,7 +7289,7 @@ static BOOL LCTweakNameIsBackupStaging(NSString *name) {
             quarantinedInfo.st_ino != latestInfo.st_ino) {
             break;
         }
-        LCUpdaterLog(@"Quarantined incomplete backup %@ for %@",
+        LCLogWarn(@"Quarantined incomplete backup %@ for %@",
                      backupName, item.relativePath);
         data = nil;
         backupName = nil;
@@ -7909,7 +7909,7 @@ static BOOL LCTweakNameIsBackupStaging(NSString *name) {
             [self releaseOperationKeys:@[item.relativePath]];
         }
         if (item) {
-            LCUpdaterLog(@"Install %@: %@", item.displayName, ok ? @"succeeded" : (message ?: @"failed"));
+            LCLogInfo(@"Install %@: %@", item.displayName, ok ? @"succeeded" : (message ?: @"failed"));
         }
         dispatch_async(dispatch_get_main_queue(), ^{
             if (completion) {
@@ -9333,7 +9333,7 @@ static BOOL LCTweakImportFolderIsValid(NSString *folder) {
     extracted = LCTweakDebMembersDeduped(extracted,
                                          &duplicateMemberNames);
     if (duplicateMemberNames.count) {
-        LCUpdaterLog(@"Deb contains duplicate member(s) %@; "
+        LCLogWarn(@"Deb contains duplicate member(s) %@; "
                      @"installing one copy each",
                      [duplicateMemberNames
                          componentsJoinedByString:@", "]);

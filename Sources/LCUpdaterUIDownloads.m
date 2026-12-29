@@ -796,7 +796,7 @@ void LCUpdaterInstallArchivedIPA(
                 // refuse instead of confirming a placeholder
                 // (same gate as the download flow). No pin or
                 // backup has been taken yet.
-                LCUpdaterLog(
+                LCLogWarn(
                     @"Direct-link archive identity unreadable, "
                     @"refusing reinstall: %@",
                     archived.fileName);
@@ -1044,13 +1044,13 @@ void LCUpdaterInstallArchivedIPA(
                                 UIViewController *installHost =
                                     weakHost;
                                 if (!installHost) {
-                                    LCUpdaterLog(
+                                    LCLogInfo(
                                         @"Install handoff registered "
                                         @"with no host to dismiss: %@",
                                         archived.filePath);
                                     return;
                                 }
-                                LCUpdaterLog(
+                                LCLogInfo(
                                     @"Install handoff (archived%@): %@ %@ -> %@",
                                     rollback ? @", rollback" : @"",
                                     directLink ? directActualName
@@ -1076,7 +1076,7 @@ void LCUpdaterInstallArchivedIPA(
                     // not auto-delete what may be the only copy:
                     // ask first (global review 2026-12-26).
                     releasePinAndBackup();
-                    LCUpdaterLog(@"Archived IPA failed verification: %@",
+                    LCLogError(@"Archived IPA failed verification: %@",
                                  archived.filePath);
                     UIAlertController *damaged = [UIAlertController
                         alertControllerWithTitle:LCLocalized(@"Downloaded File Damaged")

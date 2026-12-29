@@ -2018,7 +2018,7 @@ static NSUInteger LCUpdaterBrowseKeysHash(
     // (publish broadcast + completion): never rebuild.
     if (!_retrying && !provisional && !_provisionalSnapshot &&
         snapshot && snapshot == _snapshot) {
-        LCUpdaterLog(@"Browse apply dedupe identity trigger=%@ "
+        LCLogDebug(@"Browse apply dedupe identity trigger=%@ "
                      @"library=%lu entries=%lu",
                      trigger,
                      (unsigned long)snapshot.library.count,
@@ -2041,7 +2041,7 @@ static NSUInteger LCUpdaterBrowseKeysHash(
     if (!_retrying && LCUpdaterSnapshotApplyShouldDedupe(
             wasProvisional, provisional, signature,
             _lastDisplaySignature)) {
-        LCUpdaterLog(@"Browse apply dedupe signature trigger=%@ "
+        LCLogDebug(@"Browse apply dedupe signature trigger=%@ "
                      @"sig=%@ library=%lu entries=%lu",
                      trigger, signature,
                      (unsigned long)snapshot.library.count,
@@ -2133,7 +2133,7 @@ static NSUInteger LCUpdaterBrowseKeysHash(
     [self rebuildSourceMenu];
     [self refreshWarningHeader];
     [self applyFilter];
-    LCUpdaterLog(@"Browse snapshot applied: %lu entries, "
+    LCLogInfo(@"Browse snapshot applied: %lu entries, "
                  @"manualRefresh=%d trigger=%@ sig=%@ library=%lu",
                  (unsigned long)_entries.count,
                  _manualRefreshInFlight, trigger, signature,
@@ -3478,7 +3478,7 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
         // visible), and no restore below will run. Guarded
         // inside, so progressive applies mid-pull skip it.
         [self clampOverscrollIfSettled];
-        LCUpdaterLog(@"BrowseTiming apply-computed: %.1fms "
+        LCLogDebug(@"BrowseTiming apply-computed: %.1fms "
             @"entries=%lu reload=skip layout=%@",
             ([NSDate timeIntervalSinceReferenceDate] - applyStart) * 1000.0,
             (unsigned long)_entries.count,
@@ -3614,7 +3614,7 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
             }
         }
     }
-    LCUpdaterLog(@"BrowseTiming apply-computed: %.1fms "
+    LCLogDebug(@"BrowseTiming apply-computed: %.1fms "
         @"entries=%lu reload=%@ layout=%@",
         ([NSDate timeIntervalSinceReferenceDate] - applyStart) * 1000.0,
         (unsigned long)_entries.count, reloadMode,
@@ -3699,7 +3699,7 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     _pendingComputedQuery = nil;
     _pendingComputedFocusedKey = nil;
     if (pendingGeneration != _applyFilterGeneration) {
-        LCUpdaterLog(@"Browse pending computed dropped stale "
+        LCLogWarn(@"Browse pending computed dropped stale "
                      @"gen=%lu current=%lu",
                      (unsigned long)pendingGeneration,
                      (unsigned long)_applyFilterGeneration);
@@ -3879,7 +3879,7 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
             LCUpdaterMatchAndInstalledForSourceAppIfReady(
                 _snapshot, app, &match, &installed);
         if (state == LCUpdaterMatchLookupStatePending) {
-            LCUpdaterLog(@"DetailTiming browse-tap-to-push: "
+            LCLogDebug(@"DetailTiming browse-tap-to-push: "
                          @"pending vm-gate=%.1fms library=%lu",
                 vmGateMs,
                 (unsigned long)_snapshot.library.count);
@@ -3905,7 +3905,7 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     double constructMs =
         ([NSDate timeIntervalSinceReferenceDate] -
          constructStart) * 1000.0;
-    LCUpdaterLog(@"DetailTiming browse-tap-to-push: %.1fms "
+    LCLogDebug(@"DetailTiming browse-tap-to-push: %.1fms "
                  @"vm-gate=%.1fms construct=%.1fms library=%lu",
         ([NSDate timeIntervalSinceReferenceDate] -
          detailTapStart) * 1000.0,
@@ -4419,7 +4419,7 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     double vmGateMs = ([NSDate timeIntervalSinceReferenceDate] -
                        tapStart) * 1000.0;
     if (pending) {
-        LCUpdaterLog(@"DetailTiming browse-tap-to-push: "
+        LCLogDebug(@"DetailTiming browse-tap-to-push: "
                      @"pending vm-gate=%.1fms library=%lu",
             vmGateMs, (unsigned long)_snapshot.library.count);
         // No-op tap: at least drop the search keyboard so
@@ -4480,7 +4480,7 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     double vmGateMs = ([NSDate timeIntervalSinceReferenceDate] -
                        tapStart) * 1000.0;
     if (pending) {
-        LCUpdaterLog(@"DetailTiming browse-tap-to-push: "
+        LCLogDebug(@"DetailTiming browse-tap-to-push: "
                      @"pending vm-gate=%.1fms library=%lu",
             vmGateMs, (unsigned long)_snapshot.library.count);
         [_searchBar resignFirstResponder];
@@ -5457,7 +5457,7 @@ static NSUInteger LCUpdaterCellTimingEntries[2];
 static void LCUpdaterFlushBrowseCellTiming(void) {
     for (NSUInteger layout = 0; layout < 2; layout++) {
         if (!LCUpdaterCellTimingCount[layout]) { continue; }
-        LCUpdaterLog(@"BrowseTiming cell-config layout=%@: "
+        LCLogDebug(@"BrowseTiming cell-config layout=%@: "
             @"n=%lu avg=%.2fms max=%.2fms entries=%lu",
             layout ? @"grid" : @"list",
             (unsigned long)LCUpdaterCellTimingCount[layout],
