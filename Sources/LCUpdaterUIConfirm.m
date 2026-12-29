@@ -1318,6 +1318,10 @@ LCUpdaterAppDownloadRequest *LCUpdaterDownloadRequestForVersion(NSString *appNam
                                          sourceIsGitHub:version.isGitHub
                                            expectedSize:version.size
                                          expectedSHA256:version.assetSHA256];
+    // Private-repo fetch target; remoteURL above stays the
+    // archive identity (see LCSourceVersion.apiAssetURL).
+    request.apiAssetURL = version.isGitHub
+        ? version.apiAssetURL : nil;
     request.sourceName = version.sourceName;
     request.sourceKey = LCUpdaterNormalizedSourceKey(version.sourceKey);
     // Archive index records the source-declared bundle, not

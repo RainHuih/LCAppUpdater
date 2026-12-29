@@ -142,6 +142,7 @@ static void LCUpdaterSigVersion(LCUpdaterSigState *sig,
     LCUpdaterSigDate(sig, version.releaseDate);
     LCUpdaterSigField(sig, version.localizedDescription);
     LCUpdaterSigURL(sig, version.downloadURL);
+    LCUpdaterSigURL(sig, version.apiAssetURL);
     LCUpdaterSigBool(sig, version.downloadRejected);
     LCUpdaterSigNumber(sig, version.size);
     LCUpdaterSigNumber(sig, version.displaySize);

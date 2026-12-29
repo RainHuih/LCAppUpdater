@@ -123,6 +123,12 @@ typedef NS_ENUM(NSInteger, LCUpdaterAppDownloadState) {
 /// every pick. Fetching still reads remoteURL. nil for
 /// ordinary source/direct-link downloads.
 @property (nonatomic, strong, nullable) NSURL *identityURL;
+/// GitHub API release-asset endpoint (private-repo fetch
+/// target). When set and a token is saved, fetching uses this
+/// URL with Authorization + octet-stream Accept instead of
+/// remoteURL, which stays the archive identity. nil for
+/// non-GitHub downloads.
+@property (nonatomic, strong, nullable) NSURL *apiAssetURL;
 @property (nonatomic, assign) LCUpdaterAppDownloadState state;
 @property (nonatomic, assign) int64_t receivedBytes;
 @property (nonatomic, assign) int64_t expectedBytes;
@@ -166,6 +172,12 @@ typedef NS_ENUM(NSInteger, LCUpdaterAppDownloadState) {
 /// every pick. Fetching still reads remoteURL. nil for
 /// ordinary source/direct-link downloads.
 @property (nonatomic, strong, nullable) NSURL *identityURL;
+/// GitHub API release-asset endpoint (private-repo fetch
+/// target). When set and a token is saved, fetching uses this
+/// URL with Authorization + octet-stream Accept instead of
+/// remoteURL, which stays the archive identity. nil for
+/// non-GitHub downloads.
+@property (nonatomic, strong, nullable) NSURL *apiAssetURL;
 + (instancetype)requestWithAppName:(NSString *)appName
                   bundleIdentifier:(nullable NSString *)bundleIdentifier
                            version:(NSString *)version

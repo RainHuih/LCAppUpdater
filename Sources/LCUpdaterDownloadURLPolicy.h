@@ -185,6 +185,28 @@ FOUNDATION_EXPORT BOOL LCUpdaterURLsShareOrigin(
 FOUNDATION_EXPORT BOOL LCUpdaterGitHubAssetURLAllowed(
     NSURL * _Nullable url);
 
+/// Validated GitHub API release-asset endpoint for one asset of
+/// `fullName` ("owner/repo"), from the payload's asset `url`
+/// field, or nil. Private-repo assets 404 on the
+/// browser_download_url without a token; this endpoint with
+/// Authorization + Accept: application/octet-stream is the
+/// documented download path. Strict shape only: https
+/// api.github.com, default port, no userinfo/query/fragment,
+/// path exactly /repos/<fullName>/releases/assets/<digits> —
+/// a payload naming another repo's asset (or any other API
+/// route) is refused, so the saved token can never be aimed
+/// at an arbitrary api.github.com URL by a tampered payload.
+FOUNDATION_EXPORT NSURL * _Nullable
+LCUpdaterGitHubAPIReleaseAssetURL(id _Nullable rawValue,
+                                  NSString * _Nullable fullName);
+
+/// YES when `url` has the API release-asset endpoint shape
+/// (any repo): such a request must carry
+/// Accept: application/octet-stream, or GitHub answers with
+/// the asset's JSON metadata instead of the bytes.
+FOUNDATION_EXPORT BOOL LCUpdaterIsGitHubAPIReleaseAssetURL(
+    NSURL * _Nullable url);
+
 /// Direct IPA link entry (user-pasted URL, no source listing):
 /// the archive identity needs a non-empty app name + version
 /// before the download starts, but the IPA's actual identity

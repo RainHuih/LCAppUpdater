@@ -7471,6 +7471,15 @@ static NSString *LCStripQueryMarker(NSString *text) {
             if (download) {
                 ipa[@"url"] = download;
             }
+            // Private-repo fetch target: the API asset endpoint
+            // (validated to name this repo) is the only URL that
+            // serves the bytes with the saved token; the
+            // browser_download_url above 404s unauthenticated.
+            NSURL *apiAsset = LCUpdaterGitHubAPIReleaseAssetURL(
+                asset[@"url"], repo.fullName);
+            if (apiAsset) {
+                ipa[@"apiAssetURL"] = apiAsset;
+            }
             [ipas addObject:ipa];
         }
         if (ipas.count == 0) {
@@ -7487,6 +7496,7 @@ static NSString *LCStripQueryMarker(NSString *text) {
             entry.releaseDate = date;
             entry.localizedDescription = body;
             entry.downloadURL = ipa[@"url"];
+            entry.apiAssetURL = ipa[@"apiAssetURL"];
             entry.downloadRejected = [ipa[@"rejected"] boolValue];
             entry.size = LCUpdaterNormalizedDeclaredSize(ipa[@"size"]);
             entry.assetSHA256 = LCSafeString(ipa[@"sha256"]);

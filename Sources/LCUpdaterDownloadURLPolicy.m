@@ -1078,6 +1078,67 @@ BOOL LCUpdaterGitHubAssetURLAllowed(NSURL *url) {
          absolute.port.integerValue == 443);
 }
 
+BOOL LCUpdaterIsGitHubAPIReleaseAssetURL(NSURL *url) {
+    if (![url isKindOfClass:[NSURL class]]) {
+        return NO;
+    }
+    NSURL *absolute = url.absoluteURL;
+    if (![absolute.scheme.lowercaseString
+            isEqualToString:@"https"] ||
+        ![LCUpdaterRedirectNormalizedHost(absolute)
+            isEqualToString:@"api.github.com"] ||
+        absolute.user.length || absolute.password.length ||
+        (absolute.port &&
+         absolute.port.integerValue != 443) ||
+        absolute.query.length || absolute.fragment.length) {
+        return NO;
+    }
+    NSArray<NSString *> *parts =
+        [absolute.path componentsSeparatedByString:@"/"];
+    // ["", "repos", owner, repo, "releases", "assets", id]
+    if (parts.count != 7 ||
+        ![parts[1] isEqualToString:@"repos"] ||
+        ![parts[4] isEqualToString:@"releases"] ||
+        ![parts[5] isEqualToString:@"assets"] ||
+        !parts[2].length || !parts[3].length ||
+        !parts[6].length) {
+        return NO;
+    }
+    for (NSUInteger i = 0; i < parts[6].length; i++) {
+        unichar c = [parts[6] characterAtIndex:i];
+        if (c < '0' || c > '9') {
+            return NO;
+        }
+    }
+    return YES;
+}
+
+NSURL *LCUpdaterGitHubAPIReleaseAssetURL(id rawValue,
+                                         NSString *fullName) {
+    NSString *text = LCUpdaterDownloadPolicyString(rawValue);
+    text = [text stringByTrimmingCharactersInSet:
+        [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (!text.length || !fullName.length) {
+        return nil;
+    }
+    NSURL *url = [NSURL URLWithString:text];
+    if (!LCUpdaterIsGitHubAPIReleaseAssetURL(url)) {
+        return nil;
+    }
+    NSArray<NSString *> *parts =
+        [url.path componentsSeparatedByString:@"/"];
+    NSString *named = [NSString stringWithFormat:@"%@/%@",
+        parts[2], parts[3]];
+    // The asset must belong to the repo whose releases were
+    // fetched: another repo's asset id in this payload is a
+    // tampered/misparsed response, not a download target.
+    if ([named caseInsensitiveCompare:fullName] !=
+        NSOrderedSame) {
+        return nil;
+    }
+    return url;
+}
+
 BOOL LCUpdaterHTTPRedirectAllowed(NSURL *fromURL,
                                   NSURL *redirectURL) {
     if (![fromURL isKindOfClass:[NSURL class]] ||

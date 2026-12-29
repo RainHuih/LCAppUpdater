@@ -2202,7 +2202,11 @@ static NSString *LCUpdaterIndexBundleForDeclared(
 - (NSMutableURLRequest *)requestForURL:(NSURL *)url {
     NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
     request.HTTPMethod = @"GET";
-    [request setValue:@"*/*" forHTTPHeaderField:@"Accept"];
+    // The API asset endpoint answers JSON metadata unless the
+    // Accept asks for the bytes (private-repo downloads).
+    [request setValue:LCUpdaterIsGitHubAPIReleaseAssetURL(url)
+            ? @"application/octet-stream" : @"*/*"
+        forHTTPHeaderField:@"Accept"];
     NSString *token = [[LCUpdaterService sharedService] gitHubToken];
     BOOL isGitHubAPI = [url.scheme.lowercaseString isEqualToString:@"https"] &&
                        [url.host.lowercaseString isEqualToString:@"api.github.com"] &&
@@ -2222,6 +2226,17 @@ static NSString *LCUpdaterIndexBundleForDeclared(
 /// Restored paused downloads benefit too: their stored URL is
 /// re-resolved here instead of trusted as-is.
 - (NSURL *)effectiveDownloadURLForDownload:(LCUpdaterAppDownload *)download {
+    // Private GitHub repo: the browser_download_url identity
+    // 404s without a token, so with one saved the fetch goes
+    // to the API asset endpoint (requestForURL: adds the token
+    // and the octet-stream Accept; the redirect delegate
+    // strips Authorization when GitHub bounces to the signed
+    // asset host). Without a token the identity URL is the
+    // only candidate, exactly as before.
+    if (download.apiAssetURL &&
+        [[LCUpdaterService sharedService] gitHubToken].length) {
+        return download.apiAssetURL;
+    }
     LCUpdaterDownloadURLPolicyResult *policy =
         LCUpdaterEvaluateArchiveDownloadURL(download.remoteURL,
                                             download.sourceURL,
@@ -5906,6 +5921,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
         failed.sourceName = request.sourceName;
         failed.sourceKey = LCUpdaterNormalizedSourceKey(request.sourceKey);
         failed.identityURL = request.identityURL;
+        failed.apiAssetURL = request.apiAssetURL;
         failed.canonicalSourceURL = request.canonicalSourceURL;
         failed.canonicalDownloadURL = request.canonicalDownloadURL;
         failed.downloadScheme = request.downloadScheme;
@@ -5961,6 +5977,9 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
             }
             if (request.identityURL) {
                 existing.identityURL = request.identityURL;
+            }
+            if (request.apiAssetURL) {
+                existing.apiAssetURL = request.apiAssetURL;
             }
             existing.sourceIsGitHub = request.sourceIsGitHub;
         }
@@ -6162,6 +6181,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
         done.sourceName = request.sourceName;
         done.sourceKey = LCUpdaterNormalizedSourceKey(request.sourceKey);
         done.identityURL = request.identityURL;
+        done.apiAssetURL = request.apiAssetURL;
         done.canonicalSourceURL = identity.canonicalSourceURL;
         done.canonicalDownloadURL = identity.canonicalDownloadURL;
         done.downloadScheme = identity.downloadScheme;
@@ -6191,6 +6211,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
     download.sourceName = request.sourceName;
     download.sourceKey = LCUpdaterNormalizedSourceKey(request.sourceKey);
     download.identityURL = request.identityURL;
+    download.apiAssetURL = request.apiAssetURL;
     download.canonicalSourceURL = identity.canonicalSourceURL;
     download.canonicalDownloadURL = identity.canonicalDownloadURL;
     download.downloadScheme = identity.downloadScheme;
@@ -7769,6 +7790,11 @@ didReceiveResponse:(NSURLResponse *)response
         @"canonicalDownloadURL": identity.canonicalDownloadURL,
         @"downloadScheme": identity.downloadScheme,
         @"sourceIsGitHub": @(download.sourceIsGitHub),
+        // Fetch target for a private repo (no credential in
+        // the URL itself; the token is re-added at fetch time).
+        // Without it a restored pause would retry the
+        // browser_download_url and 404 again.
+        @"apiAssetURL": download.apiAssetURL.absoluteString ?: @"",
         @"sourceName": download.sourceName ?: @"",
         @"sourceKey": LCUpdaterNormalizedSourceKey(download.sourceKey) ?: @"",
         @"provenanceVersion": @(LCUpdaterArchiveProvenanceSchemaVersion),
@@ -8235,6 +8261,14 @@ didReceiveResponse:(NSURLResponse *)response
                 ? d[@"declaredBundleIdentifier"] : nil;
         download.version = LCSafeString(d[@"version"]) ?: @"";
         download.remoteURL = url;
+        // Restored fetch target, re-validated to the API asset
+        // shape: a tampered record must not aim the saved
+        // token at an arbitrary api.github.com route.
+        NSURL *restoredAPI = [NSURL URLWithString:
+            LCSafeString(d[@"apiAssetURL"]) ?: @""];
+        download.apiAssetURL =
+            LCUpdaterIsGitHubAPIReleaseAssetURL(restoredAPI)
+                ? restoredAPI : nil;
         download.sourceURL = sourceURL;
         download.sourceIsGitHub = [LCSafeNumber(d[@"sourceIsGitHub"]) boolValue];
         download.sourceName = LCSafeString(d[@"sourceName"]);

@@ -854,5 +854,37 @@ int main(void) {
             isEqualToString:@""],
         @"percent normalize decodes unreserved, keeps reserved");
 
+    // Private-repo API asset endpoint: strict shape, bound to
+    // the fetched repo (synthetic owner/repo only).
+    failures += LCCheck(
+        LCUpdaterGitHubAPIReleaseAssetURL(
+            @"https://api.github.com/repos/example-owner/example-repo/releases/assets/12345",
+            @"example-owner/example-repo") != nil &&
+        LCUpdaterGitHubAPIReleaseAssetURL(
+            @"https://api.github.com/repos/Example-Owner/Example-Repo/releases/assets/12345",
+            @"example-owner/example-repo") != nil &&
+        LCUpdaterGitHubAPIReleaseAssetURL(
+            @"https://api.github.com/repos/other-owner/other-repo/releases/assets/12345",
+            @"example-owner/example-repo") == nil &&
+        LCUpdaterGitHubAPIReleaseAssetURL(
+            @"https://api.github.com/repos/example-owner/example-repo/releases/assets/12a45",
+            @"example-owner/example-repo") == nil &&
+        LCUpdaterGitHubAPIReleaseAssetURL(
+            @"https://api.github.com/repos/example-owner/example-repo/releases/assets/12345?x=1",
+            @"example-owner/example-repo") == nil &&
+        LCUpdaterGitHubAPIReleaseAssetURL(
+            @"https://github.com/example-owner/example-repo/releases/download/v1/App.ipa",
+            @"example-owner/example-repo") == nil &&
+        LCUpdaterGitHubAPIReleaseAssetURL(
+            @"https://api.github.com/user/repos",
+            @"example-owner/example-repo") == nil &&
+        LCUpdaterGitHubAPIReleaseAssetURL(nil,
+            @"example-owner/example-repo") == nil &&
+        LCUpdaterIsGitHubAPIReleaseAssetURL([NSURL URLWithString:
+            @"https://api.github.com/repos/a/b/releases/assets/9"]) &&
+        !LCUpdaterIsGitHubAPIReleaseAssetURL([NSURL URLWithString:
+            @"https://api.github.com/repos/a/b/releases/assets/9/extra"]),
+        @"api asset endpoint strict + repo-bound");
+
     return failures == 0 ? 0 : 1;
 }

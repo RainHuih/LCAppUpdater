@@ -90,6 +90,13 @@ NSComparisonResult LCCompareVersions(NSString * _Nullable a,
 @property (nonatomic, strong, nullable) NSDate *releaseDate;
 @property (nonatomic, copy, nullable) NSString *localizedDescription;
 @property (nonatomic, strong, nullable) NSURL *downloadURL;
+/// GitHub API release-asset endpoint for this version's asset
+/// (GitHub sources only, validated against the repo). Fetch
+/// target when a token is saved: a private repo's
+/// browser_download_url 404s without one, while this endpoint
+/// serves the bytes with Authorization + octet-stream Accept.
+/// downloadURL stays the identity/display URL either way.
+@property (nonatomic, strong, nullable) NSURL *apiAssetURL;
 /// YES when the source declared a download target that the archive policy
 /// rejected. The rejected URL is never displayed or copied; this preserves
 /// the distinction between an unavailable download and a missing link.
