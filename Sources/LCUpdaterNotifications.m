@@ -346,7 +346,7 @@ void LCUpdaterRequestUpdateNotificationPermission(
          UNAuthorizationOptionBadge)
         completionHandler:^(BOOL granted, NSError * _Nullable error) {
             if (error) {
-                LCUpdaterLog(@"Notification permission request failed: %@",
+                LCLogError(@"Notification permission request failed: %@",
                              LCUpdaterLocalizedErrorMessage(error));
             }
             dispatch_async(dispatch_get_main_queue(), ^{
@@ -452,7 +452,7 @@ void LCUpdaterPostDownloadNotification(NSString *appName,
             [center addNotificationRequest:request
                      withCompletionHandler:^(NSError * _Nullable error) {
                 if (error) {
-                    LCUpdaterLog(@"Download notification failed: %@",
+                    LCLogError(@"Download notification failed: %@",
                                  LCUpdaterLocalizedErrorMessage(error));
                 }
                 finish(error == nil);
@@ -1880,7 +1880,7 @@ static void LCUpdaterPostPriorityNotifications(
         withCompletionHandler:^(NSError * _Nullable error) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (error) {
-                    LCUpdaterLog(
+                    LCLogError(
                         @"Follow notification failed: %@",
                         LCUpdaterLocalizedErrorMessage(error));
                 } else {
@@ -2460,7 +2460,7 @@ static void LCUpdaterEvaluateUpdateNotificationNow(void) {
                             ^(NSError * _Nullable error) {
                         dispatch_async(dispatch_get_main_queue(), ^{
                             if (error) {
-                                LCUpdaterLog(
+                                LCLogError(
                                     @"Update notification failed: %@",
                                     LCUpdaterLocalizedErrorMessage(
                                         error));

@@ -393,7 +393,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
         response.URL ?: task.originalRequest.URL, request.URL);
     BOOL dnsOK = LCUpdaterURLHostResolvesOnlyPublic(request.URL);
     BOOL limitOK = LCUpdaterRedirectHopWithinLimit(task);
-    LCUpdaterLog(@"Redirect %ld %@ -> %@ unlock=%d hop=%d dns=%d limit=%d",
+    LCLogDebug(@"Redirect %ld %@ -> %@ unlock=%d hop=%d dns=%d limit=%d",
                  (long)response.statusCode,
                  response.URL.host ?: @"?",
                  request.URL.host ?: @"?",
@@ -1017,7 +1017,7 @@ static void LCApplyHostAppRecords(NSMutableArray<LCInstalledApp *> *list,
     @synchronized ([LCUpdaterService class]) {
         if (![signature isEqualToString:lastSignature]) {
             lastSignature = [signature copy];
-            LCUpdaterLog(@"Host apps consumed: records=%lu stats=%@",
+            LCLogDebug(@"Host apps consumed: records=%lu stats=%@",
                          (unsigned long)records.count, stats);
         }
     }
@@ -1202,7 +1202,7 @@ static void LCApplyHostAppRecords(NSMutableArray<LCInstalledApp *> *list,
         // supplement too (bundleCounts/firstByBundle keep
         // their pre-loop semantics for the fallback).
         indexApp(app, list.count - 1);
-        LCUpdaterLog(@"Host apps supplemented: %@ (%@)",
+        LCLogDebug(@"Host apps supplemented: %@ (%@)",
                      app.displayName, app.bundleIdentifier);
     }
 }
@@ -1813,7 +1813,7 @@ static BOOL LCPathIsDirectChildOfRoots(NSString *path,
         }
         if (![app.bundlePath.pathExtension.lowercaseString isEqualToString:@"app"] ||
             !LCPathIsDirectChildOfRoots(app.bundlePath, appRoots)) {
-            LCUpdaterLog(@"Uninstall refused, bundle outside Applications roots: %@",
+            LCLogWarn(@"Uninstall refused, bundle outside Applications roots: %@",
                          app.bundlePath ?: @"");
             dispatch_async(dispatch_get_main_queue(), ^{
                 completion(NO, LCLocalized(@"Could not delete the app files."));
@@ -2977,7 +2977,7 @@ targetWasLockedUndownloadable:(BOOL)targetWasLockedUndownloadable
                     [self persistUnlockAuthorizationForSourceURL:sourceURL
                                                             udid:trimmedUDID];
                 if (persisted) {
-                    LCUpdaterLog(
+                    LCLogDebug(
                         @"Source unlock recovered for UDID (source %@)",
                         LCUpdaterDiagnosticSourceOrigin(sourceURL));
                     finish(YES, nil);
@@ -3007,7 +3007,7 @@ targetWasLockedUndownloadable:(BOOL)targetWasLockedUndownloadable
                 [self persistUnlockAuthorizationForSourceURL:sourceURL
                                                         udid:trimmedUDID];
             if (persisted) {
-                LCUpdaterLog(@"Source unlocked for UDID (source %@)",
+                LCLogDebug(@"Source unlocked for UDID (source %@)",
                              LCUpdaterDiagnosticSourceOrigin(sourceURL));
             } else {
                 // Removed mid-redeem: the code is spent
@@ -3101,7 +3101,7 @@ targetWasLockedUndownloadable:(BOOL)targetWasLockedUndownloadable
                 [self persistUnlockAuthorizationForSourceURL:sourceURL
                                                         udid:trimmedUDID];
             if (recovered) {
-                LCUpdaterLog(
+                LCLogDebug(
                     @"Source unlock recovered for UDID (source %@)",
                     LCUpdaterDiagnosticSourceOrigin(sourceURL));
             }
@@ -5951,7 +5951,7 @@ static NSString *LCStripQueryMarker(NSString *text) {
         }
         return nil;
     }
-    LCUpdaterLog(@"JSON source rejected this client; retrying with compatible UA: %@",
+    LCLogWarn(@"JSON source rejected this client; retrying with compatible UA: %@",
                  LCUpdaterDiagnosticSourceOrigin(url));
     NSHTTPURLResponse *retryResponse = nil;
     NSError *retryError = nil;
@@ -6422,7 +6422,7 @@ static NSString *LCStripQueryMarker(NSString *text) {
         } else {
             [self setErrorForStatus:status error:error
                          messageKey:@"Unable to download the source."];
-            LCUpdaterLog(@"JSON source failed: %@", LCUpdaterDiagnosticSourceOrigin(url));
+            LCLogError(@"JSON source failed: %@", LCUpdaterDiagnosticSourceOrigin(url));
             [self recordHealthForStatus:status success:NO date:[NSDate date]
                          unlessDeadlinePassed:deadline
                          fetchStart:fetchStart];
@@ -6578,7 +6578,7 @@ static NSString *LCStripQueryMarker(NSString *text) {
         } else {
             [self setErrorForStatus:status error:decodeFailure
                          messageKey:nil];
-            LCUpdaterLog(@"JSON source decode failed: %@", LCUpdaterDiagnosticSourceOrigin(url));
+            LCLogError(@"JSON source decode failed: %@", LCUpdaterDiagnosticSourceOrigin(url));
             [self recordHealthForStatus:status success:NO date:[NSDate date]
                          unlessDeadlinePassed:deadline
                          fetchStart:fetchStart];
@@ -6629,7 +6629,7 @@ static NSString *LCStripQueryMarker(NSString *text) {
                               error:shownError
                          messageKey:shownError ? nil
                              : @"The source is not valid AltStore JSON."];
-            LCUpdaterLog(@"JSON source parse failed: %@", LCUpdaterDiagnosticSourceOrigin(url));
+            LCLogError(@"JSON source parse failed: %@", LCUpdaterDiagnosticSourceOrigin(url));
             [self recordHealthForStatus:status success:NO date:[NSDate date]
                          unlessDeadlinePassed:deadline
                          fetchStart:fetchStart];
@@ -6704,7 +6704,7 @@ static NSString *LCStripQueryMarker(NSString *text) {
                               error:(fromCache && error) ? error
                                                         : emptyError
                          messageKey:nil];
-            LCUpdaterLog(@"JSON source returned no apps: %@",
+            LCLogDebug(@"JSON source returned no apps: %@",
                          LCUpdaterDiagnosticSourceOrigin(url));
             [self recordHealthForStatus:status success:NO
                                    date:[NSDate date]
@@ -6740,7 +6740,7 @@ static NSString *LCStripQueryMarker(NSString *text) {
                                          messageKey:@"Source refresh timed out"
                                           arguments:nil]
                      messageKey:nil];
-        LCUpdaterLog(@"JSON source cache conversion cut by "
+        LCLogDebug(@"JSON source cache conversion cut by "
                      @"the build deadline; dropped: %@",
                      LCUpdaterDiagnosticSourceOrigin(url));
         status.lastSuccessAt =
@@ -6816,7 +6816,7 @@ static NSString *LCStripQueryMarker(NSString *text) {
             status.appCount = 0;
             [self setErrorForStatus:status error:timeoutError
                          messageKey:nil];
-            LCUpdaterLog(@"JSON source fetch finished after "
+            LCLogInfo(@"JSON source fetch finished after "
                          @"the build deadline; dropped: %@",
                          LCUpdaterDiagnosticSourceOrigin(url));
             return @[];
@@ -7066,7 +7066,7 @@ static NSString *LCStripQueryMarker(NSString *text) {
         } else {
             [self setErrorForStatus:status error:error
                          messageKey:@"Unable to fetch GitHub Releases."];
-            LCUpdaterLog(@"GitHub source failed: %@ (%@)", repo.fullName, status.errorMessage);
+            LCLogError(@"GitHub source failed: %@ (%@)", repo.fullName, status.errorMessage);
             [self recordHealthForStatus:status success:NO date:[NSDate date]
                          unlessDeadlinePassed:deadline
                          fetchStart:fetchStart];
@@ -7193,7 +7193,7 @@ static NSString *LCStripQueryMarker(NSString *text) {
                 [self setErrorForStatus:status error:nil
                              messageKey:detailKey];
             }
-            LCUpdaterLog(@"GitHub source returned no apps: %@ (%@)",
+            LCLogDebug(@"GitHub source returned no apps: %@ (%@)",
                          repo.fullName, status.errorMessage);
             [self recordHealthForStatus:status success:NO
                                    date:[NSDate date]
@@ -7224,7 +7224,7 @@ static NSString *LCStripQueryMarker(NSString *text) {
                                          messageKey:@"Source refresh timed out"
                                           arguments:nil]
                      messageKey:nil];
-        LCUpdaterLog(@"GitHub source cache conversion cut by "
+        LCLogDebug(@"GitHub source cache conversion cut by "
                      @"the build deadline; dropped: %@",
                      repo.fullName);
         status.lastSuccessAt =
@@ -7295,7 +7295,7 @@ static NSString *LCStripQueryMarker(NSString *text) {
             status.appCount = 0;
             [self setErrorForStatus:status error:timeoutError
                          messageKey:nil];
-            LCUpdaterLog(@"GitHub source fetch finished after "
+            LCLogInfo(@"GitHub source fetch finished after "
                          @"the build deadline; dropped: %@",
                          repo.fullName);
             return @[];
@@ -9942,7 +9942,7 @@ static NSString *LCStripQueryMarker(NSString *text) {
         NSArray<LCUpdaterGitHubCandidate *> *ranked =
             LCUpdaterRankGitHubCandidates(shortlist, appName, bundleIdentifier,
                                           now, 10, 10);
-        LCUpdaterLog(@"GitHub search for %@ (%@): %lu candidates",
+        LCLogDebug(@"GitHub search for %@ (%@): %lu candidates",
                      appName ?: @"", bundleIdentifier ?: @"",
                      (unsigned long)ranked.count);
         done(ranked, nil);
@@ -10111,7 +10111,7 @@ static NSString *LCStripQueryMarker(NSString *text) {
         NSArray<LCUpdaterGitHubCandidate *> *ranked =
             LCUpdaterRankGitHubTweakCandidates(shortlist, input,
                                                now, 10);
-        LCUpdaterLog(@"GitHub tweak search: %lu candidates",
+        LCLogDebug(@"GitHub tweak search: %lu candidates",
                      (unsigned long)ranked.count);
         done(ranked, nil);
     });

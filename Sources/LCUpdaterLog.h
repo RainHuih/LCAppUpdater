@@ -13,8 +13,40 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-/// Append one line. Safe from any queue; never throws.
+/// Log levels. Channel floors are compile-time (build.sh):
+/// dev = DEBUG (all), beta = INFO, release = WARN.
+/// Calls below the floor are macro-eliminated, so their
+/// format strings and arguments leave the binary entirely.
+typedef NS_ENUM(NSInteger, LCUpdaterLogLevel) {
+    LCUpdaterLogLevelDebug = 0,
+    LCUpdaterLogLevelInfo = 1,
+    LCUpdaterLogLevelWarn = 2,
+    LCUpdaterLogLevelError = 3,
+};
+#ifndef LC_LOG_MIN_LEVEL
+#define LC_LOG_MIN_LEVEL 0
+#endif
+/// Append one line at a level. Safe from any queue; never throws.
+void LCUpdaterLogAtLevel(LCUpdaterLogLevel level, NSString *format, ...)
+    NS_FORMAT_FUNCTION(2, 3);
+/// Append one line (INFO). Safe from any queue; never throws.
 void LCUpdaterLog(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);
+#if LC_LOG_MIN_LEVEL <= 0
+#define LCLogDebug(...) LCUpdaterLogAtLevel(LCUpdaterLogLevelDebug, __VA_ARGS__)
+#else
+#define LCLogDebug(...) ((void)0)
+#endif
+#if LC_LOG_MIN_LEVEL <= 1
+#define LCLogInfo(...) LCUpdaterLogAtLevel(LCUpdaterLogLevelInfo, __VA_ARGS__)
+#else
+#define LCLogInfo(...) ((void)0)
+#endif
+#if LC_LOG_MIN_LEVEL <= 2
+#define LCLogWarn(...) LCUpdaterLogAtLevel(LCUpdaterLogLevelWarn, __VA_ARGS__)
+#else
+#define LCLogWarn(...) ((void)0)
+#endif
+#define LCLogError(...) LCUpdaterLogAtLevel(LCUpdaterLogLevelError, __VA_ARGS__)
 /// The log file URL (Caches/LCAppUpdater.log), creating nothing.
 NSURL *LCUpdaterLogFileURL(void);
 /// Current log contents as text ("" when there is no log yet).

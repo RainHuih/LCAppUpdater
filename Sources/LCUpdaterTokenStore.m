@@ -168,7 +168,7 @@ NSString *LCUpdaterGitHubTokenRead(void) {
         gCacheRetryable = retryable;
     }
     if (logLine) {
-        LCUpdaterLog(@"%@", logLine);
+        LCLogDebug(@"%@", logLine);
     }
     return resolved;
 }
@@ -243,7 +243,7 @@ LCUpdaterTokenWriteResult LCUpdaterGitHubTokenWrite(NSString *token,
         }
     }
     if (logLine) {
-        LCUpdaterLog(@"%@", logLine);
+        LCLogDebug(@"%@", logLine);
     }
     return result;
 }
@@ -412,7 +412,7 @@ static NSString *LCUDIDRead(NSString *account,
                 [defaults removeObjectForKey:legacyKey];
             } else if (!*loggedFailure) {
                 *loggedFailure = YES;
-                LCUpdaterLog(
+                LCLogDebug(
                     @"Device UDID: Keychain delete still "
                     @"failing (OSStatus %d); UDID stays cleared",
                     (int)deleteStatus);
@@ -439,7 +439,7 @@ static NSString *LCUDIDRead(NSString *account,
                 retry = YES;
                 if (!*loggedFailure) {
                     *loggedFailure = YES;
-                    LCUpdaterLog(
+                    LCLogError(
                         @"Device UDID: Keychain read failed "
                         @"(OSStatus %d); defaults copy kept "
                         @"for retry",
@@ -454,7 +454,7 @@ static NSString *LCUDIDRead(NSString *account,
                     retry = YES;
                     if (!*loggedFailure) {
                         *loggedFailure = YES;
-                        LCUpdaterLog(
+                        LCLogDebug(
                             @"Device UDID: Keychain migration "
                             @"failed (OSStatus %d); defaults "
                             @"copy kept for retry",
@@ -476,7 +476,7 @@ static NSString *LCUDIDRead(NSString *account,
                 retry = YES;
                 if (!*loggedFailure) {
                     *loggedFailure = YES;
-                    LCUpdaterLog(
+                    LCLogError(
                         @"Device UDID: Keychain read failed "
                         @"(OSStatus %d); will retry on next read",
                         (int)readStatus);
@@ -524,7 +524,7 @@ static void LCUDIDWrite(NSString *account,
             // The read-retry's duplicate stays suppressed
             // until a retry succeeds.
             *loggedFailure = YES;
-            LCUpdaterLog(
+            LCLogError(
                 @"Device UDID: Keychain delete failed "
                 @"(OSStatus %d); clear tombstone saved",
                 (int)writeStatus);
@@ -536,7 +536,7 @@ static void LCUDIDWrite(NSString *account,
             // any stale legacy copy so it cannot win over
             // the Keychain copy on the next launch.
             [defaults removeObjectForKey:legacyKey];
-            LCUpdaterLog(
+            LCLogError(
                 @"Device UDID: Keychain write failed "
                 @"(OSStatus %d); kept for this process only, "
                 @"not written to UserDefaults",

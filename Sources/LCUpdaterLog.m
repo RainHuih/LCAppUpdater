@@ -233,6 +233,17 @@ static _Atomic NSUInteger LCUpdaterLogPending;
 static const NSUInteger LCUpdaterLogMaxPending = 1024;
 
 void LCUpdaterLog(NSString *format, ...) {
+    va_list args;
+    va_start(args, format);
+    NSString *message = format.length
+        ? [[NSString alloc] initWithFormat:format arguments:args] : nil;
+    va_end(args);
+    if (message.length) {
+        LCUpdaterLogAtLevel(LCUpdaterLogLevelInfo, @"%@", message);
+    }
+}
+
+void LCUpdaterLogAtLevel(LCUpdaterLogLevel level, NSString *format, ...) {
     if (!format.length) {
         return;
     }
@@ -257,7 +268,11 @@ void LCUpdaterLog(NSString *format, ...) {
             formatter.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
             formatter.dateFormat = @"yyyy-MM-dd HH:mm:ss";
         });
-        NSString *line = [NSString stringWithFormat:@"[%@] %@\n", [formatter stringFromDate:[NSDate date]], LCUpdaterLogRedacted(message)];
+        static NSString *const levelNames[] = {@"DEBUG", @"INFO", @"WARN", @"ERROR"};
+        NSString *levelName = (level >= LCUpdaterLogLevelDebug &&
+                               level <= LCUpdaterLogLevelError)
+            ? levelNames[level] : @"INFO";
+        NSString *line = [NSString stringWithFormat:@"[%@] [%@] %@\n", [formatter stringFromDate:[NSDate date]], levelName, LCUpdaterLogRedacted(message)];
         NSData *lineData = LCUpdaterLogLineData(line);
         NSURL *url = LCUpdaterLogFileURL();
         // Append-only fast path: the old shape read the whole

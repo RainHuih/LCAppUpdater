@@ -119,7 +119,7 @@ willPerformHTTPRedirection:(__unused NSHTTPURLResponse *)response
     BOOL limitOK = LCUpdaterRedirectHopWithinLimit(task);
     // Host + status only: the signed asset URL query is a
     // credential and never reaches the log.
-    LCUpdaterLog(@"Redirect %ld %@ -> %@ origin=%d hop=%d dns=%d limit=%d",
+    LCLogDebug(@"Redirect %ld %@ -> %@ origin=%d hop=%d dns=%d limit=%d",
                  (long)response.statusCode,
                  response.URL.host ?: @"?",
                  request.URL.host ?: @"?",
@@ -419,7 +419,7 @@ static BOOL LCUpdaterSelfUpdateSyncPath(NSString *path,
                   (isDirectory ? (O_RDONLY | O_DIRECTORY) : O_RDWR) |
                       O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) {
-        LCUpdaterLog(@"Replace sync open failed: %@ errno %d",
+        LCLogError(@"Replace sync open failed: %@ errno %d",
                      path.lastPathComponent, errno);
         return NO;
     }
@@ -431,7 +431,7 @@ static BOOL LCUpdaterSelfUpdateSyncPath(NSString *path,
         ok = fsync(fd) == 0;
     }
     if (!ok) {
-        LCUpdaterLog(@"Replace sync failed: %@ errno %d",
+        LCLogError(@"Replace sync failed: %@ errno %d",
                      path.lastPathComponent, errno);
     }
     close(fd);
@@ -455,7 +455,7 @@ static BOOL LCUpdaterTryPatchRPath(NSString *path) {
     // rpath-verify on device 2026-12-27.
     BOOL patched = LCUpdaterPatchRPathsAtPath(path);
     if (!patched) {
-        LCUpdaterLog(@"rpath patch failed for %@: no header pad or not Mach-O; replace aborted",
+        LCLogError(@"rpath patch failed for %@: no header pad or not Mach-O; replace aborted",
                      path.lastPathComponent);
     }
     return patched;
@@ -731,7 +731,7 @@ static void LCUpdaterNoteLateSignerForDestination(NSString *destination) {
     @synchronized (destinations) {
         destinations[destination] = [NSDate date];
     }
-    LCUpdaterLog(@"Signing hard cap: %@ quarantined, late signer "
+    LCLogDebug(@"Signing hard cap: %@ quarantined, late signer "
                  @"may still write; next replace blocked until "
                  @"its callback or 24h expiry",
                  destination.lastPathComponent);
@@ -899,7 +899,7 @@ static void LCUpdaterSweepStaleReplaceResidueAtPath(NSString *path) {
           destinationNow.st_ino == now.st_ino);
     if (stillStale &&
         unlinkat(dirFd, name.fileSystemRepresentation, 0) == 0) {
-        LCUpdaterLog(@"Swept stale replace residue: %@", name);
+        LCLogWarn(@"Swept stale replace residue: %@", name);
     }
     close(dirFd);
 }
@@ -1063,7 +1063,7 @@ static void LCUpdaterSweepStaleRollbacksForDestination(
 + (void)noteGitHubRateLimited {
     [[NSUserDefaults standardUserDefaults] setObject:[NSDate dateWithTimeIntervalSinceNow:LCUpdaterGitHubRateLimitBackoff]
                                               forKey:LCUpdaterGitHubRateLimitedUntilKey];
-    LCUpdaterLog(@"GitHub rate limit noted; GitHub checks paused 15 min");
+    LCLogWarn(@"GitHub rate limit noted; GitHub checks paused 15 min");
 }
 
 + (NSInteger)gitHubRateLimitMinutes {
@@ -1540,7 +1540,7 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
         }
         self->_lastCheckLogSignature = [signature copy];
         self->_lastCheckLogTime = now;
-        LCUpdaterLog(@"%@", line);
+        LCLogDebug(@"%@", line);
     });
 }
 
@@ -1807,7 +1807,7 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
             // for the full Settings interval.
             LCUpdaterAutoCheckMarkFailed(LCUpdaterAutoCheckLegSelfUpdate);
             if (err) {
-                LCUpdaterLog(@"Plugin update check failed: %@",
+                LCLogError(@"Plugin update check failed: %@",
                              err.localizedDescription);
             }
         }
@@ -2382,7 +2382,7 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
              !LCUpdaterSelfUpdatePathIsUnderRoot(
                  destination.stringByResolvingSymlinksInPath,
                  root.stringByResolvingSymlinksInPath))) {
-            LCUpdaterLog(@"Install claim refused: %@ reaches "
+            LCLogWarn(@"Install claim refused: %@ reaches "
                          @"outside the Tweaks root through a "
                          @"symlinked directory",
                          destination.lastPathComponent);
@@ -2960,7 +2960,7 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
         // on the new file. Wait for its callback (which
         // clears the entry) or the 24h expiry.
         if (LCUpdaterLateSignerMayStillWrite(destination)) {
-            LCUpdaterLog(@"Replace blocked: late signer may "
+            LCLogWarn(@"Replace blocked: late signer may "
                          @"still write %@",
                          destination.lastPathComponent);
             if (completion) {
@@ -3024,7 +3024,7 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
         if (needed > 0 &&
             !LCUpdaterFreeSpaceAllowsBytes(freeBytes, freeBytes >= 0,
                                            needed)) {
-            LCUpdaterLog(@"Replace disk precheck failed: %@ free %lld need %lld",
+            LCLogError(@"Replace disk precheck failed: %@ free %lld need %lld",
                          destination.lastPathComponent, freeBytes, needed);
             completion(NO, LCLocalized(@"Not enough free space to install this update."), NO);
             return;
@@ -3047,7 +3047,7 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
     NSError *ioError = nil;
     if (!destinationSHA.length ||
         ![fm copyItemAtPath:destination toPath:backup error:&ioError]) {
-        LCUpdaterLog(@"Replace backup copy failed: %@ error %@",
+        LCLogError(@"Replace backup copy failed: %@ error %@",
                      destination.lastPathComponent, ioError);
         [fm removeItemAtPath:backup error:nil];
         completion(NO, LCUpdaterLocalizedErrorMessage(ioError) ?: LCLocalized(@"Unable to back up the current tweak. Update cancelled."), NO);
@@ -3079,7 +3079,7 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
         destinationAfterCopy.st_ino ==
             destinationIdentity.st_ino;
     if (!backupBound) {
-        LCUpdaterLog(@"Replace backup verify failed: %@", destination.lastPathComponent);
+        LCLogError(@"Replace backup verify failed: %@", destination.lastPathComponent);
         [fm removeItemAtPath:backup error:nil];
         completion(NO, LCLocalized(@"Unable to back up the current tweak. Update cancelled."), NO);
         return;
@@ -3088,7 +3088,7 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
         ? [fm copyItemAtPath:filePath toPath:temporary error:&ioError]
         : [binary writeToFile:temporary options:NSDataWritingAtomic error:&ioError];
     if (!staged) {
-        LCUpdaterLog(@"Replace stage copy failed: %@ error %@",
+        LCLogError(@"Replace stage copy failed: %@ error %@",
                      destination.lastPathComponent, ioError);
         [fm removeItemAtPath:backup error:nil];
         [fm removeItemAtPath:temporary error:nil];
@@ -3106,7 +3106,7 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
     if (lstat(destination.fileSystemRepresentation, &info) != 0 ||
         chmod(temporary.fileSystemRepresentation,
               info.st_mode & 0777) != 0) {
-        LCUpdaterLog(@"Replace staged chmod failed: %@ errno %d",
+        LCLogError(@"Replace staged chmod failed: %@ errno %d",
                      destination.lastPathComponent, errno);
         [fm removeItemAtPath:temporary error:nil];
         [fm removeItemAtPath:backup error:nil];
@@ -3141,7 +3141,7 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
         stagedVerified = [stagedData isEqualToData:binary];
     }
     if (!stagedVerified) {
-        LCUpdaterLog(@"Replace staged verify failed: %@ nlink %d size %lld shaExpected %@",
+        LCLogError(@"Replace staged verify failed: %@ nlink %d size %lld shaExpected %@",
                      destination.lastPathComponent,
                      (int)temporaryInfo.st_nlink,
                      (long long)temporaryInfo.st_size,
@@ -3192,7 +3192,7 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
                    (const unsigned char *)patchedData.bytes + 20,
                    4);
         }
-        LCUpdaterLog(
+        LCLogDebug(
             @"Replace rpath-verify detail: patched %d sha %@ lstat %d "
             @"reg %d nlink %d sameInode %d macho %d "
             @"size %lld->%lld dataLen %lu ncmds %u "
@@ -3266,7 +3266,7 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
         replaceStage = [NSString stringWithFormat:@"rename errno %d", errno];
     }
     if (replaceStage) {
-        LCUpdaterLog(@"Replace failed: %@ stage %@ identified %d",
+        LCLogError(@"Replace failed: %@ stage %@ identified %d",
                      destination.lastPathComponent, replaceStage,
                      destinationIdentified);
         [fm removeItemAtPath:temporary error:nil];
@@ -3291,7 +3291,7 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
         // inode: restore the bound rollback instead of
         // reporting (or signing) a publish power loss can
         // truncate or revert under a success message.
-        LCUpdaterLog(@"Replace publish not durable: %@ bound %d",
+        LCLogInfo(@"Replace publish not durable: %@ bound %d",
                      destination.lastPathComponent,
                      publishedBound);
         struct stat backupNow;
@@ -3318,7 +3318,7 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
         if (restoreDurable) {
             completion(NO, LCLocalized(@"Failed to replace the tweak. The old plugin was not overwritten."), NO);
         } else if (restored) {
-            LCUpdaterLog(@"Replace restore not durable: %@",
+            LCLogDebug(@"Replace restore not durable: %@",
                          destination.lastPathComponent);
             completion(NO, LCLocalized(@"Failed to replace the tweak. The old plugin was restored but could not be synced to disk; it may not survive a power loss."), NO);
         } else {
@@ -3326,7 +3326,7 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
         }
         return;
     }
-    LCUpdaterLog(@"Replace succeeded: %@",
+    LCLogInfo(@"Replace succeeded: %@",
                  destination.lastPathComponent);
     // Bind the parent directory before signing: the host
     // signer writes a temp file and renames it over the
@@ -3404,7 +3404,7 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
         if (!restored) {
             // The backup rename never landed, so the backup
             // really is still at its path.
-            LCUpdaterLog(@"Signing restore failed: %@ backupBound %d",
+            LCLogError(@"Signing restore failed: %@ backupBound %d",
                          destination.lastPathComponent,
                          backupStillBound);
             completion(NO, LCLocalizedFormat(@"Automatic signing failed and rollback did not succeed. Backup remains at: %@", backup), NO);
@@ -3415,7 +3415,7 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
             // destination (the backup path no longer exists),
             // yet power loss can revert it. Report that, not
             // a backup location the user will not find.
-            LCUpdaterLog(@"Signing restore not durable: %@",
+            LCLogDebug(@"Signing restore not durable: %@",
                          destination.lastPathComponent);
             completion(NO, LCLocalized(@"Automatic signing failed. The old plugin was restored but could not be synced to disk; it may not survive a power loss."), NO);
             return;
@@ -3448,7 +3448,7 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
                         if (!LCUpdaterSelfUpdateSyncPath(
                                 destination.stringByDeletingLastPathComponent,
                                 YES)) {
-                            LCUpdaterLog(@"Quarantine cleanup sync "
+                            LCLogInfo(@"Quarantine cleanup sync "
                                          @"failed: %@",
                                          destination.lastPathComponent);
                         }
@@ -3456,7 +3456,7 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
                         // Not the quarantined inode (or already
                         // swept): never unlink by name. Whatever
                         // sits there is left for the stale sweep.
-                        LCUpdaterLog(@"Late signer callback: "
+                        LCLogDebug(@"Late signer callback: "
                                      @"quarantine inode mismatch "
                                      @"for %@, left for sweep",
                                      destination.lastPathComponent);
@@ -3657,7 +3657,7 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
                     cmdOffset += cmdsize;
                 }
             }
-            LCUpdaterLog(@"Signing validation: %@ pathBound %d "
+            LCLogInfo(@"Signing validation: %@ pathBound %d "
                          @"regular %d nlink %lld macho %d "
                          @"signature %d provenance %d content %d rpath %d stillBound %d "
                          @"inodeChanged %d size %lld->%lld "
@@ -3739,7 +3739,7 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
                         : nil;
                     if (!sibling.length) {
                         siblingSyncFailed = YES;
-                        LCUpdaterLog(
+                        LCLogError(
                             @"Self-update sibling sync FAILED: "
                             @"destination is not in a Tweaks "
                             @"root or its UIAddOns folder; the "
@@ -3768,7 +3768,7 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
                         // createDirectory through the link
                         // must not run either.
                         siblingSyncFailed = YES;
-                        LCUpdaterLog(
+                        LCLogError(
                             @"Self-update sibling sync FAILED: "
                             @"symlinked directory below the "
                             @"Tweaks root");
@@ -3781,14 +3781,14 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
                             LCUpdaterPathIsInUIAddOns(
                                 sibling, lexicalRoot);
                         if ([fm fileExistsAtPath:disabled]) {
-                            LCUpdaterLog(
+                            LCLogInfo(
                                 @"Self-update sibling sync "
                                 @"skipped: disabled copy");
                         } else if (siblingIsUIAddOns &&
                                    !siblingExists &&
                                    LCUpdaterUIAddOnsTombstoneExists(
                                        lexicalRoot)) {
-                            LCUpdaterLog(
+                            LCLogInfo(
                                 @"Self-update sibling sync "
                                 @"skipped: tombstone (user "
                                 @"deleted UIAddOns copy)");
@@ -3840,7 +3840,7 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
                                             siblingSHA];
                             }
                             siblingSyncFailed = !mirrored;
-                            LCUpdaterLog(
+                            LCLogInfo(
                                 @"Self-update sibling sync %@ "
                                 @"-> %@%@",
                                 mirrored ? @"copied" : @"FAILED",
@@ -3864,7 +3864,7 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
                 if (!finalSHA.length || !validatedSHA.length ||
                     [finalSHA caseInsensitiveCompare:
                         validatedSHA] != NSOrderedSame) {
-                    LCUpdaterLog(
+                    LCLogDebug(
                         @"Signing validation: destination "
                         @"changed after validation for %@; "
                         @"restoring rollback",
@@ -3886,7 +3886,7 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
                 return;
             }
             if (success) {
-                LCUpdaterLog(@"Signing reported success but "
+                LCLogInfo(@"Signing reported success but "
                              @"validation failed: %@ pathBound %d "
                              @"macho %d signature %d "
                              @"stillBound %d synced %d",
@@ -3906,7 +3906,7 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
             return;
         }
         timedOut = YES;
-        LCUpdaterLog(@"Signing %@ did not finish in time; "
+        LCLogDebug(@"Signing %@ did not finish in time; "
                      @"waiting for the signer before restoring",
                      destination.lastPathComponent);
     });
@@ -4023,7 +4023,7 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
     @try {
         ((LCSignFilesImp)objc_msgSend)(utils, signSel, @[[NSURL fileURLWithPath:destination]], signedResult);
     } @catch (NSException *exception) {
-        LCUpdaterLog(@"signing API raised %@: %@",
+        LCLogDebug(@"signing API raised %@: %@",
                      exception.name, exception.reason);
         signedResult(NO, LCUpdateError(LCLocalized(@"LiveContainer's signing API raised an exception.")));
     }
@@ -4073,13 +4073,13 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
     // refusing to restart would strand the user for a
     // signal cfprefsd does not reliably report.
     if (![defaults synchronize]) {
-        LCUpdaterLog(@"Restart: defaults synchronize "
+        LCLogDebug(@"Restart: defaults synchronize "
                      @"returned NO");
     }
     // Drain the async log queue (Contents waits behind
     // queued appends) and fsync the log file, so the
     // lines explaining this restart survive it.
-    LCUpdaterLog(@"Restarting LiveContainer");
+    LCLogDebug(@"Restarting LiveContainer");
     (void)LCUpdaterLogContents();
     NSString *logPath = LCUpdaterLogFileURL().path;
     if (logPath.length &&
@@ -4091,7 +4091,7 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
     @try {
         accepted = ((LCLaunchClassicImp)objc_msgSend)(shared, launcher, NO);
     } @catch (NSException *exception) {
-        LCUpdaterLog(@"restart launcher raised %@: %@",
+        LCLogDebug(@"restart launcher raised %@: %@",
                      exception.name, exception.reason);
         accepted = NO;
     }
