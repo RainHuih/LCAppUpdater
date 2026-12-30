@@ -33,10 +33,10 @@ int main(void) {
             LCNear(LCUpdaterTabCapsuleBottomOffset(84, 34), 96),
             @"capsule rests one gap above host bar top");
         // Content extra: bar clearance 84+12-34=62, plus
-        // capsule 40 and gap 12.
+        // capsule 44 and gap 12.
         failures += LCExpect(
             LCNear(LCUpdaterTabCapsuleContentExtraInset(84, 34),
-                   114),
+                   118),
             @"content inset clears capsule and host bar");
 
         // No host bar (dock / modal fallback): capsule 12
@@ -46,7 +46,7 @@ int main(void) {
             @"fallback capsule above safe area");
         failures += LCExpect(
             LCNear(LCUpdaterTabCapsuleContentExtraInset(0, 34),
-                   52),
+                   56),
             @"fallback inset is capsule plus gap");
         failures += LCExpect(
             LCNear(LCUpdaterTabCapsuleBottomOffset(0, 0), 12),
@@ -56,7 +56,7 @@ int main(void) {
         // bar clearance beyond capsule + gap.
         failures += LCExpect(
             LCNear(LCUpdaterTabCapsuleContentExtraInset(20, 34),
-                   52),
+                   56),
             @"covered overlap adds no bar clearance");
         // Negative measurements clamp instead of inverting.
         failures += LCExpect(
