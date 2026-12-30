@@ -80,6 +80,12 @@ UIView * _Nullable LCUpdaterSectionHeaderView(NSString * _Nullable title);
 /// v3 search field: h40 r16 surface fill (embedded bars
 /// get the height; nav search keeps system height).
 void LCUpdaterStyleSearchBar(UISearchBar *bar);
+/// v3 round main action 34: icon-only, verb in
+/// accessibilityLabel. Symbol/colors from title+style.
+UIButton *LCUpdaterMakeRoundActionButton(void);
+void LCUpdaterStyleRoundActionButton(UIButton *button,
+                                     NSString *title,
+                                     LCPillStyle style);
 extern const CGFloat kCellMargin;
 extern const CGFloat kCellPaddingY;
 extern const CGFloat kTextButtonGap;

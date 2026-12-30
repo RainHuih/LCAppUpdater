@@ -58,18 +58,7 @@
         _sourceLabel.lineBreakMode = NSLineBreakByTruncatingTail;
         _sourceLabel.adjustsFontForContentSizeCategory = YES;
         _sourceLabel.translatesAutoresizingMaskIntoConstraints = NO;
-        // v3 round main action 34 (icon only; the title
-        // rides accessibilityLabel, set in setActionTitle).
-        _actionButton = [LCUpdaterActionButton
-            buttonWithType:UIButtonTypeCustom];
-        _actionButton.translatesAutoresizingMaskIntoConstraints = NO;
-        _actionButton.layer.cornerRadius = 17;
-        _actionButton.layer.cornerCurve = kCACornerCurveContinuous;
-        _actionButton.clipsToBounds = YES;
-        [_actionButton.widthAnchor
-            constraintEqualToConstant:34].active = YES;
-        [_actionButton.heightAnchor
-            constraintEqualToConstant:34].active = YES;
+        _actionButton = LCUpdaterMakeRoundActionButton();
         [_actionButton addTarget:self action:@selector(handleAction) forControlEvents:UIControlEventTouchUpInside];
         // VoiceOver: the button is a separate element from the row itself.
         // Row tap opens version history; button tap installs/updates.
@@ -234,56 +223,8 @@
     _actionPillStyleApplied = YES;
     _actionPillStyle = style;
     _actionPillTitle = [title copy];
-    // Round 34 icon button: symbol from the action verb,
-    // colors from the pill semantics (purple update,
-    // purple-tint install, orange reinstall, gray manage).
-    NSString *symbol = @"chevron.right";
-    if ([title isEqualToString:LCLocalized(@"Update")]) {
-        symbol = @"arrow.down";
-    } else if ([title isEqualToString:LCLocalized(@"Install")]) {
-        symbol = @"plus";
-    } else if ([title isEqualToString:
-                   LCLocalized(@"Reinstall")]) {
-        symbol = @"arrow.clockwise";
-    } else if ([title isEqualToString:LCLocalized(@"Manage")]) {
-        symbol = @"ellipsis";
-    }
-    UIImageSymbolConfiguration *config =
-        [UIImageSymbolConfiguration
-            configurationWithPointSize:15
-                                weight:UIImageSymbolWeightSemibold];
-    [self.actionButton
-        setImage:[UIImage systemImageNamed:symbol
-                         withConfiguration:config]
-        forState:UIControlStateNormal];
-    [self.actionButton setTitle:nil
-                       forState:UIControlStateNormal];
-    UIColor *background = nil;
-    UIColor *foreground = nil;
-    switch (style) {
-        case LCPillStylePrimary:
-            background = LCUpdaterAccentColor();
-            foreground = [UIColor whiteColor];
-            break;
-        case LCPillStyleSecondary:
-            background = [LCUpdaterAccentColor()
-                colorWithAlphaComponent:0.12];
-            foreground = LCUpdaterAccentColor();
-            break;
-        case LCPillStyleReinstall:
-            background = [[UIColor systemOrangeColor]
-                colorWithAlphaComponent:0.14];
-            foreground = [UIColor systemOrangeColor];
-            break;
-        case LCPillStyleNeutral:
-        default:
-            background = [UIColor tertiarySystemFillColor];
-            foreground = [UIColor labelColor];
-            break;
-    }
-    self.actionButton.backgroundColor = background;
-    self.actionButton.tintColor = foreground;
-    self.actionButton.layer.cornerRadius = 17;
+    LCUpdaterStyleRoundActionButton(self.actionButton,
+                                    title, style);
     if (!self.actionButton.accessibilityLabel.length ||
         [self.actionButton.accessibilityLabel
             isEqualToString:previousTitle]) {
@@ -578,7 +519,7 @@ static UIColor *LCSourceLetterTileColor(NSString *name) {
         [_titleLabel setContentHuggingPriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
         [_titleLabel setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
         // Separator aligned with the text column, as Browse.
-        self.separatorInset = UIEdgeInsetsMake(0, kCellMargin + 44 + kIconTextGap, 0, 0);
+        self.separatorInset = UIEdgeInsetsMake(0, kCellMargin + 43 + kIconTextGap, 0, 0);
         UIStackView *text = [[UIStackView alloc]
             initWithArrangedSubviews:@[_titleLabel, _detailLabel]];
         text.axis = UILayoutConstraintAxisVertical;
@@ -594,8 +535,8 @@ static UIColor *LCSourceLetterTileColor(NSString *name) {
         [NSLayoutConstraint activateConstraints:@[
             [_iconView.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor constant:kCellMargin],
             [_iconView.centerYAnchor constraintEqualToAnchor:self.contentView.centerYAnchor],
-            [_iconView.widthAnchor constraintEqualToConstant:44],
-            [_iconView.heightAnchor constraintEqualToConstant:44],
+            [_iconView.widthAnchor constraintEqualToConstant:43],
+            [_iconView.heightAnchor constraintEqualToConstant:43],
             // Browse List row: 44 tile + 10 top/bottom = 64.
             [_iconView.topAnchor constraintGreaterThanOrEqualToAnchor:self.contentView.topAnchor constant:8],
             [_iconView.bottomAnchor constraintLessThanOrEqualToAnchor:self.contentView.bottomAnchor constant:-8],
@@ -611,7 +552,7 @@ static UIColor *LCSourceLetterTileColor(NSString *name) {
             [text.topAnchor constraintGreaterThanOrEqualToAnchor:self.contentView.topAnchor constant:8],
             [text.bottomAnchor constraintLessThanOrEqualToAnchor:self.contentView.bottomAnchor constant:-8],
             [text.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-4],
-            [self.contentView.heightAnchor constraintGreaterThanOrEqualToConstant:64]
+            [self.contentView.heightAnchor constraintGreaterThanOrEqualToConstant:59]
         ]];
     }
     return self;

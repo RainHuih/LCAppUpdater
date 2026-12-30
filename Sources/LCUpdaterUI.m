@@ -5427,6 +5427,48 @@ void LCActivateFixedSize(UIView *view, CGFloat width, CGFloat height) {
     ]];
 }
 
+UIButton *LCUpdaterMakeRoundActionButton(void) {
+    UIButton *button = [LCUpdaterActionButton
+        buttonWithType:UIButtonTypeCustom];
+    button.translatesAutoresizingMaskIntoConstraints = NO;
+    button.layer.cornerRadius = 17;
+    button.layer.cornerCurve = kCACornerCurveContinuous;
+    button.clipsToBounds = YES;
+    [button.widthAnchor constraintEqualToConstant:34].active = YES;
+    [button.heightAnchor constraintEqualToConstant:34].active = YES;
+    return button;
+}
+
+void LCUpdaterStyleRoundActionButton(UIButton *button,
+                                     NSString *title,
+                                     LCPillStyle style) {
+    NSString *symbol = @"chevron.right";
+    if ([title isEqualToString:LCLocalized(@"Update")]) {
+        symbol = @"arrow.down";
+    } else if ([title isEqualToString:LCLocalized(@"Install")]) {
+        symbol = @"plus";
+    } else if ([title isEqualToString:
+                   LCLocalized(@"Reinstall")]) {
+        symbol = @"arrow.clockwise";
+    } else if ([title isEqualToString:LCLocalized(@"Manage")]) {
+        symbol = @"ellipsis";
+    }
+    UIImageSymbolConfiguration *config =
+        [UIImageSymbolConfiguration
+            configurationWithPointSize:15
+                                weight:UIImageSymbolWeightSemibold];
+    [button setImage:[UIImage systemImageNamed:symbol
+                             withConfiguration:config]
+            forState:UIControlStateNormal];
+    [button setTitle:nil forState:UIControlStateNormal];
+    UIColor *background = nil;
+    UIColor *foreground = nil;
+    LCUpdaterPillColors(style, &background, &foreground);
+    button.backgroundColor = background;
+    button.tintColor = foreground;
+    button.layer.cornerRadius = 17;
+}
+
 UIButton *LCMakeSizedPill(NSString *title, LCPillStyle style, CGFloat width, CGFloat height, CGFloat radius) {
     UIButton *button = [LCUpdaterActionButton buttonWithType:UIButtonTypeCustom];
     LCStylePillButton(button, title, style);

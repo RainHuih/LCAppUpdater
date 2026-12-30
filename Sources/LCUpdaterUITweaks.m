@@ -375,7 +375,7 @@ static void LCUpdaterSetLabelColor(UILabel *label, UIColor *color) {
         self.selectionStyle = UITableViewCellSelectionStyleDefault;
         self.backgroundColor = LCUpdaterSurfaceColor();
         _titleLabel = [[UILabel alloc] init];
-        _titleLabel.font = LCScaledFont(16, UIFontWeightSemibold);
+        _titleLabel.font = LCScaledFont(14.5, UIFontWeightSemibold);
         _titleLabel.textColor = [UIColor labelColor];
         _titleLabel.numberOfLines = 1;
         _titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
@@ -391,7 +391,7 @@ static void LCUpdaterSetLabelColor(UILabel *label, UIColor *color) {
         _detailLabel.lineBreakMode = NSLineBreakByTruncatingTail;
         _detailLabel.adjustsFontForContentSizeCategory = YES;
         _detailLabel.translatesAutoresizingMaskIntoConstraints = NO;
-        _actionButton = LCMakePillButton(LCLocalized(@"Update"), LCPillStylePrimary);
+        _actionButton = LCUpdaterMakeRoundActionButton();
         [_actionButton addTarget:self action:@selector(handleAction) forControlEvents:UIControlEventTouchUpInside];
         _actionButton.accessibilityHint = LCLocalized(@"Tap to download first, then confirm before updating this tweak");
         _enableSwitch = [[UISwitch alloc] init];
@@ -445,7 +445,13 @@ static void LCUpdaterSetLabelColor(UILabel *label, UIColor *color) {
     _lastPillTitle = [title copy];
     _lastPillStyle = style;
     _lastPillCategory = category;
-    LCStylePillButton(self.actionButton, title, style);
+    LCUpdaterStyleRoundActionButton(self.actionButton,
+                                    title, style);
+    if (!self.actionButton.accessibilityLabel.length ||
+        [self.actionButton.accessibilityLabel
+            isEqualToString:_lastPillTitle]) {
+        self.actionButton.accessibilityLabel = title;
+    }
 }
 - (void)applyIconTileSymbol:(NSString *)symbol
                       color:(UIColor *)color
@@ -466,7 +472,7 @@ static void LCUpdaterSetLabelColor(UILabel *label, UIColor *color) {
     LCUpdaterSetCellIconTile(self, symbol, color);
     // Tile at kCellMargin, 29pt wide, 12pt gap (the helper's
     // own geometry); shift the custom text stack to match.
-    _textLeadingConstraint.constant = kCellMargin + 29 + 12;
+    _textLeadingConstraint.constant = kCellMargin + 28 + 12;
     // Dim via the helper's tile view (tag 0x4C43 in
     // LCUpdaterSetCellIconTile). If that tag ever changes the
     // dim silently no-ops; the title color still carries the

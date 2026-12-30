@@ -3089,10 +3089,10 @@ void LCUpdaterStyleManageCell(UITableViewCell *cell,
     // Shared style first: it would otherwise clobber the
     // 13pt detail font below back to 12pt.
     LCUpdaterStyleSettingsCell(cell);
-    cell.textLabel.font = LCScaledFont(16, UIFontWeightRegular);
+    cell.textLabel.font = LCScaledFont(14.5, UIFontWeightRegular);
     cell.textLabel.adjustsFontForContentSizeCategory = YES;
     cell.textLabel.textColor = titleColor ?: [UIColor labelColor];
-    cell.detailTextLabel.font = LCScaledFont(13, UIFontWeightRegular);
+    cell.detailTextLabel.font = LCScaledFont(12, UIFontWeightRegular);
     cell.detailTextLabel.adjustsFontForContentSizeCategory = YES;
     cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
     cell.detailTextLabel.numberOfLines = 2;

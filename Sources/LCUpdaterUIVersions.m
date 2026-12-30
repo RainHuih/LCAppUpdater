@@ -115,7 +115,7 @@ static BOOL LCDescriptionExceedsCollapsedLines(
         _notesLabel.numberOfLines = 3;
         _notesLabel.adjustsFontForContentSizeCategory = YES;
         _notesLabel.translatesAutoresizingMaskIntoConstraints = NO;
-        _actionButton = LCMakePillButton(LCLocalized(@"Install"), LCPillStylePrimary);
+        _actionButton = LCUpdaterMakeRoundActionButton();
         [_actionButton addTarget:self action:@selector(handleAction) forControlEvents:UIControlEventTouchUpInside];
         _expandButton = [LCUpdaterExpandedHitButton buttonWithType:UIButtonTypeSystem];
         _expandButton.translatesAutoresizingMaskIntoConstraints = NO;
@@ -300,7 +300,8 @@ static BOOL LCDescriptionExceedsCollapsedLines(
     _actionTitleShown = [title copy];
     _actionStyleShown = style;
     _actionCategoryShown = [category copy];
-    LCStylePillButton(_actionButton, title, style);
+    LCUpdaterStyleRoundActionButton(_actionButton, title, style);
+    _actionButton.accessibilityLabel = title;
 }
 - (void)prepareForReuse {
     [super prepareForReuse];
