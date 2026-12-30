@@ -5186,6 +5186,14 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
     NSString *_entriesLanguage;
     BOOL _entriesLoaded;
     BOOL _pendingEntriesReload;
+    // Read-only view of the latest published snapshot, keyed
+    // by lowercased bundle ID: real icon + version/status
+    // for rows whose app is installed/matched. Opening this
+    // page never triggers a check; no snapshot (or app not
+    // in it) falls back to name + bundle ID only.
+    LCUpdaterSnapshot *_snapshotUsed;
+    NSDictionary<NSString *, LCInstalledApp *> *_installedByBundle;
+    NSDictionary<NSString *, LCAppUpdateMatch *> *_matchByBundle;
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
@@ -5194,8 +5202,10 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
     self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
     [self.tableView registerClass:[LCUpdaterEmptyCell class]
            forCellReuseIdentifier:@"empty"];
+    [self.tableView registerClass:[LCUpdaterAppCell class]
+           forCellReuseIdentifier:@"bundleapp"];
     self.tableView.rowHeight = UITableViewAutomaticDimension;
-    self.tableView.estimatedRowHeight = 44;
+    self.tableView.estimatedRowHeight = 60;
     [[NSNotificationCenter defaultCenter] addObserver:self
         selector:@selector(reloadEntries)
             name:LCUpdaterSnapshotDidRefreshNotification object:nil];
@@ -5231,8 +5241,11 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
     // scroll, unchanged). Unchanged entries+language
     // dedupe; a real change while covered/transitioning/
     // dragging parks until viewDidAppear.
+    LCUpdaterSnapshot *snapshot =
+        [LCUpdaterService sharedService].latestSnapshot;
     if (_entriesLoaded && [entries isEqual:_entries] &&
-        [language isEqualToString:_entriesLanguage]) {
+        [language isEqualToString:_entriesLanguage] &&
+        snapshot == _snapshotUsed) {
         return;
     }
     if (_entriesLoaded && self.isViewLoaded &&
@@ -5248,6 +5261,29 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
     _entries = entries;
     _entriesLanguage = language;
     _entriesLoaded = YES;
+    _snapshotUsed = snapshot;
+    NSMutableDictionary<NSString *, LCInstalledApp *> *installedByBundle =
+        [NSMutableDictionary dictionary];
+    for (LCInstalledApp *app in snapshot.installedApps) {
+        NSString *key = app.bundleIdentifier.lowercaseString;
+        if (key.length && !installedByBundle[key]) {
+            installedByBundle[key] = app;
+        }
+    }
+    NSMutableDictionary<NSString *, LCAppUpdateMatch *> *matchByBundle =
+        [NSMutableDictionary dictionary];
+    for (NSArray<LCAppUpdateMatch *> *matches in
+         @[snapshot.updates ?: @[], snapshot.upToDate ?: @[]]) {
+        for (LCAppUpdateMatch *match in matches) {
+            NSString *key =
+                match.installed.bundleIdentifier.lowercaseString;
+            if (key.length && !matchByBundle[key]) {
+                matchByBundle[key] = match;
+            }
+        }
+    }
+    _installedByBundle = [installedByBundle copy];
+    _matchByBundle = [matchByBundle copy];
     _bundleIdentifiers = [_entries.allKeys sortedArrayUsingComparator:
         ^NSComparisonResult(NSString *a, NSString *b) {
             NSString *nameA = _entries[a][@"appName"] ?: a;
@@ -5300,21 +5336,121 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
                    actionTitle:nil];
         return empty;
     }
-    NSString *reuseIdentifier = [self bundleListCellReuseIdentifier];
-    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:reuseIdentifier];
-    if (!cell) {
-        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
-                                      reuseIdentifier:reuseIdentifier];
-    }
-    LCUpdaterStyleSettingsCell(cell);
-    LCUpdaterSetCellIconTile(cell, [self bundleListIconSymbol],
-                             [self bundleListIconColor]);
     NSString *bundleID = _bundleIdentifiers[indexPath.row];
     NSDictionary *entry = _entries[bundleID];
-    cell.textLabel.text = entry[@"appName"] ?: bundleID;
-    cell.detailTextLabel.text = bundleID;
-    cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    NSString *key = bundleID.lowercaseString;
+    LCInstalledApp *installed = _installedByBundle[key];
+    LCAppUpdateMatch *match = _matchByBundle[key];
+    if (!installed && match) {
+        installed = match.installed;
+    }
+    // Same row as Installed (real icon, version meta,
+    // Manage pill) instead of the old symbol tile + name +
+    // bundle ID, which read as an empty page (Hui
+    // 2026-12-30). Data is snapshot-only; nothing here
+    // starts a check.
+    LCUpdaterAppCell *cell = [tableView
+        dequeueReusableCellWithIdentifier:@"bundleapp"
+                              forIndexPath:indexPath];
+    cell.accessoryType = UITableViewCellAccessoryNone;
+    [cell applyInstalledListStyle:YES];
+    if (installed.icon) {
+        [cell applyIcon:installed.icon];
+    } else if (match.sourceApp.iconURL) {
+        [cell applyIconURL:match.sourceApp.iconURL];
+    } else {
+        [cell applyIcon:LCUpdaterIconTileImage(
+            [self bundleListIconSymbol],
+            [self bundleListIconColor])];
+    }
+    NSString *from = nil;
+    NSString *to = nil;
+    BOOL emphasize = NO;
+    NSString *secondary = nil;
+    if (installed && match && match.hasUpdate && !match.ignored) {
+        LCUpdaterTargetResolution *resolution =
+            LCUpdaterResolutionForMatch(match);
+        from = installed.version ?: @"?";
+        to = LCUpdaterResolutionListVersionString(
+            resolution, installed, installed.version) ?: @"?";
+        emphasize = YES;
+    } else if (installed && match) {
+        to = installed.version ?: @"?";
+        secondary = match.ignored
+            ? LCLocalized(@"Ignored")
+            : LCLocalized(@"Up to date");
+    } else if (installed) {
+        to = installed.version ?: @"?";
+        secondary = LCLocalized(@"No matching source");
+    }
+    NSString *title = entry[@"appName"]
+        ?: installed.displayName ?: bundleID;
+    [cell configureTitle:title
+             versionFrom:from
+               versionTo:to
+           emphasizeNew:emphasize
+              secondary:secondary
+                 source:bundleID
+            actionTitle:installed ? LCLocalized(@"Manage") : nil
+            actionStyle:LCPillStyleNeutral];
+    [cell setBetaBadgeVisible:
+        match.sourceApp.latestVersion.prerelease];
+    __weak typeof(self) weakSelf = self;
+    cell.actionHandler = installed ? ^{
+        [weakSelf openManageForBundleID:bundleID];
+    } : nil;
+    [cell setActionAccessibilityLabel:installed
+        ? [NSString stringWithFormat:@"%@ %@",
+              LCLocalized(@"Manage"), title] : nil];
+    cell.accessibilityLabel = title;
+    cell.accessibilityHint = installed
+        ? LCLocalized(@"Shows version history and app details")
+        : nil;
+    cell.selectionStyle = installed
+        ? UITableViewCellSelectionStyleDefault
+        : UITableViewCellSelectionStyleNone;
     return cell;
+}
+- (void)openManageForBundleID:(NSString *)bundleID {
+    NSString *key = bundleID.lowercaseString;
+    LCAppUpdateMatch *match = _matchByBundle[key];
+    LCInstalledApp *installed =
+        _installedByBundle[key] ?: match.installed;
+    if (!installed) {
+        return;
+    }
+    LCUpdaterInstalledManageViewController *page =
+        [[LCUpdaterInstalledManageViewController alloc]
+            initWithApp:installed match:match];
+    [self.navigationController pushViewController:page
+                                         animated:YES];
+}
+- (void)tableView:(UITableView *)tableView
+    didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    if (indexPath.row >= (NSInteger)_bundleIdentifiers.count) {
+        return;
+    }
+    NSString *bundleID = _bundleIdentifiers[indexPath.row];
+    NSString *key = bundleID.lowercaseString;
+    LCAppUpdateMatch *match = _matchByBundle[key];
+    LCInstalledApp *installed =
+        _installedByBundle[key] ?: match.installed;
+    if (!installed) {
+        return;
+    }
+    LCUpdaterVersionsViewController *page =
+        [[LCUpdaterVersionsViewController alloc]
+            initWithTitle:installed.displayName
+                installed:installed
+                 versions:match.allVersions ?: @[]
+                    match:match
+         bundleIdentifier:installed.bundleIdentifier
+                  iconURL:match ? match.sourceApp.iconURL : nil];
+    page.appDescription = match.sourceApp.appDescription;
+    page.appSubtitle = match.sourceApp.subtitle;
+    [self.navigationController pushViewController:page
+                                         animated:YES];
 }
 - (UISwipeActionsConfiguration *)tableView:(UITableView *)tableView
     trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath {
