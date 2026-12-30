@@ -400,18 +400,10 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
         LCLocalized(@"Opens filter and sort options"));
     _sortLayoutControl = [[LCUpdaterSortLayoutControl alloc] init];
     [self refreshFilterMenu];
+    // Prototype final: Updates header is search only. Direct
+    // IPA import moves into the search-field funnel menu
+    // (refreshFilterMenu); modal keeps its nav-bar plus.
     UIButton *addButton = nil;
-    if (nativeEmbedded) {
-        // No navigation bar in native mode (blank title row);
-        // search + filter/sort controls share the header row.
-        addButton = LCUpdaterMakeGroupedPlusButton(
-            [NSString stringWithFormat:@"%@ / %@",
-                LCLocalized(@"Download IPA from URL"),
-                LCLocalized(@"Import IPA from File")]);
-        _directDownloadButton = addButton;
-        addButton.menu = [self directImportMenu];
-        addButton.showsMenuAsPrimaryAction = YES;
-    }
     // Local temps: out-params are __autoreleasing, ivars are
     // __strong; passing &_tableView directly is an ARC error.
     UIStackView *topStack = nil;
@@ -1235,8 +1227,8 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
         return _cachedRowHeight;
     }
     CGFloat text = LCScaledFont(16, UIFontWeightRegular).lineHeight +
-        2 + LCScaledFont(12, UIFontWeightRegular).lineHeight;
-    _cachedRowHeight = ceil(MAX(68, text + 20));
+        4 + LCScaledFont(12, UIFontWeightRegular).lineHeight;
+    _cachedRowHeight = ceil(MAX(60, text + 16));
     _cachedRowHeightCategory = [category copy];
     return _cachedRowHeight;
 }
@@ -1567,9 +1559,11 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
         // suppressed for the page's lifetime). Dropped:
         // retry, bounded like the off-window path.
         NSString *shownText = [current copy];
-        LCUpdaterShowToastStyledWithOperation(
+        LCUpdaterShowToastWithAction(
             strongSelf.view, current, LCUpdaterToastStyleWarning,
-            nil, ^(BOOL shown) {
+            LCLocalized(@"Retry"), ^{
+                [weakSelf manualRefresh];
+            }, ^(BOOL shown) {
             typeof(self) page = weakSelf;
             if (!page) { return; }
             if (shown) {
@@ -1642,8 +1636,8 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
     // localized titles usually did not change — rebuilding
     // the UIMenu + button configuration was pure churn.
     NSString *signature = [NSString stringWithFormat:
-        @"%ld|%d|%lu|%lu|%lu|%lu|%@|%@|%@|%@|%@|%@|%@|%@",
-        (long)_filter, _sortByName,
+        @"%ld|%d|%ld|%lu|%lu|%lu|%lu|%@|%@|%@|%@|%@|%@|%@|%@|%@|%@|%@",
+        (long)_filter, _sortByName, (long)_layout,
         (unsigned long)_counts[0], (unsigned long)_counts[1],
         (unsigned long)_counts[2], (unsigned long)_counts[3],
         [self titleForFilter:LCUpdaterInstalledFilterAll],
@@ -1652,7 +1646,8 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
         [self titleForFilter:LCUpdaterInstalledFilterUnmatched],
         LCLocalized(@"Filter"), LCLocalized(@"Sort"),
         LCLocalized(@"Default Order"),
-        LCLocalized(@"Name A–Z")];
+        LCLocalized(@"Name A–Z"), LCLocalized(@"Layout"),
+        LCLocalized(@"List"), LCLocalized(@"Grid")];
     if (_filterMenuButton.menu && _filterMenuButton.configuration &&
         [signature isEqualToString:_lastFilterMenuSignature]) {
         return;
@@ -1720,8 +1715,41 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
                 image:nil identifier:nil
               options:UIMenuOptionsDisplayInline
              children:sortActions];
+    // Layout + direct IPA import live here now that the
+    // header is search-only (no chips/capsule, no plus).
+    NSMutableArray<UIMenuElement *> *layoutActions =
+        [NSMutableArray array];
+    for (NSInteger i = 0; i < 2; i++) {
+        LCUpdaterBrowseLayout layout =
+            i == 0 ? LCUpdaterBrowseLayoutList
+                   : LCUpdaterBrowseLayoutGrid;
+        UIAction *action = [UIAction
+            actionWithTitle:[self layoutTitle:layout]
+                      image:[UIImage systemImageNamed:
+                          layout == LCUpdaterBrowseLayoutGrid
+                              ? @"square.grid.4x3.fill"
+                              : @"list.bullet"]
+                 identifier:nil
+                    handler:^(__unused UIAction *a) {
+            [weakSelf selectLayout:layout];
+        }];
+        action.state = layout == _layout
+            ? UIMenuElementStateOn : UIMenuElementStateOff;
+        [layoutActions addObject:action];
+    }
+    UIMenu *layoutMenu = [UIMenu
+        menuWithTitle:LCLocalized(@"Layout")
+                image:nil identifier:nil
+              options:UIMenuOptionsDisplayInline
+             children:layoutActions];
+    UIMenu *importMenu = [UIMenu
+        menuWithTitle:LCLocalized(@"Import")
+                image:nil identifier:nil
+              options:UIMenuOptionsDisplayInline
+             children:[self directImportMenu].children];
     _filterMenuButton.menu = [UIMenu menuWithTitle:@""
-        children:@[filterMenu, sortMenu]];
+        children:@[filterMenu, sortMenu, layoutMenu,
+                   importMenu]];
     // Funnel icon only; blue tint when filter or sort is
     // non-default so neither is forgotten.
     BOOL filtering = _filter != LCUpdaterInstalledFilterAll ||
@@ -2096,6 +2124,7 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
     [UIView performWithoutAnimation:^{
         [_topCollapser expandAnimated:NO];
         [self refreshControlMenus];
+        [self refreshFilterMenu];
         [_collectionView.collectionViewLayout
             invalidateLayout];
         // Keep per-surface signatures (see
@@ -2566,7 +2595,7 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
     UILabel *titleLabel = [[UILabel alloc] init];
     titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
     titleLabel.text = title;
-    titleLabel.font = LCScaledFont(15, UIFontWeightBold);
+    titleLabel.font = LCScaledFont(16, UIFontWeightBold);
     titleLabel.textColor = LCUpdaterInkColor();
     titleLabel.adjustsFontForContentSizeCategory = YES;
     titleLabel.accessibilityTraits =
@@ -2576,13 +2605,13 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
     [NSLayoutConstraint activateConstraints:@[
         [kickerLabel.leadingAnchor
             constraintEqualToAnchor:header.leadingAnchor
-                           constant:18],
+                           constant:16],
         [kickerLabel.topAnchor
             constraintEqualToAnchor:header.topAnchor
                            constant:8],
         [titleLabel.leadingAnchor
             constraintEqualToAnchor:header.leadingAnchor
-                           constant:18],
+                           constant:16],
         [titleLabel.topAnchor
             constraintEqualToAnchor:kickerLabel.bottomAnchor
                            constant:2],
@@ -3089,7 +3118,7 @@ void LCUpdaterStyleManageCell(UITableViewCell *cell,
     // Shared style first: it would otherwise clobber the
     // 13pt detail font below back to 12pt.
     LCUpdaterStyleSettingsCell(cell);
-    cell.textLabel.font = LCScaledFont(14.5, UIFontWeightRegular);
+    cell.textLabel.font = LCScaledFont(14, UIFontWeightRegular);
     cell.textLabel.adjustsFontForContentSizeCategory = YES;
     cell.textLabel.textColor = titleColor ?: [UIColor labelColor];
     cell.detailTextLabel.font = LCScaledFont(12, UIFontWeightRegular);

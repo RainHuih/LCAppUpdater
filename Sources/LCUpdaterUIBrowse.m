@@ -1393,6 +1393,7 @@ static NSUInteger LCUpdaterBrowseKeysHash(
         [_topCollapser expandAnimated:NO];
         [self updateGridItemSize];
         [self refreshControlMenus];
+        [self refreshSourceMenu];
         [self rebuildSourceMenu];
         // Invalidate + full reload BEFORE the swap is visible:
         // identical-keys fast path only reloads visible items and
@@ -1578,9 +1579,11 @@ static NSUInteger LCUpdaterBrowseKeysHash(
         // suppressed for the page's lifetime). Dropped:
         // retry, bounded like the off-window path.
         NSString *shownText = [current copy];
-        LCUpdaterShowToastStyledWithOperation(
+        LCUpdaterShowToastWithAction(
             strongSelf.view, current, LCUpdaterToastStyleWarning,
-            nil, ^(BOOL shown) {
+            LCLocalized(@"Retry"), ^{
+                [weakSelf manualRefresh];
+            }, ^(BOOL shown) {
             typeof(self) page = weakSelf;
             if (!page) { return; }
             if (shown) {
@@ -2541,12 +2544,14 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     // need a rebuild; anything that alters the rendered
     // menu or button is in the signature.
     NSMutableString *signature = [NSMutableString stringWithFormat:
-        @"%@\n%ld\n%@\n%@\n%@\n%@\n%@\n%@", selectedKey,
-        (long)_sort, LCLocalized(@"All"),
+        @"%@\n%ld\n%ld\n%@\n%@\n%@\n%@\n%@\n%@\n%@\n%@\n%@", selectedKey,
+        (long)_sort, (long)_layout, LCLocalized(@"All"),
         LCLocalized(@"Sources"), LCLocalized(@"Sort"),
         [self sortTitle:LCUpdaterBrowseSortDefault],
         [self sortTitle:LCUpdaterBrowseSortRecent],
-        [self sortTitle:LCUpdaterBrowseSortName]];
+        [self sortTitle:LCUpdaterBrowseSortName],
+        LCLocalized(@"Layout"), LCLocalized(@"List"),
+        LCLocalized(@"Grid")];
     for (NSDictionary<NSString *, id> *item in _sourceMenuItems) {
         [signature appendFormat:@"\n%@\t%@\t%lu",
             item[@"key"] ?: @"", item[@"title"] ?: @"",
@@ -2618,8 +2623,33 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
                 image:nil identifier:nil
               options:UIMenuOptionsDisplayInline
              children:sortActions];
+    NSMutableArray<UIMenuElement *> *layoutActions =
+        [NSMutableArray array];
+    for (NSInteger i = 0; i < 2; i++) {
+        LCUpdaterBrowseLayout layout =
+            i == 0 ? LCUpdaterBrowseLayoutList
+                   : LCUpdaterBrowseLayoutGrid;
+        UIAction *action = [UIAction
+            actionWithTitle:[self layoutTitle:layout]
+                      image:[UIImage systemImageNamed:
+                          layout == LCUpdaterBrowseLayoutGrid
+                              ? @"square.grid.4x3.fill"
+                              : @"list.bullet"]
+                 identifier:nil
+                    handler:^(__unused UIAction *a) {
+            [weakSelf selectLayout:layout];
+        }];
+        action.state = layout == _layout
+            ? UIMenuElementStateOn : UIMenuElementStateOff;
+        [layoutActions addObject:action];
+    }
+    UIMenu *layoutMenu = [UIMenu
+        menuWithTitle:LCLocalized(@"Layout")
+                image:nil identifier:nil
+              options:UIMenuOptionsDisplayInline
+             children:layoutActions];
     _sourceMenuButton.menu = [UIMenu menuWithTitle:@""
-        children:@[sourceMenu, sortMenu]];
+        children:@[sourceMenu, sortMenu, layoutMenu]];
     // Funnel icon only: blue tint when a source filter or
     // a non-default sort is active so neither is forgotten.
     BOOL filtering = selectedKey.length > 0 ||
@@ -3871,8 +3901,8 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
         return _cachedRowHeight;
     }
     CGFloat text = LCScaledFont(16, UIFontWeightSemibold).lineHeight +
-        2 + LCScaledFont(12, UIFontWeightRegular).lineHeight;
-    _cachedRowHeight = ceil(MAX(64, text + 20));
+        4 + LCScaledFont(12, UIFontWeightRegular).lineHeight;
+    _cachedRowHeight = ceil(MAX(60, text + 16));
     _cachedRowHeightCategory = [category copy];
     return _cachedRowHeight;
 }
@@ -4963,10 +4993,16 @@ LCUpdaterDetectSourcesInText(NSString *text) {
         result[@"truncated"].unsignedIntegerValue;
     if (added > 0 && failed == 0) {
         LCUpdaterNotifyHaptic(YES);
+        id<LCUpdaterPageContainer> tabs = self.hostTabs;
+        UIView *toastHost = self.presentingViewController.view
+            ?: self.view;
         [self dismissViewControllerAnimated:YES completion:^{
-            LCUpdaterShowToastGlobal(
-                LCLocalized(@"Source added"),
-                LCUpdaterToastStyleSuccess);
+            LCUpdaterShowToastWithAction(
+                toastHost, LCLocalized(@"Source added"),
+                LCUpdaterToastStyleSuccess,
+                LCLocalized(@"Open"), ^{
+                    LCUpdaterOpenSourceManagement(tabs);
+                }, nil);
             LCUpdaterRefreshAfterSourceChange();
         }];
         return;

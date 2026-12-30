@@ -346,8 +346,8 @@ NSAttributedString *LCUpdaterConfirmNotesText(NSString *rawNotes);
     [NSLayoutConstraint activateConstraints:@[
         [icon.leadingAnchor constraintEqualToAnchor:header.leadingAnchor],
         [icon.centerYAnchor constraintEqualToAnchor:header.centerYAnchor],
-        [icon.widthAnchor constraintEqualToConstant:43],
-        [icon.heightAnchor constraintEqualToConstant:43],
+        [icon.widthAnchor constraintEqualToConstant:44],
+        [icon.heightAnchor constraintEqualToConstant:44],
         [icon.topAnchor constraintGreaterThanOrEqualToAnchor:header.topAnchor],
         [icon.bottomAnchor constraintLessThanOrEqualToAnchor:header.bottomAnchor],
         [titleStack.leadingAnchor constraintEqualToAnchor:icon.trailingAnchor constant:12],

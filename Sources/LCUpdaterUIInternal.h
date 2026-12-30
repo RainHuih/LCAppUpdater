@@ -80,9 +80,10 @@ UIView * _Nullable LCUpdaterSectionHeaderView(NSString * _Nullable title);
 /// v3 search field: h40 r16 surface fill (embedded bars
 /// get the height; nav search keeps system height).
 void LCUpdaterStyleSearchBar(UISearchBar *bar);
-/// v3 round main action 34: icon-only, verb in
+/// v3 round main action 36 (secondary 32): icon-only, verb in
 /// accessibilityLabel. Symbol/colors from title+style.
 UIButton *LCUpdaterMakeRoundActionButton(void);
+UIButton *LCUpdaterMakeRoundActionButtonWithSize(CGFloat size);
 void LCUpdaterStyleRoundActionButton(UIButton *button,
                                      NSString *title,
                                      LCPillStyle style);
@@ -917,6 +918,9 @@ typedef NS_ENUM(NSInteger, LCUpdaterToastStyle) {
 /// toast API calls made from inside it defer to the next
 /// main-queue turn instead of re-entering mid-fire.
 typedef void (^LCUpdaterToastOutcome)(BOOL shown);
+/// Toast action (Open/Retry): purple text button at the
+/// pill's trailing end, single line, tap runs + dismisses.
+typedef void (^LCUpdaterToastAction)(void);
 void LCUpdaterShowToast(UIView * _Nonnull hostView, NSString * _Nonnull text);
 void LCUpdaterShowToastStyled(UIView * _Nonnull hostView,
                               NSString * _Nonnull text,
@@ -932,6 +936,12 @@ void LCUpdaterShowToastStyledWithOperation(
     UIView * _Nonnull hostView, NSString * _Nonnull text,
     LCUpdaterToastStyle style,
     NSString * _Nullable operationID,
+    LCUpdaterToastOutcome _Nullable outcome);
+void LCUpdaterShowToastWithAction(
+    UIView * _Nonnull hostView, NSString * _Nonnull text,
+    LCUpdaterToastStyle style,
+    NSString * _Nullable actionTitle,
+    LCUpdaterToastAction _Nullable action,
     LCUpdaterToastOutcome _Nullable outcome);
 void LCUpdaterShowToastOnControllerWithOperation(
     UIViewController * _Nonnull controller,

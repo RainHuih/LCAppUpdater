@@ -141,8 +141,8 @@ static UISwitch *LCUpdaterReuseSwitch(UITableViewCell *cell, BOOL on,
 /// automatic sizing (few rows, multi-line detail).
 static CGFloat LCUpdaterFixedAppRowHeight(void) {
     CGFloat text = LCScaledFont(16, UIFontWeightSemibold).lineHeight +
-        2 + LCScaledFont(12, UIFontWeightRegular).lineHeight;
-    return ceil(MAX(64, text + 20));
+        4 + LCScaledFont(12, UIFontWeightRegular).lineHeight;
+    return ceil(MAX(60, text + 16));
 }
 
 @interface LCUpdaterSourcesViewController : UITableViewController

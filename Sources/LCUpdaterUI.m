@@ -2405,7 +2405,7 @@ void LCUpdaterSetCellIconTile(UITableViewCell *cell,
         tile.clipsToBounds = YES;
         [cell.contentView addSubview:tile];
         [NSLayoutConstraint activateConstraints:@[
-            [tile.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:18],
+            [tile.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:16],
             [tile.centerYAnchor constraintEqualToAnchor:cell.contentView.centerYAnchor],
             [tile.widthAnchor constraintEqualToConstant:28],
             [tile.heightAnchor constraintEqualToConstant:28],
@@ -2452,7 +2452,7 @@ void LCUpdaterStyleSettingsCell(UITableViewCell *cell) {
     cell.contentView.layoutMargins = margins;
     margins.right = cell.layoutMargins.right;
     cell.layoutMargins = margins;
-    cell.textLabel.font = LCScaledFont(14.5, UIFontWeightRegular);
+    cell.textLabel.font = LCScaledFont(14, UIFontWeightRegular);
     cell.textLabel.adjustsFontForContentSizeCategory = YES;
     cell.detailTextLabel.font = LCScaledFont(12, UIFontWeightRegular);
     cell.detailTextLabel.adjustsFontForContentSizeCategory = YES;
@@ -2845,13 +2845,27 @@ void LCUpdaterInstallAppListTopStack(
         LCUpdaterTopBarCollapser **outCollapser) {
     NSMutableArray<UIView *> *topRows = [NSMutableArray array];
     UIStackView *searchRow = nil;
+    // Prototype final: no filter chips / control capsule beside
+    // search. Filter, sort and layout stay reachable from the
+    // funnel inside the search field (rightView, hidden while
+    // editing so the clear button owns that spot); the layout
+    // toggle is a submenu of that same menu. sortLayoutControl
+    // is retained by the caller for its handler/state only.
+    (void)sortLayoutControl;
+    if (menuButton) {
+        menuButton.frame = CGRectMake(0, 0, 36, 32);
+        searchBar.searchTextField.rightView = menuButton;
+        searchBar.searchTextField.rightViewMode =
+            UITextFieldViewModeUnlessEditing;
+    }
     if (nativeEmbedded) {
-        // Search + Add in the header area; navigation bar is
-        // hidden in native mode, so "+" must live here.
+        // Search (+ Add on Discover) in the header area;
+        // navigation bar is hidden in native mode.
+        NSMutableArray<UIView *> *rowViews =
+            [NSMutableArray arrayWithObject:searchBar];
+        if (addButton) { [rowViews addObject:addButton]; }
         searchRow = [[UIStackView alloc]
-            initWithArrangedSubviews:@[searchBar,
-                LCUpdaterGroupedIconCapsule(@[menuButton,
-                    sortLayoutControl, addButton])]];
+            initWithArrangedSubviews:rowViews];
         searchRow.axis = UILayoutConstraintAxisHorizontal;
         searchRow.alignment = UIStackViewAlignmentCenter;
         searchRow.spacing = 8;
@@ -2868,19 +2882,9 @@ void LCUpdaterInstallAppListTopStack(
         [searchRow.heightAnchor constraintEqualToConstant:52].active = YES;
         [topRows addObject:searchRow];
     } else {
-        UIStackView *controlsRow = [[UIStackView alloc]
-            initWithArrangedSubviews:@[LCUpdaterFlexibleSpacer(),
-                LCUpdaterGroupedIconCapsule(@[menuButton,
-                    sortLayoutControl])]];
-        controlsRow.axis = UILayoutConstraintAxisHorizontal;
-        controlsRow.alignment = UIStackViewAlignmentCenter;
-        controlsRow.spacing = controlsRowSpacing;
-        controlsRow.directionalLayoutMargins =
-            NSDirectionalEdgeInsetsMake(0, 16, 0, 16);
-        controlsRow.layoutMarginsRelativeArrangement = YES;
-        controlsRow.translatesAutoresizingMaskIntoConstraints = NO;
-        [controlsRow.heightAnchor constraintEqualToConstant:36].active = YES;
-        [topRows addObject:controlsRow];
+        // Modal: search lives in the nav bar, funnel inside it;
+        // no separate controls row (prototype final).
+        (void)controlsRowSpacing;
     }
     [topRows addObject:headerContainer];
     if (extraRow) {
@@ -3920,17 +3924,19 @@ UIButton *LCUpdaterMakeGroupedPlusButton(NSString *label) {
     button.translatesAutoresizingMaskIntoConstraints = NO;
     UIButtonConfiguration *config =
         [UIButtonConfiguration plainButtonConfiguration];
-    config.background.backgroundColor = [UIColor clearColor];
-    config.baseForegroundColor = [UIColor labelColor];
+    // Prototype final: ink round button 36, white plus.
+    config.background.backgroundColor = LCUpdaterInkColor();
+    config.background.cornerRadius = 18;
+    config.baseForegroundColor = [UIColor whiteColor];
     config.image = [UIImage systemImageNamed:@"plus"
         withConfiguration:[UIImageSymbolConfiguration
-            configurationWithPointSize:14
+            configurationWithPointSize:15
                                 weight:UIImageSymbolWeightSemibold]];
     config.contentInsets = NSDirectionalEdgeInsetsMake(0, 0, 0, 0);
     button.configuration = config;
     button.accessibilityLabel = label;
     [button.widthAnchor constraintEqualToConstant:36].active = YES;
-    [button.heightAnchor constraintEqualToConstant:32].active = YES;
+    [button.heightAnchor constraintEqualToConstant:36].active = YES;
     return button;
 }
 
@@ -4316,8 +4322,8 @@ const CGFloat kActionPillHeight = 30.0;
 const CGFloat kActionPillRadius = 15.0;
 const CGFloat kCurrentBadgeWidth = 40.0;
 const CGFloat kCurrentBadgeHeight = 20.0;
-const CGFloat kAppIconSize = 43.0;
-const CGFloat kCellMargin = 18.0;
+const CGFloat kAppIconSize = 44.0;
+const CGFloat kCellMargin = 16.0;
 const CGFloat kCellPaddingY = 8.0;
 // 1.5.0: tighter vertical padding for app rows (LCUpdaterAppCell only);
 // other cells keep kCellPaddingY.
@@ -5335,7 +5341,7 @@ UIView *LCUpdaterSectionHeaderView(NSString *title) {
     UILabel *label = [[UILabel alloc] init];
     label.translatesAutoresizingMaskIntoConstraints = NO;
     label.text = title;
-    label.font = LCScaledFont(15, UIFontWeightBold);
+    label.font = LCScaledFont(16, UIFontWeightBold);
     label.textColor = LCUpdaterInkColor();
     label.adjustsFontForContentSizeCategory = YES;
     label.accessibilityTraits = UIAccessibilityTraitHeader;
@@ -5343,10 +5349,10 @@ UIView *LCUpdaterSectionHeaderView(NSString *title) {
     [NSLayoutConstraint activateConstraints:@[
         [label.leadingAnchor
             constraintEqualToAnchor:header.leadingAnchor
-                           constant:18],
+                           constant:16],
         [label.trailingAnchor
             constraintLessThanOrEqualToAnchor:
-                header.trailingAnchor constant:-18],
+                header.trailingAnchor constant:-16],
         [label.bottomAnchor
             constraintEqualToAnchor:header.bottomAnchor
                            constant:-8],
@@ -5357,11 +5363,19 @@ UIView *LCUpdaterSectionHeaderView(NSString *title) {
 void LCUpdaterStyleSearchBar(UISearchBar *bar) {
     bar.searchBarStyle = UISearchBarStyleMinimal;
     UITextField *field = bar.searchTextField;
-    field.backgroundColor = LCUpdaterSurfaceColor();
+    // Prototype search fill #EFede8 (dark: surface #1C1C1E).
+    field.backgroundColor = [UIColor colorWithDynamicProvider:
+        ^UIColor *(UITraitCollection *traits) {
+            return traits.userInterfaceStyle ==
+                    UIUserInterfaceStyleDark
+                ? LCUpdaterSurfaceColor()
+                : [UIColor colorWithRed:0.937 green:0.929
+                                   blue:0.910 alpha:1];
+        }];
     field.layer.cornerRadius = 16;
     field.layer.cornerCurve = kCACornerCurveContinuous;
     field.clipsToBounds = YES;
-    field.font = LCScaledFont(14.5, UIFontWeightRegular);
+    field.font = LCScaledFont(16, UIFontWeightRegular);
     field.adjustsFontForContentSizeCategory = YES;
 }
 
@@ -5428,14 +5442,17 @@ void LCActivateFixedSize(UIView *view, CGFloat width, CGFloat height) {
 }
 
 UIButton *LCUpdaterMakeRoundActionButton(void) {
+    return LCUpdaterMakeRoundActionButtonWithSize(36);
+}
+UIButton *LCUpdaterMakeRoundActionButtonWithSize(CGFloat size) {
     UIButton *button = [LCUpdaterActionButton
         buttonWithType:UIButtonTypeCustom];
     button.translatesAutoresizingMaskIntoConstraints = NO;
-    button.layer.cornerRadius = 17;
+    button.layer.cornerRadius = size / 2;
     button.layer.cornerCurve = kCACornerCurveContinuous;
     button.clipsToBounds = YES;
-    [button.widthAnchor constraintEqualToConstant:34].active = YES;
-    [button.heightAnchor constraintEqualToConstant:34].active = YES;
+    [button.widthAnchor constraintEqualToConstant:size].active = YES;
+    [button.heightAnchor constraintEqualToConstant:size].active = YES;
     return button;
 }
 
@@ -5466,7 +5483,7 @@ void LCUpdaterStyleRoundActionButton(UIButton *button,
     LCUpdaterPillColors(style, &background, &foreground);
     button.backgroundColor = background;
     button.tintColor = foreground;
-    button.layer.cornerRadius = 17;
+    // Radius owned by the maker (36 main / 32 secondary).
 }
 
 UIButton *LCMakeSizedPill(NSString *title, LCPillStyle style, CGFloat width, CGFloat height, CGFloat radius) {
@@ -12940,6 +12957,8 @@ static NSString *LCUpdaterCurrentToastText;
 /// Operation the showing toast is bound to (Progress
 /// pairing); nil for unbound toasts.
 static NSString *LCUpdaterCurrentToastOperation;
+static NSString *LCUpdaterCurrentToastActionTitle;
+static LCUpdaterToastAction LCUpdaterCurrentToastAction;
 static NSUInteger LCUpdaterToastGeneration;
 // In-flight (blocked-host retry) toast: not on screen yet,
 // so Current* are still nil; tracked separately so dedupe
@@ -12948,6 +12967,8 @@ static NSUInteger LCUpdaterToastGeneration;
 static NSString *LCUpdaterPendingToastText;
 static LCUpdaterToastStyle LCUpdaterPendingToastStyle;
 static NSString *LCUpdaterPendingToastOperation;
+static NSString *LCUpdaterPendingToastActionTitle;
+static LCUpdaterToastAction LCUpdaterPendingToastAction;
 static NSMutableArray<LCUpdaterToastOutcome> *LCUpdaterPendingToastOutcomes;
 /// TTL deadline of the pending toast: blocked-host retries
 /// must not outlive it and surface stale.
@@ -12965,6 +12986,8 @@ static void LCUpdaterFinishCurrentToast(void);
 static NSString *LCUpdaterToastDisplayText(NSString *text);
 static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
                                       LCUpdaterToastStyle style,
+                                      NSString *actionTitle,
+                                      LCUpdaterToastAction action,
                                       NSUInteger attempt,
                                       NSUInteger generation);
 /// YES while an outcome callback is running. Outcomes fire
@@ -13383,6 +13406,8 @@ static void LCUpdaterToastAdvanceQueue(void) {
     LCUpdaterPendingToastStyle =
         (LCUpdaterToastStyle)[next[@"style"] integerValue];
     LCUpdaterPendingToastOperation = next[@"operation"];
+    LCUpdaterPendingToastActionTitle = next[@"actionTitle"];
+    LCUpdaterPendingToastAction = next[@"action"];
     LCUpdaterPendingToastOutcomes = next[@"outcomes"];
     LCUpdaterPendingToastDeadline =
         [next[@"enqueuedAt"] doubleValue] +
@@ -13391,6 +13416,8 @@ static void LCUpdaterToastAdvanceQueue(void) {
     LCUpdaterWeakViewHolder *hostHolder = next[@"host"];
     LCUpdaterShowToastAttempt(hostHolder.view, next[@"text"],
                               LCUpdaterPendingToastStyle,
+                              LCUpdaterPendingToastActionTitle,
+                              LCUpdaterPendingToastAction,
                               0, generation);
 }
 
@@ -13610,6 +13637,8 @@ static BOOL LCUpdaterToastPurgeQueuedProgress(NSString *operationID) {
         LCUpdaterPendingToastGeneration++;
         LCUpdaterPendingToastText = nil;
         LCUpdaterPendingToastOperation = nil;
+        LCUpdaterPendingToastActionTitle = nil;
+        LCUpdaterPendingToastAction = nil;
         [purgedOutcomes addObjectsFromArray:
             LCUpdaterPendingToastOutcomes ?: @[]];
         LCUpdaterPendingToastOutcomes = nil;
@@ -13671,6 +13700,15 @@ void LCUpdaterShowToastStyledWithOperation(
         UIView *hostView, NSString *text,
         LCUpdaterToastStyle style, NSString *operationID,
         LCUpdaterToastOutcome outcome) {
+    LCUpdaterShowToastWithAction(hostView, text, style,
+                                 nil, nil, outcome);
+}
+void LCUpdaterShowToastWithAction(
+        UIView *hostView, NSString *text,
+        LCUpdaterToastStyle style, NSString *actionTitle,
+        LCUpdaterToastAction action,
+        LCUpdaterToastOutcome outcome) {
+    NSString *operationID = nil;
     if (!hostView || !text.length) {
         if (outcome) {
             dispatch_async(dispatch_get_main_queue(), ^{
@@ -13684,8 +13722,9 @@ void LCUpdaterShowToastStyledWithOperation(
         dispatch_async(dispatch_get_main_queue(), ^{
             UIView *strongHost = weakHost;
             if (strongHost) {
-                LCUpdaterShowToastStyledWithOperation(
-                    strongHost, text, style, operationID, outcome);
+                LCUpdaterShowToastWithAction(
+                    strongHost, text, style, actionTitle,
+                    action, outcome);
             } else if (outcome) {
                 LCUpdaterToastFireOutcome(outcome, NO);
             }
@@ -13699,8 +13738,9 @@ void LCUpdaterShowToastStyledWithOperation(
         dispatch_async(dispatch_get_main_queue(), ^{
             UIView *strongHost = weakHost;
             if (strongHost) {
-                LCUpdaterShowToastStyledWithOperation(
-                    strongHost, text, style, operationID, outcome);
+                LCUpdaterShowToastWithAction(
+                    strongHost, text, style, actionTitle,
+                    action, outcome);
             } else if (outcome) {
                 LCUpdaterToastFireOutcome(outcome, NO);
             }
@@ -13779,7 +13819,9 @@ void LCUpdaterShowToastStyledWithOperation(
                  LCUpdaterCurrentToastText ?: @"")]) &&
         style == LCUpdaterCurrentToastStyle &&
         LCUpdaterToastSameOperation(LCUpdaterCurrentToastOperation,
-                                    operationID);
+                                    operationID) &&
+        LCUpdaterToastSameOperation(
+            LCUpdaterCurrentToastActionTitle, actionTitle);
     BOOL dedupePending = !dedupeCurrent &&
         ([text isEqualToString:LCUpdaterPendingToastText] ||
          [displayText isEqualToString:
@@ -13787,7 +13829,9 @@ void LCUpdaterShowToastStyledWithOperation(
                  LCUpdaterPendingToastText ?: @"")]) &&
         style == LCUpdaterPendingToastStyle &&
         LCUpdaterToastSameOperation(LCUpdaterPendingToastOperation,
-                                    operationID);
+                                    operationID) &&
+        LCUpdaterToastSameOperation(
+            LCUpdaterPendingToastActionTitle, actionTitle);
     NSMutableDictionary *dedupeQueued = nil;
     if (!dedupeCurrent && !dedupePending) {
         for (NSMutableDictionary *queued in LCUpdaterToastQueue) {
@@ -13798,7 +13842,9 @@ void LCUpdaterShowToastStyledWithOperation(
                 style == (LCUpdaterToastStyle)
                     [queued[@"style"] integerValue] &&
                 LCUpdaterToastSameOperation(queued[@"operation"],
-                                            operationID)) {
+                                            operationID) &&
+                LCUpdaterToastSameOperation(
+                    queued[@"actionTitle"], actionTitle)) {
                 dedupeQueued = queued;
                 break;
             }
@@ -13906,6 +13952,10 @@ void LCUpdaterShowToastStyledWithOperation(
         @"style": @(style), @"enqueuedAt": @(now),
         @"outcomes": outcomes} mutableCopy];
     if (operationID) { entry[@"operation"] = operationID; }
+    if (actionTitle.length && action) {
+        entry[@"actionTitle"] = actionTitle;
+        entry[@"action"] = [action copy];
+    }
     if (purgedPendingProgress) {
         // The purge freed the showing slot: this result is
         // next, not behind older queued toasts (it used to
@@ -14105,12 +14155,16 @@ static void LCUpdaterFinishCurrentToast(void) {
     LCUpdaterCurrentToastSheetView = nil;
     LCUpdaterCurrentToastText = nil;
     LCUpdaterCurrentToastOperation = nil;
+    LCUpdaterCurrentToastActionTitle = nil;
+    LCUpdaterCurrentToastAction = nil;
     LCUpdaterToastShowing = NO;
     // The queue advances at fade-out start, so the fading
     // toast overlaps the next one: it must not intercept
     // taps meant for the new toast (or the page under it).
     toast.userInteractionEnabled = NO;
-    [UIView animateWithDuration:0.15 animations:^{
+    [UIView animateWithDuration:
+        UIAccessibilityIsReduceMotionEnabled() ? 0 : 0.15
+        animations:^{
         toast.alpha = 0;
     } completion:^(__unused BOOL done) {
         [toast removeFromSuperview];
@@ -14141,6 +14195,8 @@ static void LCUpdaterToastScheduleExpiry(NSUInteger generation,
 }
 static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
                                       LCUpdaterToastStyle style,
+                                      NSString *actionTitle,
+                                      LCUpdaterToastAction action,
                                       NSUInteger attempt,
                                       NSUInteger generation) {
     if (generation != LCUpdaterPendingToastGeneration) {
@@ -14153,6 +14209,8 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
         LCLogWarn(@"Toast dropped (blocked past TTL): %@", text);
         LCUpdaterPendingToastText = nil;
         LCUpdaterPendingToastOperation = nil;
+        LCUpdaterPendingToastActionTitle = nil;
+        LCUpdaterPendingToastAction = nil;
         NSMutableArray<LCUpdaterToastOutcome> *dropped =
             LCUpdaterPendingToastOutcomes;
         LCUpdaterPendingToastOutcomes = nil;
@@ -14177,6 +14235,8 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
             LCLogWarn(@"Toast dropped (host gone): %@", text);
             LCUpdaterPendingToastText = nil;
             LCUpdaterPendingToastOperation = nil;
+            LCUpdaterPendingToastActionTitle = nil;
+            LCUpdaterPendingToastAction = nil;
             NSMutableArray<LCUpdaterToastOutcome> *dropped =
                 LCUpdaterPendingToastOutcomes;
             LCUpdaterPendingToastOutcomes = nil;
@@ -14204,12 +14264,15 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
                                          (int64_t)(delay * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{
                 LCUpdaterShowToastAttempt(weakHost, text, style,
+                                          actionTitle, action,
                                           attempt + 1, generation);
             });
         } else {
             LCLogWarn(@"Toast dropped (host blocked): %@", text);
             LCUpdaterPendingToastText = nil;
             LCUpdaterPendingToastOperation = nil;
+            LCUpdaterPendingToastActionTitle = nil;
+            LCUpdaterPendingToastAction = nil;
             NSMutableArray<LCUpdaterToastOutcome> *dropped =
                 LCUpdaterPendingToastOutcomes;
             LCUpdaterPendingToastOutcomes = nil;
@@ -14253,7 +14316,14 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
         LCUpdaterToastDisplayText(text), 96, 96, @"…", NULL);
     config.titleLineBreakMode = NSLineBreakByTruncatingMiddle; // single line, keep extension
     // Smaller pill (Hui 2026-12-26: too conspicuous).
-    config.contentInsets = NSDirectionalEdgeInsetsMake(7, 12, 7, 12);
+    CGFloat actionWidth = 0;
+    if (actionTitle.length && action) {
+        actionWidth = ceil([actionTitle
+            sizeWithAttributes:@{NSFontAttributeName:
+                LCScaledFont(13, UIFontWeightSemibold)}].width) + 16;
+    }
+    config.contentInsets = NSDirectionalEdgeInsetsMake(
+        8, 12, 8, 12 + actionWidth);
     // Opaque dark capsule, white text, style shown by the
     // icon tint only. The old translucent tinted
     // wash let underlying text bleed through (Hui
@@ -14289,18 +14359,18 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
     toast.titleLabel.numberOfLines = 1;
     toast.titleLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
     toast.titleLabel.adjustsFontSizeToFitWidth = NO;
-    CGFloat toastMaxWidth = MIN(300.0,
-        CGRectGetWidth(hostView.bounds) > 48
-            ? CGRectGetWidth(hostView.bounds) - 48 : 300.0);
+    CGFloat toastMaxWidth = MIN(actionWidth ? 344.0 : 300.0,
+        CGRectGetWidth(hostView.bounds) > 32
+            ? CGRectGetWidth(hostView.bounds) - 32 : 300.0);
     toast.titleLabel.preferredMaxLayoutWidth =
-        toastMaxWidth - 24 - 15 - 6;
+        toastMaxWidth - 24 - 15 - 6 - actionWidth;
     toast.backgroundColor = [UIColor colorWithDynamicProvider:
         ^UIColor *(UITraitCollection *traits) {
             return traits.userInterfaceStyle == UIUserInterfaceStyleDark
                 ? [UIColor colorWithWhite:0.22 alpha:1]
                 : [UIColor colorWithWhite:0.12 alpha:1];
         }];
-    toast.layer.cornerRadius = 13;
+    toast.layer.cornerRadius = 16;
     toast.layer.cornerCurve = kCACornerCurveContinuous;
     // No colored border: the icon carries the style color.
     // Hairline only, so the dark pill still separates from
@@ -14328,6 +14398,36 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
     [toast addAction:[UIAction actionWithHandler:^(__unused UIAction *a) {
         finish();
     }] forControlEvents:UIControlEventTouchUpInside];
+    if (actionWidth > 0) {
+        UIButton *actionButton =
+            [UIButton buttonWithType:UIButtonTypeSystem];
+        actionButton.translatesAutoresizingMaskIntoConstraints = NO;
+        [actionButton setTitle:actionTitle
+                      forState:UIControlStateNormal];
+        [actionButton setTitleColor:LCUpdaterAccentColor()
+                           forState:UIControlStateNormal];
+        actionButton.titleLabel.font =
+            LCScaledFont(13, UIFontWeightSemibold);
+        actionButton.accessibilityLabel = actionTitle;
+        LCUpdaterToastAction toastAction = [action copy];
+        [actionButton addAction:[UIAction
+            actionWithHandler:^(__unused UIAction *a) {
+                finish();
+                if (toastAction) { toastAction(); }
+            }] forControlEvents:UIControlEventTouchUpInside];
+        [toast addSubview:actionButton];
+        [NSLayoutConstraint activateConstraints:@[
+            [actionButton.trailingAnchor
+                constraintEqualToAnchor:toast.trailingAnchor
+                               constant:-4],
+            [actionButton.centerYAnchor
+                constraintEqualToAnchor:toast.centerYAnchor],
+            [actionButton.widthAnchor
+                constraintEqualToConstant:actionWidth],
+            [actionButton.heightAnchor
+                constraintGreaterThanOrEqualToConstant:32],
+        ]];
+    }
     toast.alpha = 0;
     // Invisible during fade-in: must not intercept (or be
     // dismissed by) a tap aimed at the page underneath.
@@ -14339,6 +14439,10 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
     LCUpdaterCurrentToastText = text;
     LCUpdaterCurrentToastOperation = LCUpdaterPendingToastOperation;
     LCUpdaterPendingToastOperation = nil;
+    LCUpdaterCurrentToastActionTitle = actionTitle;
+    LCUpdaterCurrentToastAction = action;
+    LCUpdaterPendingToastActionTitle = nil;
+    LCUpdaterPendingToastAction = nil;
     // Outcomes fire at the end, once generation/constraints/
     // deadline are settled (a callback re-entering here used
     // to race all three).
@@ -14385,7 +14489,9 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
                                     constant:16];
     topConstraint.priority = 999;
     topConstraint.active = YES;
-    [UIView animateWithDuration:0.18 animations:^{ toast.alpha = 1; }
+    [UIView animateWithDuration:
+        UIAccessibilityIsReduceMotionEnabled() ? 0 : 0.18
+        animations:^{ toast.alpha = 1; }
         completion:^(__unused BOOL done) {
             if (LCUpdaterCurrentToast == toast) {
                 toast.userInteractionEnabled = YES;
@@ -14425,8 +14531,11 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
             LCUpdaterToastStyleProgress
         ? 90.0
         : style == LCUpdaterToastStyleWarning
-        ? MIN(7.0, 3.5 + text.length / 24.0)
+        ? MIN(8.0, 3.5 + text.length / 24.0)
         : MIN(4.0, 2.2 + text.length / 40.0);
+    if (actionWidth > 0) {
+        toastDuration = MAX(toastDuration, 6.0);
+    }
     LCUpdaterCurrentToastDeadline =
         NSDate.timeIntervalSinceReferenceDate + toastDuration;
     LCUpdaterToastScheduleExpiry(toastGeneration, toastDuration);

@@ -375,7 +375,7 @@ static void LCUpdaterSetLabelColor(UILabel *label, UIColor *color) {
         self.selectionStyle = UITableViewCellSelectionStyleDefault;
         self.backgroundColor = LCUpdaterSurfaceColor();
         _titleLabel = [[UILabel alloc] init];
-        _titleLabel.font = LCScaledFont(14.5, UIFontWeightSemibold);
+        _titleLabel.font = LCScaledFont(16, UIFontWeightSemibold);
         _titleLabel.textColor = [UIColor labelColor];
         _titleLabel.numberOfLines = 1;
         _titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
@@ -2427,8 +2427,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
         plus.showsMenuAsPrimaryAction = YES;
         [self updatePlusEnabled];
         UIStackView *searchRow = [[UIStackView alloc]
-            initWithArrangedSubviews:@[_searchBar,
-                LCUpdaterGroupedIconCapsule(@[plus])]];
+            initWithArrangedSubviews:@[_searchBar, plus]];
         searchRow.axis = UILayoutConstraintAxisHorizontal;
         searchRow.alignment = UIStackViewAlignmentCenter;
         searchRow.spacing = 8;
@@ -3496,17 +3495,49 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
         [NSCharacterSet whitespaceAndNewlineCharacterSet]];
     return _hasLoadedOnce && !_folder.length && !query.length;
 }
+/// Conflicts grouping (prototype final): same-name copies
+/// gathered in their own section after Global, before
+/// Grouped by App. Rows mirror the Global rows (tap opens
+/// Manage; switch/update stay on the Global row so batch
+/// selection and toggles have one owner).
+- (NSArray<LCUpdaterTweakItem *> *)conflictItems {
+    if (_folder.length) { return @[]; }
+    NSMutableArray<LCUpdaterTweakItem *> *items =
+        [NSMutableArray array];
+    for (LCUpdaterTweakItem *item in _visibleTweaks) {
+        if ([_sameNameCounts[item.displayName.lowercaseString]
+                unsignedIntegerValue] > 1) {
+            [items addObject:item];
+        }
+    }
+    return items;
+}
+- (BOOL)hasConflicts {
+    if (_folder.length) { return NO; }
+    for (LCUpdaterTweakItem *item in _visibleTweaks) {
+        if ([_sameNameCounts[item.displayName.lowercaseString]
+                unsignedIntegerValue] > 1) {
+            return YES;
+        }
+    }
+    return NO;
+}
+- (BOOL)isConflictSection:(NSInteger)section {
+    return section == 1 && [self hasConflicts];
+}
 - (NSInteger)recommendedSection {
     if (![self showsRecommendedSection]) {
         return -1;
     }
-    return _visibleFolders.count > 0 ? 2 : 1;
+    return 1 + ([self hasConflicts] ? 1 : 0) +
+        (_visibleFolders.count > 0 ? 1 : 0);
 }
 - (BOOL)isRecommendedSection:(NSInteger)section {
     return section >= 0 && section == [self recommendedSection];
 }
 - (BOOL)isFolderSection:(NSInteger)section {
-    return !_folder.length && section == 1 &&
+    return !_folder.length &&
+        section == 1 + ([self hasConflicts] ? 1 : 0) &&
         _visibleFolders.count > 0;
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
@@ -3514,6 +3545,9 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
         return 1;
     }
     NSInteger sections = 1;
+    if ([self hasConflicts]) {
+        sections++;
+    }
     if (_visibleFolders.count > 0) {
         sections++;
     }
@@ -3530,6 +3564,9 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     if ([self isFolderSection:section]) {
         return (NSInteger)_visibleFolders.count;
     }
+    if ([self isConflictSection:section]) {
+        return (NSInteger)[self conflictItems].count;
+    }
     if (_visibleTweaks.count == 0) {
         // Before the first scan lands there is no empty
         // state to show yet: zero rows, blank background.
@@ -3544,6 +3581,9 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     if ([self isFolderSection:section]) {
         return LCLocalized(@"Grouped by App");
     }
+    if ([self isConflictSection:section]) {
+        return LCLocalized(@"Conflicts");
+    }
     if (_folder.length || _visibleTweaks.count > 0) {
         return _folder.length ? nil : LCLocalized(@"Global Tweaks");
     }
@@ -3552,7 +3592,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
 - (CGFloat)tableView:(UITableView *)tableView heightForHeaderInSection:(NSInteger)section {
     // Native root search header: give the first section title
     // its own band so it cannot overlap the search row.
-    if (_searchBar && section == 0) { return LCScaledValue(34); }
+    if (_searchBar && section == 0) { return LCScaledValue(36); }
     // Untitled (folder view): no default header padding.
     if (![self tableView:tableView
             titleForHeaderInSection:section].length) {
@@ -3813,7 +3853,10 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
         return cell;
     }
     LCUpdaterTweakCell *cell = [tableView dequeueReusableCellWithIdentifier:@"tweak" forIndexPath:indexPath];
-    LCUpdaterTweakItem *item = _visibleTweaks[indexPath.row];
+    BOOL conflictRow = [self isConflictSection:indexPath.section];
+    LCUpdaterTweakItem *item = conflictRow
+        ? [self conflictItems][indexPath.row]
+        : _visibleTweaks[indexPath.row];
     // Precomputed row model (reload); fallback computes the
     // same fields inline if a row somehow has no model.
     LCUpdaterTweakRowModel *model = _rowModels[item.relativePath];
@@ -3841,7 +3884,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     cell.accessoryType = UITableViewCellAccessoryNone;
     cell.accessibilityLabel = item.fileName;
     cell.accessibilityValue = detailText;
-    cell.enableSwitch.hidden = item.isTweakLoader;
+    cell.enableSwitch.hidden = item.isTweakLoader || conflictRow;
     if (cell.enableSwitch.on != item.isEnabled) {
         cell.enableSwitch.on = item.isEnabled;
     }
@@ -3861,7 +3904,8 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
         : (item.isSelfPlugin
             ? [[LCUpdaterTweakManager sharedManager] selfPluginUpdateInfo]
             : _updateResults[item.relativePath]);
-    cell.actionButton.hidden = !(info && info.available);
+    cell.actionButton.hidden =
+        conflictRow || !(info && info.available);
     cell.actionButton.enabled = !tableView.isEditing;
     cell.actionButton.accessibilityLabel =
         [NSString stringWithFormat:@"%@, %@",
@@ -3977,7 +4021,10 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
         [_searchBar resignFirstResponder];
         return;
     }
-    LCUpdaterTweakItem *item = _visibleTweaks[indexPath.row];
+    LCUpdaterTweakItem *item =
+        [self isConflictSection:indexPath.section]
+            ? [self conflictItems][indexPath.row]
+            : _visibleTweaks[indexPath.row];
     __weak typeof(self) weakSelf = self;
     LCUpdaterTweakManageViewController *page =
         [[LCUpdaterTweakManageViewController alloc] initWithItem:item onChange:^{

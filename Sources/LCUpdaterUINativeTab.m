@@ -1588,9 +1588,9 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
         CGRectGetWidth(_pageSwitcher.bounds);
     if (switcherWidth < 1) {
         switcherWidth =
-            (CGFloat)LCUpdaterTabCapsuleWidth(count) - 6;
+            (CGFloat)LCUpdaterTabCapsuleWidth(count) - 8;
     }
-    CGFloat x = 3;
+    CGFloat x = 4;
     for (NSUInteger i = 0; i < (NSUInteger)selected; i++) {
         x += LCUpdaterTabCapsuleSegmentWidth(
             i, selected, count, switcherWidth);
@@ -1598,8 +1598,8 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
     CGFloat width = LCUpdaterTabCapsuleSegmentWidth(
         (NSUInteger)selected, selected, count, switcherWidth);
     CGRect frame = CGRectMake(
-        x + 2, 3, MAX(width - 4, 0),
-        (CGFloat)LCUpdaterTabCapsuleHeight - 6);
+        x, 4, width,
+        (CGFloat)LCUpdaterTabCapsuleHeight - 8);
     _tabCapsulePillView.hidden = NO;
     BOOL indexChanged = _tabCapsulePillIndex != selected;
     _tabCapsulePillIndex = selected;
@@ -1636,9 +1636,9 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
         CGRectGetWidth(_pageSwitcher.bounds);
     if (switcherWidth < 1) {
         switcherWidth =
-            (CGFloat)LCUpdaterTabCapsuleWidth(count) - 6;
+            (CGFloat)LCUpdaterTabCapsuleWidth(count) - 8;
     }
-    CGFloat x = 3;
+    CGFloat x = 4;
     for (NSUInteger i = 0; i < count &&
          i < _tabCapsuleBadgeLabels.count; i++) {
         CGFloat width = LCUpdaterTabCapsuleSegmentWidth(
@@ -1724,7 +1724,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
         CGRectGetWidth(_pageSwitcher.bounds);
     if (switcherWidth < 1) {
         switcherWidth =
-            (CGFloat)LCUpdaterTabCapsuleWidth(count) - 6;
+            (CGFloat)LCUpdaterTabCapsuleWidth(count) - 8;
     }
     NSInteger selected = _pageSwitcher.selectedSegmentIndex;
     _pageSwitcher.apportionsSegmentWidthsByContent = NO;
@@ -4085,8 +4085,7 @@ static void *LCUpdaterPluginTabsKVOContext =
     capsule.hitTargetView = switcher;
     capsule.translatesAutoresizingMaskIntoConstraints = NO;
     capsule.backgroundColor = [UIColor clearColor];
-    capsule.layer.cornerRadius =
-        (CGFloat)LCUpdaterTabCapsuleHeight / 2;
+    capsule.layer.cornerRadius = 24;
     capsule.layer.cornerCurve = kCACornerCurveContinuous;
     capsule.layer.shadowColor = [UIColor blackColor].CGColor;
     capsule.layer.shadowOpacity = 0.12;
@@ -4154,8 +4153,7 @@ static void *LCUpdaterPluginTabsKVOContext =
                     ? [UIColor colorWithWhite:0.16 alpha:0.55]
                     : [UIColor colorWithWhite:1.0 alpha:0.55];
             }];
-    material.layer.cornerRadius =
-        (CGFloat)LCUpdaterTabCapsuleHeight / 2;
+    material.layer.cornerRadius = 24;
     material.layer.cornerCurve = kCACornerCurveContinuous;
     material.clipsToBounds = YES;
     [capsule addSubview:material];
@@ -4166,8 +4164,7 @@ static void *LCUpdaterPluginTabsKVOContext =
     UIView *pill = [[UIView alloc] init];
     pill.backgroundColor =
         LCUpdaterTabCapsuleSelectedPillColor();
-    pill.layer.cornerRadius =
-        ((CGFloat)LCUpdaterTabCapsuleHeight - 6) / 2;
+    pill.layer.cornerRadius = 18;
     pill.layer.cornerCurve = kCACornerCurveContinuous;
     pill.userInteractionEnabled = NO;
     pill.accessibilityElementsHidden = YES;
@@ -4268,19 +4265,19 @@ static void *LCUpdaterPluginTabsKVOContext =
             constraintEqualToAnchor:capsule.bottomAnchor],
         [switcher.topAnchor
             constraintEqualToAnchor:material.contentView.topAnchor
-                           constant:3],
+                           constant:4],
         [switcher.leadingAnchor
             constraintEqualToAnchor:
                 material.contentView.leadingAnchor
-                           constant:3],
+                           constant:4],
         [switcher.trailingAnchor
             constraintEqualToAnchor:
                 material.contentView.trailingAnchor
-                           constant:-3],
+                           constant:-4],
         [switcher.bottomAnchor
             constraintEqualToAnchor:
                 material.contentView.bottomAnchor
-                           constant:-3],
+                           constant:-4],
     ]];
     [tabs didMoveToParentViewController:container];
     [container observePluginTabs];
@@ -7714,7 +7711,7 @@ static void *LCUpdaterPluginTabsKVOContext =
     appearance.backgroundColor = LCUpdaterPaperColor();
     appearance.largeTitleTextAttributes = @{
         NSFontAttributeName :
-            [UIFont systemFontOfSize:27
+            [UIFont systemFontOfSize:28
                               weight:UIFontWeightHeavy],
         NSForegroundColorAttributeName :
             LCUpdaterInkColor(),
