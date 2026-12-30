@@ -119,7 +119,7 @@ NSString *LCUpdaterBrowseSortStoredValue(LCUpdaterBrowseSort sort) {
 NSUInteger LCUpdaterBrowseColumnCount(LCUpdaterBrowseLayout layout) {
     switch (layout) {
         case LCUpdaterBrowseLayoutGrid:
-            return 5;
+            return 4;
         case LCUpdaterBrowseLayoutList:
         default:
             return 1;

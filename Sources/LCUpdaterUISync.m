@@ -432,7 +432,7 @@ static void LCSyncConfigureActionButton(UIButton *button,
     config.titleLineBreakMode = NSLineBreakByTruncatingTail;
     config.title = title;
     if (active) {
-        config.baseBackgroundColor = [UIColor systemBlueColor];
+        config.baseBackgroundColor = LCUpdaterAccentColor();
         config.baseForegroundColor = [UIColor whiteColor];
     } else {
         config.baseBackgroundColor =
@@ -1169,7 +1169,7 @@ LC_UPDATER_UNTITLED_SECTION_DELEGATE
         UITableViewCell *cell = [self dequeueCell:@"syncforgot"
                                             style:UITableViewCellStyleDefault];
         LCSyncSetIcon(cell, @"questionmark.circle",
-                      [UIColor systemBlueColor]);
+                      LCUpdaterAccentColor());
         cell.textLabel.text = LCLocalized(@"Forgot Password");
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         cell.selectionStyle = _busy
@@ -1289,7 +1289,7 @@ LC_UPDATER_UNTITLED_SECTION_DELEGATE
     LCSyncSetIcon(cell,
                   isTranslation ? @"character.bubble"
                                 : @"slider.horizontal.3",
-                  [UIColor systemBlueColor]);
+                  LCUpdaterAccentColor());
     cell.textLabel.text = isTranslation
         ? LCLocalized(@"Include Translation Settings")
         : LCLocalized(@"Include UI Preferences");
@@ -1328,7 +1328,7 @@ LC_UPDATER_UNTITLED_SECTION_DELEGATE
                                                 style:UITableViewCellStyleValue1];
             LCSyncSetIcon(cell, @"icloud.fill",
                           hasError ? [UIColor systemRedColor]
-                                   : [UIColor systemBlueColor]);
+                                   : LCUpdaterAccentColor());
             cell.textLabel.text = LCLocalized(@"Status");
             cell.detailTextLabel.text = hasError
                 ? LCLocalized(@"Failed") : LCLocalized(@"On");
@@ -1344,7 +1344,7 @@ LC_UPDATER_UNTITLED_SECTION_DELEGATE
             UITableViewCell *cell = [self dequeueCell:@"synclast"
                                                 style:UITableViewCellStyleValue1];
             LCSyncSetIcon(cell, @"clock.arrow.2.circlepath",
-                          [UIColor systemBlueColor]);
+                          LCUpdaterAccentColor());
             cell.textLabel.text = LCLocalized(@"Last Sync");
             cell.detailTextLabel.text = sync.lastSyncDate
                 ? [NSString stringWithFormat:@"%@ · %@",
@@ -1388,7 +1388,7 @@ LC_UPDATER_UNTITLED_SECTION_DELEGATE
         // neutral status row until the reload lands.
         UITableViewCell *cell = [self dequeueCell:@"syncstatus"
                                             style:UITableViewCellStyleValue1];
-        LCSyncSetIcon(cell, @"icloud.fill", [UIColor systemBlueColor]);
+        LCSyncSetIcon(cell, @"icloud.fill", LCUpdaterAccentColor());
         cell.textLabel.text = LCLocalized(@"Status");
         cell.detailTextLabel.text = LCLocalized(@"On");
         cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
@@ -1399,11 +1399,11 @@ LC_UPDATER_UNTITLED_SECTION_DELEGATE
         UITableViewCell *cell = [self dequeueCell:@"syncnow"
                                             style:UITableViewCellStyleDefault];
         LCSyncSetIcon(cell, @"arrow.triangle.2.circlepath",
-                      [UIColor systemBlueColor]);
+                      LCUpdaterAccentColor());
         cell.textLabel.text = _busy ? LCLocalized(@"Syncing…")
                                     : LCLocalized(@"Sync Now");
         cell.textLabel.textColor = _busy
-            ? [UIColor tertiaryLabelColor] : [UIColor systemBlueColor];
+            ? [UIColor tertiaryLabelColor] : LCUpdaterAccentColor();
         cell.selectionStyle = _busy
             ? UITableViewCellSelectionStyleNone
             : UITableViewCellSelectionStyleDefault;
@@ -1438,7 +1438,7 @@ LC_UPDATER_UNTITLED_SECTION_DELEGATE
             [self dequeueCell:identifiers[indexPath.row]
                         style:UITableViewCellStyleDefault];
         LCSyncSetIcon(cell, symbols[indexPath.row],
-                      [UIColor systemBlueColor]);
+                      LCUpdaterAccentColor());
         cell.textLabel.text = titles[indexPath.row];
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         cell.selectionStyle = _busy

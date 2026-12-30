@@ -163,10 +163,10 @@ int main(void) {
         // segment count (264 for four pages, narrower for
         // three, clamped below one).
         failures += LCExpect(
-            LCNear(LCUpdaterTabCapsuleHeight, 40) &&
+            LCNear(LCUpdaterTabCapsuleHeight, 44) &&
             LCNear(LCUpdaterTabCapsuleGap, 12) &&
-            LCNear(LCUpdaterTabCapsuleWidth(4), 264) &&
-            LCNear(LCUpdaterTabCapsuleWidth(3), 216) &&
+            LCNear(LCUpdaterTabCapsuleWidth(4), 188) &&
+            LCNear(LCUpdaterTabCapsuleWidth(3), 144) &&
             LCNear(LCUpdaterTabCapsuleWidth(0),
                    LCUpdaterTabCapsuleWidth(1)),
             @"capsule geometry constants");

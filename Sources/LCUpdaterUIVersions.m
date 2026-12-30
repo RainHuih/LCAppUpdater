@@ -67,7 +67,7 @@ static BOOL LCDescriptionExceedsCollapsedLines(
     self = [super initWithStyle:style reuseIdentifier:reuseIdentifier];
     if (self) {
         self.selectionStyle = UITableViewCellSelectionStyleNone;
-        self.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
+        self.backgroundColor = LCUpdaterSurfaceColor();
         _versionLabel = [[UILabel alloc] init];
         _versionLabel.font = LCScaledFont(16, UIFontWeightSemibold);
         _versionLabel.textColor = [UIColor labelColor];
@@ -122,7 +122,7 @@ static BOOL LCDescriptionExceedsCollapsedLines(
         _expandButton.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeading;
         UIButtonConfiguration *expandConfig = [UIButtonConfiguration plainButtonConfiguration];
         expandConfig.contentInsets = NSDirectionalEdgeInsetsMake(4, 0, 4, 8);
-        expandConfig.baseForegroundColor = [UIColor systemBlueColor];
+        expandConfig.baseForegroundColor = LCUpdaterAccentColor();
         expandConfig.title = LCLocalized(@"Expand");
         _expandButton.configuration = expandConfig;
         _expandButton.titleLabel.font = LCScaledFont(13, UIFontWeightSemibold);
@@ -133,7 +133,7 @@ static BOOL LCDescriptionExceedsCollapsedLines(
         _translateButton.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeading;
         UIButtonConfiguration *translateConfig = [UIButtonConfiguration plainButtonConfiguration];
         translateConfig.contentInsets = NSDirectionalEdgeInsetsMake(4, 0, 4, 8);
-        translateConfig.baseForegroundColor = [UIColor systemBlueColor];
+        translateConfig.baseForegroundColor = LCUpdaterAccentColor();
         translateConfig.title = LCLocalized(@"Translate");
         _translateButton.configuration = translateConfig;
         _translateButton.titleLabel.font = LCScaledFont(13, UIFontWeightSemibold);
@@ -766,7 +766,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     // Navigation buttons (Follow claim scan over the whole
     // snapshot) are deferred to viewDidAppear: they are not
     // needed for the first frame and must not delay the push.
-    self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    self.view.backgroundColor = LCUpdaterPaperColor();
     self.tableView.rowHeight = UITableViewAutomaticDimension;
     self.tableView.estimatedRowHeight = 128;
     LCApplyCardSectionInset(self.tableView);
@@ -4102,7 +4102,7 @@ typedef struct {
             toggle.selectionStyle = UITableViewCellSelectionStyleDefault;
             toggle.textLabel.numberOfLines = 1;
             toggle.textLabel.font = LCScaledFont(15, UIFontWeightRegular);
-            toggle.textLabel.textColor = [UIColor systemBlueColor];
+            toggle.textLabel.textColor = LCUpdaterAccentColor();
             toggle.textLabel.adjustsFontForContentSizeCategory = YES;
             toggle.textLabel.text = LCLocalized(
                 _descriptionExpanded ? @"Show Less" : @"Show More");
@@ -4117,7 +4117,7 @@ typedef struct {
             toggle.selectionStyle = UITableViewCellSelectionStyleDefault;
             toggle.textLabel.numberOfLines = 1;
             toggle.textLabel.font = LCScaledFont(15, UIFontWeightRegular);
-            toggle.textLabel.textColor = [UIColor systemBlueColor];
+            toggle.textLabel.textColor = LCUpdaterAccentColor();
             toggle.textLabel.adjustsFontForContentSizeCategory = YES;
             toggle.textLabel.text = _descriptionTranslator.toggleTitle;
             toggle.accessoryType = UITableViewCellAccessoryNone;
@@ -4159,8 +4159,8 @@ typedef struct {
         LCUpdaterStyleSettingsCell(cell);
         LCUpdaterSetCellIconTile(cell,
             bundleRow ? @"doc.on.doc" : @"link",
-            [UIColor systemBlueColor]);
-        cell.textLabel.textColor = [UIColor systemBlueColor];
+            LCUpdaterAccentColor());
+        cell.textLabel.textColor = LCUpdaterAccentColor();
         cell.detailTextLabel.numberOfLines = 1;
         cell.detailTextLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;

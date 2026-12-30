@@ -831,7 +831,7 @@ static NSUInteger LCUpdaterBrowseKeysHash(
     // stay source concepts; only this page is Browse.
     self.title = LCUpdaterIsNativeEmbedded(self)
         ? nil : LCLocalized(@"Browse");
-    self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    self.view.backgroundColor = LCUpdaterPaperColor();
     if (!LCUpdaterIsNativeEmbedded(self)) {
         self.navigationItem.leftBarButtonItem = LCSymbolBarItem(@"xmark", LCLocalized(@"Close"), self, @selector(close));
     }
@@ -2629,11 +2629,11 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     // Inside the grouped capsule: clear when inactive, blue
     // block when filtering so the state stays visible.
     config.background.backgroundColor = filtering
-        ? [[UIColor systemBlueColor] colorWithAlphaComponent:0.16]
+        ? [LCUpdaterAccentColor() colorWithAlphaComponent:0.16]
         : [UIColor clearColor];
     config.background.cornerRadius = 12;
     config.baseForegroundColor = filtering
-        ? [UIColor systemBlueColor] : [UIColor labelColor];
+        ? LCUpdaterAccentColor() : [UIColor labelColor];
     config.image = [UIImage systemImageNamed:
         @"line.3.horizontal.decrease"
         withConfiguration:[UIImageSymbolConfiguration
@@ -3914,7 +3914,7 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
               metaColor:vm.gridMetaColorKind == 1
                   ? [UIColor systemOrangeColor]
                   : (vm.gridMetaColorKind == 2
-                      ? [UIColor systemBlueColor] : nil)
+                      ? LCUpdaterAccentColor() : nil)
             updateBadge:vm.gridUpdate
            currentBadge:vm.resolution.state ==
                              LCUpdaterTargetStateCurrent
@@ -4403,7 +4403,7 @@ LCUpdaterDetectSourcesInText(NSString *text) {
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = LCLocalized(@"Add Source");
-    self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    self.view.backgroundColor = LCUpdaterPaperColor();
     self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]
         initWithTitle:LCLocalized(@"Cancel") style:UIBarButtonItemStylePlain
                              target:self action:@selector(cancel)];
@@ -4413,7 +4413,7 @@ LCUpdaterDetectSourcesInText(NSString *text) {
                target:self action:@selector(confirm)];
     _addItem.enabled = NO;
     self.navigationItem.rightBarButtonItem = _addItem;
-    _addItem.tintColor = [UIColor systemBlueColor];
+    _addItem.tintColor = LCUpdaterAccentColor();
     self.navigationItem.leftBarButtonItem.tintColor =
         [UIColor labelColor];
 
@@ -4431,7 +4431,7 @@ LCUpdaterDetectSourcesInText(NSString *text) {
     _textView.autocapitalizationType = UITextAutocapitalizationTypeNone;
     _textView.autocorrectionType = UITextAutocorrectionTypeNo;
     _textView.keyboardType = UIKeyboardTypeURL;
-    _textView.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
+    _textView.backgroundColor = LCUpdaterSurfaceColor();
     _textView.layer.cornerRadius = 16;
     _textView.layer.cornerCurve = kCACornerCurveContinuous;
     _textView.textContainerInset = UIEdgeInsetsMake(10, 8, 10, 8);
@@ -4996,7 +4996,7 @@ void LCUpdaterPresentAddSource(UIViewController *host) {
     UINavigationController *nav =
         [[UINavigationController alloc] initWithRootViewController:page];
     nav.modalPresentationStyle = UIModalPresentationPageSheet;
-    nav.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    nav.view.backgroundColor = LCUpdaterPaperColor();
     nav.view.opaque = YES;
     UISheetPresentationController *sheet = nav.sheetPresentationController;
     // Medium first: large-first left a big empty area
@@ -5005,7 +5005,7 @@ void LCUpdaterPresentAddSource(UIViewController *host) {
     sheet.detents = @[UISheetPresentationControllerDetent.mediumDetent,
                       UISheetPresentationControllerDetent.largeDetent];
     sheet.prefersGrabberVisible = YES;
-    sheet.preferredCornerRadius = 28;
+    sheet.preferredCornerRadius = 26;
     LCUpdaterPresentFromHost(host, nav);
     });
 }

@@ -52,7 +52,7 @@
     field.font = LCScaledFont(15, UIFontWeightRegular);
     field.adjustsFontForContentSizeCategory = YES;
     field.textColor = [UIColor labelColor];
-    field.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
+    field.backgroundColor = LCUpdaterSurfaceColor();
     field.layer.cornerRadius = 12;
     field.layer.cornerCurve = kCACornerCurveContinuous;
     field.autocapitalizationType = capitalization;
@@ -72,12 +72,12 @@
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    self.view.backgroundColor = LCUpdaterPaperColor();
 
     UIView *iconCircle = [[UIView alloc] init];
     iconCircle.translatesAutoresizingMaskIntoConstraints = NO;
     iconCircle.backgroundColor =
-        [[UIColor systemBlueColor] colorWithAlphaComponent:0.12];
+        [LCUpdaterAccentColor() colorWithAlphaComponent:0.12];
     iconCircle.layer.cornerRadius = 28;
     iconCircle.layer.cornerCurve = kCACornerCurveContinuous;
     UIImageView *lock = [[UIImageView alloc] initWithImage:
@@ -85,7 +85,7 @@
                 withConfiguration:[UIImageSymbolConfiguration
                     configurationWithPointSize:24
                                         weight:UIImageSymbolWeightSemibold]]];
-    lock.tintColor = [UIColor systemBlueColor];
+    lock.tintColor = LCUpdaterAccentColor();
     lock.contentMode = UIViewContentModeCenter;
     lock.translatesAutoresizingMaskIntoConstraints = NO;
     [iconCircle addSubview:lock];

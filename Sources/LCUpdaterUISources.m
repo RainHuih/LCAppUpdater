@@ -180,7 +180,7 @@ static CGFloat LCUpdaterFixedAppRowHeight(void) {
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = LCLocalized(@"Manage");
-    self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    self.view.backgroundColor = LCUpdaterPaperColor();
     self.navigationItem.rightBarButtonItem = LCSymbolBarItem(@"plus", LCLocalized(@"Add"), self, @selector(addSource));
     LCApplyCardSectionInset(self.tableView);
     [self.tableView registerClass:[LCUpdaterSourceCell class] forCellReuseIdentifier:@"src"];
@@ -972,7 +972,7 @@ static CGFloat LCUpdaterFixedAppRowHeight(void) {
         // the label sat at the separator inset with a blank
         // column on the left (Hui 2026-12-25 screenshot).
         NSArray<NSArray *> *tiles = @[
-            @[@"doc.text.fill", [UIColor systemBlueColor]],
+            @[@"doc.text.fill", LCUpdaterAccentColor()],
             @[@"chevron.left.forwardslash.chevron.right",
               [UIColor systemGrayColor]],
             @[@"square.grid.2x2.fill", [UIColor systemTealColor]],
@@ -995,7 +995,7 @@ static CGFloat LCUpdaterFixedAppRowHeight(void) {
         }
         LCUpdaterStyleSettingsCell(cell);
         LCUpdaterSetCellIconTile(cell, @"arrow.left.arrow.right",
-                                 [UIColor systemBlueColor]);
+                                 LCUpdaterAccentColor());
         cell.textLabel.text = LCLocalized(@"Fallback Source");
         LCUpdaterReuseSwitch(cell, LCUpdaterFallbackSourceEnabled(),
                              LCLocalized(@"Fallback Source"), self,
@@ -1010,9 +1010,9 @@ static CGFloat LCUpdaterFixedAppRowHeight(void) {
             cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:isCopy ? @"srccopy" : @"srcimport"];
         }
         LCUpdaterStyleSettingsCell(cell);
-        LCUpdaterSetCellIconTile(cell, isCopy ? @"doc.on.clipboard" : @"clipboard", [UIColor systemBlueColor]);
+        LCUpdaterSetCellIconTile(cell, isCopy ? @"doc.on.clipboard" : @"clipboard", LCUpdaterAccentColor());
         cell.textLabel.text = LCLocalized(isCopy ? @"Copy Sources" : @"Import Sources");
-        cell.textLabel.textColor = [UIColor systemBlueColor];
+        cell.textLabel.textColor = LCUpdaterAccentColor();
         return cell;
     }
     NSArray<LCSourceStatus *> *items = indexPath.section == 2 ? _snapshot.jsonStatuses : _snapshot.gitHubStatuses;
@@ -1179,7 +1179,7 @@ static CGFloat LCUpdaterFixedAppRowHeight(void) {
         }];
         completionHandler(YES);
     }];
-    retry.backgroundColor = [UIColor systemBlueColor];
+    retry.backgroundColor = LCUpdaterAccentColor();
     retry.image = [UIImage systemImageNamed:@"arrow.clockwise"];
     LCGitHubRepo *repo = indexPath.section == 3 ? LCUpdaterRepoForStatus(status) : nil;
     UIContextualAction *deleteAction = [UIContextualAction contextualActionWithStyle:UIContextualActionStyleDestructive
@@ -1463,7 +1463,7 @@ static NSUInteger LCUpdaterDisplayedAppsHash(
     [super viewDidLoad];
     self.title = LCLocalized(@"Source Details");
     self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
-    self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    self.view.backgroundColor = LCUpdaterPaperColor();
     self.tableView.rowHeight = UITableViewAutomaticDimension;
     // App rows are fixed-height (~64, heightForRow below);
     // info/manage/empty rows keep automatic sizing.
@@ -2417,7 +2417,7 @@ static NSUInteger LCUpdaterDisplayedAppsHash(
             @"exclamationmark.triangle", @"xmark.circle"][(NSUInteger)MIN(indexPath.row, 4)];
         LCUpdaterSetCellIconTile(cell, infoSymbol,
             indexPath.row == 4 && _status.errorMessage.length
-                ? [UIColor systemOrangeColor] : [UIColor systemBlueColor]);
+                ? [UIColor systemOrangeColor] : LCUpdaterAccentColor());
         if (indexPath.row == 0) {
             LCUpdaterSourceDisplayIdentity *identity =
                 LCUpdaterDisplayIdentityForStatus(_status, _displayMap);
@@ -2481,22 +2481,22 @@ static NSUInteger LCUpdaterDisplayedAppsHash(
                                  @selector(sourceEnabledToggled:));
         } else if (rowKind == LCUpdaterSourceManageRowImportTweak) {
             cell.accessoryView = nil;
-            LCUpdaterSetCellIconTile(cell, @"shippingbox", [UIColor systemBlueColor]);
+            LCUpdaterSetCellIconTile(cell, @"shippingbox", LCUpdaterAccentColor());
             cell.textLabel.text = LCLocalized(@"Import as Tweak");
-            cell.textLabel.textColor = [UIColor systemBlueColor];
+            cell.textLabel.textColor = LCUpdaterAccentColor();
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         } else if (rowKind == LCUpdaterSourceManageRowBind) {
             cell.accessoryView = nil;
-            LCUpdaterSetCellIconTile(cell, @"link", [UIColor systemBlueColor]);
+            LCUpdaterSetCellIconTile(cell, @"link", LCUpdaterAccentColor());
             cell.textLabel.text = LCLocalized(@"Link Installed App");
-            cell.textLabel.textColor = [UIColor systemBlueColor];
+            cell.textLabel.textColor = LCUpdaterAccentColor();
             cell.detailTextLabel.text = _repo.bundleIdentifier.length ? _repo.bundleIdentifier : LCLocalized(@"Not Linked");
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         } else if (rowKind == LCUpdaterSourceManageRowRetry) {
             cell.accessoryView = nil;
-            LCUpdaterSetCellIconTile(cell, @"arrow.clockwise", [UIColor systemBlueColor]);
+            LCUpdaterSetCellIconTile(cell, @"arrow.clockwise", LCUpdaterAccentColor());
             cell.textLabel.text = LCLocalized(@"Retry This Source");
-            cell.textLabel.textColor = [UIColor systemBlueColor];
+            cell.textLabel.textColor = LCUpdaterAccentColor();
             cell.detailTextLabel.text = LCLocalized(@"Reloads only this source, not the others");
         } else {
             cell.accessoryView = nil;

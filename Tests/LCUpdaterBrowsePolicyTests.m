@@ -195,7 +195,7 @@ int main(void) {
 
     // Column counts.
     failures += LCCheck(LCUpdaterBrowseColumnCount(LCUpdaterBrowseLayoutList) == 1 &&
-                        LCUpdaterBrowseColumnCount(LCUpdaterBrowseLayoutGrid) == 5,
+                        LCUpdaterBrowseColumnCount(LCUpdaterBrowseLayoutGrid) == 4,
                         @"column counts per layout");
 
     // Pill selection resolution.

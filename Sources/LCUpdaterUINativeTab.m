@@ -408,11 +408,10 @@ static UIColor *LCUpdaterTabCapsuleBorderColor(void) {
 static UIColor *LCUpdaterTabCapsuleSelectedPillColor(void) {
     return [UIColor colorWithDynamicProvider:
         ^UIColor *(UITraitCollection *traits) {
-            return traits.userInterfaceStyle ==
-                    UIUserInterfaceStyleDark
-                ? [UIColor colorWithWhite:1 alpha:0.20]
-                : [[UIColor systemBlueColor]
-                      colorWithAlphaComponent:0.13];
+            (void)traits;
+            // v3: selected pill is white in both modes,
+            // selected icon carries ink.
+            return [UIColor colorWithWhite:1 alpha:0.95];
         }];
 }
 /// Segmented-control track removal. backgroundColor clear
@@ -479,13 +478,9 @@ static void LCUpdaterTabCapsuleApplySwitcherAppearance(
 static CGFloat LCUpdaterTabCapsuleSegmentWidth(
     NSUInteger index, NSInteger selected, NSUInteger count,
     CGFloat switcherWidth) {
-    const CGFloat iconSlot = 50;
-    if ((NSInteger)index != selected) {
-        return iconSlot;
-    }
-    CGFloat rest = switcherWidth -
-        iconSlot * (CGFloat)(count > 0 ? count - 1 : 0);
-    return MAX(rest, iconSlot);
+    (void)selected;
+    // v3 pure-icon capsule: equal slots.
+    return switcherWidth / (CGFloat)MAX(count, 1);
 }
 /// Page symbol names in makePages order (Installed /
 /// Browse / Tweaks / Settings). The tabBarItem images are
@@ -508,13 +503,11 @@ static NSString *LCUpdaterTabCapsuleSymbolName(NSUInteger index,
 static UIImage *LCUpdaterTabCapsuleIconImage(
     NSUInteger index, BOOL selected, UIImage *fallback,
     UITraitCollection *traits) {
-    CGFloat iconSize = [[UIFontMetrics
-        metricsForTextStyle:UIFontTextStyleBody]
-        scaledValueForValue:19
-        compatibleWithTraitCollection:traits];
+    (void)traits;
+    // v3: capsule icons fixed 16, no Dynamic Type.
     UIImageSymbolConfiguration *config =
         [UIImageSymbolConfiguration
-            configurationWithPointSize:MIN(iconSize, 26)
+            configurationWithPointSize:16
                                 weight:UIImageSymbolWeightSemibold];
     // Filled variants in both states, like the host tab
     // bar's solid glyphs; the thin outline icons read as a
@@ -540,64 +533,14 @@ static UIImage *LCUpdaterTabCapsuleIconImage(
     // Unselected icons carry full label color: secondary
     // washed out over colorful content under the glass.
     UIColor *tint = selected
-        ? [UIColor systemBlueColor]
+        ? [UIColor colorWithRed:0.078 green:0.078
+                           blue:0.102 alpha:1]
         : [[UIColor labelColor]
               resolvedColorWithTraitCollection:traits];
     return [image imageWithTintColor:tint
                        renderingMode:
                            UIImageRenderingModeAlwaysOriginal];
 }
-/// Selected segment: icon + label side by side.
-/// UISegmentedControl segments carry a title or an image,
-/// never both, so the pair is rendered into one image;
-/// drawn once per state change, not per frame.
-static UIImage *LCUpdaterTabCapsuleSelectedImage(
-    NSUInteger index, NSString *title, UIImage *fallback,
-    UITraitCollection *traits) {
-    UIImage *icon = LCUpdaterTabCapsuleIconImage(
-        index, YES, fallback, traits);
-    if (!icon || title.length == 0) {
-        return icon;
-    }
-    UIFont *font = [[UIFontMetrics
-        metricsForTextStyle:UIFontTextStyleFootnote]
-        scaledFontForFont:[UIFont systemFontOfSize:13
-            weight:UIFontWeightSemibold]
-        compatibleWithTraitCollection:traits];
-    NSDictionary *attrs = @{
-        NSFontAttributeName : font,
-        NSForegroundColorAttributeName :
-            [UIColor systemBlueColor],
-    };
-    CGSize textSize = [title sizeWithAttributes:attrs];
-    CGFloat spacing = 5;
-    CGSize size = CGSizeMake(
-        ceil(icon.size.width + spacing + textSize.width),
-        ceil(MAX(icon.size.height, textSize.height)));
-    UIGraphicsImageRendererFormat *format =
-        [[UIGraphicsImageRendererFormat alloc] init];
-    format.opaque = NO;
-    format.scale = UIScreen.mainScreen.scale;
-    UIGraphicsImageRenderer *renderer =
-        [[UIGraphicsImageRenderer alloc] initWithSize:size
-                                               format:format];
-    UIImage *image = [renderer
-        imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
-            (void)ctx;
-            [icon drawInRect:CGRectMake(
-                      0, (size.height - icon.size.height) / 2,
-                      icon.size.width, icon.size.height)];
-            [title drawAtPoint:CGPointMake(
-                        icon.size.width + spacing,
-                        (size.height - textSize.height) / 2)
-                withAttributes:attrs];
-        }];
-    image = [image imageWithRenderingMode:
-                       UIImageRenderingModeAlwaysOriginal];
-    image.accessibilityLabel = title;
-    return image;
-}
-
 /// Capsule rect in hostView coordinates, derived from
 /// center + bounds so the hide animation's slide transform
 /// never shifts the measured spot.
@@ -844,7 +787,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    self.view.backgroundColor = LCUpdaterPaperColor();
     self.view.opaque = YES;
     [self installSelectedPage];
 }
@@ -945,7 +888,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
     if (!page.view.backgroundColor ||
         page.view.backgroundColor == [UIColor clearColor]) {
         page.view.backgroundColor =
-            [UIColor systemGroupedBackgroundColor];
+            LCUpdaterPaperColor();
     }
     page.view.opaque = YES;
     // Preset the final frame before entering the hierarchy so
@@ -1098,7 +1041,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
     LCUpdaterInstallHitchWatchdog();
     _tabCapsuleSyncedIndex = -1;
     _tabCapsulePillIndex = -1;
-    self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    self.view.backgroundColor = LCUpdaterPaperColor();
     self.view.opaque = YES;
     // Returning from background can leave stale layers from
     // the previous page ghosting over transparent regions.
@@ -1833,13 +1776,11 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
             title];
         UIImage *image = self->_tabCapsuleImageCache[cacheKey];
         if (!image) {
-            image = i == selected
-                ? LCUpdaterTabCapsuleSelectedImage(
-                      index, title, fallback,
-                      self.traitCollection)
-                : LCUpdaterTabCapsuleIconImage(
-                      index, NO, fallback,
-                      self.traitCollection);
+            // v3 pure-icon segments; title rides the
+            // accessibility label only.
+            image = LCUpdaterTabCapsuleIconImage(
+                index, i == selected, fallback,
+                self.traitCollection);
             if (image) {
                 self->_tabCapsuleImageCache[cacheKey] = image;
             }
@@ -4109,7 +4050,7 @@ static void *LCUpdaterPluginTabsKVOContext =
             [UIFont systemFontOfSize:13
                               weight:UIFontWeightSemibold],
         NSForegroundColorAttributeName :
-            [UIColor systemBlueColor],
+            LCUpdaterAccentColor(),
     } forState:UIControlStateSelected];
     [switcher addTarget:container
                  action:@selector(pageSwitcherChanged:)
@@ -5910,7 +5851,7 @@ static void *LCUpdaterPluginTabsKVOContext =
             [container removeFromParentViewController];
         }
         container.view.backgroundColor =
-            [UIColor systemGroupedBackgroundColor];
+            LCUpdaterPaperColor();
         container.view.opaque = YES;
         container.view.layer.cornerRadius = 0;
         container.view.clipsToBounds = NO;
@@ -6651,7 +6592,7 @@ static void *LCUpdaterPluginTabsKVOContext =
             if ([effect respondsToSelector:@selector(setTintColor:)]) {
                 ((void (*)(id, SEL, id))objc_msgSend)(
                     effect, @selector(setTintColor:),
-                    [[UIColor systemBlueColor]
+                    [LCUpdaterAccentColor()
                         colorWithAlphaComponent:0.55]);
             }
             // Non-interactive, like the capsule: no backdrop
@@ -6678,7 +6619,7 @@ static void *LCUpdaterPluginTabsKVOContext =
     }
     if (!glassApplied) {
         dock.backgroundColor =
-            [[UIColor systemBlueColor] colorWithAlphaComponent:0.94];
+            [LCUpdaterAccentColor() colorWithAlphaComponent:0.94];
         dock.layer.borderWidth = 1.0 / UIScreen.mainScreen.scale;
         dock.layer.borderColor =
             [[UIColor whiteColor] colorWithAlphaComponent:0.18].CGColor;
@@ -6792,7 +6733,7 @@ static void *LCUpdaterPluginTabsKVOContext =
     }
     LCUpdaterNativeTabViewController *container = _nativeTabContainer;
     container.view.backgroundColor =
-        [UIColor systemGroupedBackgroundColor];
+        LCUpdaterPaperColor();
     container.view.layer.cornerRadius = 16.0;
     container.view.layer.maskedCorners =
         kCALayerMinXMaxYCorner | kCALayerMaxXMaxYCorner;
@@ -7750,9 +7691,20 @@ static void *LCUpdaterPluginTabsKVOContext =
     UINavigationBarAppearance *appearance =
         [[UINavigationBarAppearance alloc] init];
     [appearance configureWithOpaqueBackground];
-    appearance.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    appearance.backgroundColor = LCUpdaterPaperColor();
+    appearance.largeTitleTextAttributes = @{
+        NSFontAttributeName :
+            [UIFont systemFontOfSize:27
+                              weight:UIFontWeightHeavy],
+        NSForegroundColorAttributeName :
+            LCUpdaterInkColor(),
+    };
+    appearance.titleTextAttributes = @{
+        NSForegroundColorAttributeName :
+            LCUpdaterInkColor(),
+    };
     for (UINavigationController *nav in @[n2, n3, n4, n5]) {
-        nav.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
+        nav.view.backgroundColor = LCUpdaterPaperColor();
         nav.view.opaque = YES;
         nav.navigationBar.standardAppearance = appearance;
         nav.navigationBar.scrollEdgeAppearance = appearance;
@@ -7773,7 +7725,7 @@ static void *LCUpdaterPluginTabsKVOContext =
 - (UITabBarController *)makeTabBar {
     UITabBarController *tabs = [[UITabBarController alloc] init];
     tabs.restorationIdentifier = @"LCUpdaterRoot";
-    tabs.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    tabs.view.backgroundColor = LCUpdaterPaperColor();
     tabs.view.opaque = YES;
     tabs.viewControllers = [self makePages];
     // Entry default: Installed, not last-used (fresh sheet

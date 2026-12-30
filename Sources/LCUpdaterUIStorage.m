@@ -286,12 +286,12 @@ static void LCUpdaterStorageDeleteItems(
 - (void)loadView {
     UIView *container = [[UIView alloc]
         initWithFrame:UIScreen.mainScreen.bounds];
-    container.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    container.backgroundColor = LCUpdaterPaperColor();
     container.opaque = YES;
     UITableView *table = [[UITableView alloc]
         initWithFrame:CGRectZero
                 style:UITableViewStyleInsetGrouped];
-    table.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    table.backgroundColor = LCUpdaterPaperColor();
     table.opaque = YES;
     // Wired in setTableView: above (our own accessor, so the
     // container stays the root view).
@@ -579,7 +579,7 @@ static void LCUpdaterStorageDeleteItems(
 
 - (UIColor *)colorForGroup:(NSInteger)group {
     switch (group) {
-        case 0: return [UIColor systemBlueColor];
+        case 0: return LCUpdaterAccentColor();
         case 1: return [UIColor systemOrangeColor];
         default: return [UIColor systemPurpleColor];
     }
@@ -931,7 +931,7 @@ static void LCUpdaterStorageDeleteItems(
         // bar showed through the button as ghost digits.
         self->_cleanButton.backgroundColor = enabled
             ? [UIColor systemRedColor]
-            : [UIColor secondarySystemGroupedBackgroundColor];
+            : LCUpdaterSurfaceColor();
         [self->_cleanButton setTitleColor:enabled ? [UIColor whiteColor]
                                              : [UIColor secondaryLabelColor]
                            forState:UIControlStateNormal];
@@ -1141,7 +1141,7 @@ static UIImageView *LCStorageIcon(UITableViewCell *cell, NSInteger tag) {
           reuseIdentifier:@"storageheader"];
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
         cell.backgroundColor =
-            [UIColor secondarySystemGroupedBackgroundColor];
+            LCUpdaterSurfaceColor();
         cell.opaque = YES;
         UILabel *title = LCStorageLabel(cell, 101, 13,
                                         UIFontWeightSemibold,
@@ -1294,7 +1294,7 @@ static UIImageView *LCStorageIcon(UITableViewCell *cell, NSInteger tag) {
             initWithStyle:UITableViewCellStyleDefault
           reuseIdentifier:@"storagegroup"];
         cell.backgroundColor =
-            [UIColor secondarySystemGroupedBackgroundColor];
+            LCUpdaterSurfaceColor();
         cell.opaque = YES;
         cell.contentView.opaque = YES;
         UIImageView *icon = LCStorageIcon(cell, 104);
@@ -1386,7 +1386,7 @@ static UIImageView *LCStorageIcon(UITableViewCell *cell, NSInteger tag) {
             initWithStyle:UITableViewCellStyleDefault
           reuseIdentifier:@"storagecategory"];
         cell.backgroundColor =
-            [UIColor secondarySystemGroupedBackgroundColor];
+            LCUpdaterSurfaceColor();
         cell.opaque = YES;
         cell.contentView.opaque = YES;
         UIImageView *icon = LCStorageIcon(cell, 104);
@@ -1452,7 +1452,7 @@ static UIImageView *LCStorageIcon(UITableViewCell *cell, NSInteger tag) {
         LCStorageSetImage(icon,
             [UIImage systemImageNamed:selected
                 ? @"checkmark.circle.fill" : @"circle"],
-            selected ? [UIColor systemBlueColor]
+            selected ? LCUpdaterAccentColor()
                      : [UIColor tertiaryLabelColor]);
     } else {
         LCStorageSetImage(icon,
@@ -2066,16 +2066,16 @@ UIView *LCUpdaterMakeSelfUpdateBanner(UIViewController *host, CGFloat width) {
     UIView *wrap = [[UIView alloc] initWithFrame:CGRectMake(0, 0, MAX(width, 1), 1)];
     UIView *card = [[UIView alloc] init];
     card.translatesAutoresizingMaskIntoConstraints = NO;
-    card.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
+    card.backgroundColor = LCUpdaterSurfaceColor();
     card.layer.cornerRadius = 12;
     card.layer.cornerCurve = kCACornerCurveContinuous;
     UIImageView *icon = [[UIImageView alloc] init];
     icon.translatesAutoresizingMaskIntoConstraints = NO;
     UIImageSymbolConfiguration *config = [UIImageSymbolConfiguration configurationWithPointSize:20 weight:UIImageSymbolWeightMedium];
     icon.image = [UIImage systemImageNamed:@"arrow.down.app" withConfiguration:config] ?: [UIImage systemImageNamed:@"arrow.down.circle"];
-    icon.tintColor = [UIColor systemBlueColor];
+    icon.tintColor = LCUpdaterAccentColor();
     icon.contentMode = UIViewContentModeScaleAspectFit;
-    icon.backgroundColor = [[UIColor systemBlueColor] colorWithAlphaComponent:0.12];
+    icon.backgroundColor = [LCUpdaterAccentColor() colorWithAlphaComponent:0.12];
     icon.layer.cornerRadius = 12;
     icon.layer.cornerCurve = kCACornerCurveContinuous;
     icon.clipsToBounds = YES;
@@ -2290,14 +2290,14 @@ NSArray<NSString *> *LCUpdaterDiagnosticsExactSecrets(void) {
     [super viewDidLoad];
     self.title = LCLocalized(@"Log");
     self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
-    self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    self.view.backgroundColor = LCUpdaterPaperColor();
     _textView = [[UITextView alloc] init];
     _textView.editable = NO;
     _textView.selectable = YES;
     _textView.font = [[UIFontMetrics metricsForTextStyle:UIFontTextStyleFootnote] scaledFontForFont:[UIFont monospacedSystemFontOfSize:12 weight:UIFontWeightRegular]];
     _textView.adjustsFontForContentSizeCategory = YES;
     _textView.textColor = [UIColor labelColor];
-    _textView.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    _textView.backgroundColor = LCUpdaterPaperColor();
     _textView.textContainerInset = UIEdgeInsetsMake(16, 16, 16, 16);
     _textView.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:_textView];

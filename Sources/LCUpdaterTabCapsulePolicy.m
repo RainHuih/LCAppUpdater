@@ -4,14 +4,16 @@
 #import "LCUpdaterTabCapsulePolicy.h"
 #import <math.h>
 
-const double LCUpdaterTabCapsuleHeight = 40.0;
+const double LCUpdaterTabCapsuleHeight = 44.0;
 const double LCUpdaterTabCapsuleGap = 12.0;
 
 double LCUpdaterTabCapsuleWidth(NSUInteger segmentCount) {
     double count = segmentCount > 0 ? (double)segmentCount : 1;
-    // Selected icon+label segment plus 48pt per icon slot:
-    // 264 at four segments, 216 at three.
-    return 72.0 + 48.0 * count;
+    // v3: pure-icon segments, 44pt slot each plus 12pt
+    // total side padding: 188 at four segments, 144 at
+    // three. Total height 44, floats 12 above the host
+    // tab bar, never covering it.
+    return 12.0 + 44.0 * count;
 }
 
 double LCUpdaterTabCapsuleBottomOffset(double hostBarOverlap,

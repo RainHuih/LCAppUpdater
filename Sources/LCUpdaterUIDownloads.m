@@ -252,7 +252,7 @@ static void LCSetButtonTitleIfChanged(UIButton *button,
     self = [super initWithStyle:style reuseIdentifier:reuseIdentifier];
     if (self) {
         self.selectionStyle = UITableViewCellSelectionStyleNone;
-        self.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
+        self.backgroundColor = LCUpdaterSurfaceColor();
         _shownState = -1;
         _shownPercent = -2;
         _titleLabel = [[UILabel alloc] init];
@@ -292,8 +292,8 @@ static void LCSetButtonTitleIfChanged(UIButton *button,
                 forAxis:UILayoutConstraintAxisHorizontal];
         }
         _progressHeight = [_progressView.heightAnchor constraintEqualToConstant:6];
-        _progressView.progressTintColor = [UIColor systemBlueColor];
-        _progressView.trackTintColor = [[UIColor systemBlueColor] colorWithAlphaComponent:0.15];
+        _progressView.progressTintColor = LCUpdaterAccentColor();
+        _progressView.trackTintColor = [LCUpdaterAccentColor() colorWithAlphaComponent:0.15];
         _progressView.layer.cornerRadius = 3;
         _progressView.clipsToBounds = YES;
         _progressHeight.active = YES;
@@ -1369,7 +1369,7 @@ static NSString *LCDownloadsDisplaySignature(
     _archives = sDownloadsCachedArchives ?: @[];
     _archivesTotalBytes = sDownloadsCachedArchivesTotalBytes;
     self.title = LCLocalized(@"Download Manager");
-    self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    self.view.backgroundColor = LCUpdaterPaperColor();
     [self.tableView registerClass:[LCUpdaterDownloadCell class] forCellReuseIdentifier:@"download"];
     [self.tableView registerClass:[LCUpdaterAppCell class] forCellReuseIdentifier:@"app"];
     [self.tableView registerClass:[LCUpdaterEmptyCell class] forCellReuseIdentifier:@"empty"];
@@ -1942,7 +1942,7 @@ static NSString *LCDownloadsDisplaySignature(
         LCUpdaterSetCellIconTile(cell,
             multi ? @"arrow.triangle.branch"
                   : @"tray.and.arrow.down",
-            [UIColor systemBlueColor]);
+            LCUpdaterAccentColor());
         if (multi) {
             cell.textLabel.text =
                 LCLocalized(@"Multi-Thread Download");
@@ -2204,7 +2204,7 @@ static NSString *LCDownloadsDisplaySignature(
     // stacked icon/title keeps each action ~74pt wide.
     deleteAction.image = [UIImage systemImageNamed:@"trash"];
     share.image = [UIImage systemImageNamed:@"square.and.arrow.up"];
-    share.backgroundColor = [UIColor systemBlueColor];
+    share.backgroundColor = LCUpdaterAccentColor();
     UISwipeActionsConfiguration *config =
         [UISwipeActionsConfiguration configurationWithActions:@[deleteAction, share]];
     config.performsFirstActionWithFullSwipe = NO;

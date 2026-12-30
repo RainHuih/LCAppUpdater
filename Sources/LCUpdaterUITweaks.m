@@ -309,7 +309,7 @@ static UIColor *LCUpdaterTweakTileColor(NSString *name) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         palette = @[
-        [UIColor systemBlueColor],
+        LCUpdaterAccentColor(),
         [UIColor systemPurpleColor],
         [UIColor systemPinkColor],
         [UIColor systemOrangeColor],
@@ -373,7 +373,7 @@ static void LCUpdaterSetLabelColor(UILabel *label, UIColor *color) {
     self = [super initWithStyle:style reuseIdentifier:reuseIdentifier];
     if (self) {
         self.selectionStyle = UITableViewCellSelectionStyleDefault;
-        self.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
+        self.backgroundColor = LCUpdaterSurfaceColor();
         _titleLabel = [[UILabel alloc] init];
         _titleLabel.font = LCScaledFont(16, UIFontWeightSemibold);
         _titleLabel.textColor = [UIColor labelColor];
@@ -1395,7 +1395,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     self.navigationItem.largeTitleDisplayMode =
         UINavigationItemLargeTitleDisplayModeNever;
     self.view.backgroundColor =
-        [UIColor systemGroupedBackgroundColor];
+        LCUpdaterPaperColor();
     self.tableView.rowHeight = UITableViewAutomaticDimension;
     self.tableView.estimatedRowHeight = 60;
     LCApplyCardSectionInset(self.tableView);
@@ -1503,7 +1503,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     UIView *card = [[UIView alloc] init];
     card.translatesAutoresizingMaskIntoConstraints = NO;
     card.backgroundColor =
-        [UIColor secondarySystemGroupedBackgroundColor];
+        LCUpdaterSurfaceColor();
     card.layer.cornerRadius = 16;
     card.layer.cornerCurve = kCACornerCurveContinuous;
     NSString *name = [_repo lastPathComponent];
@@ -1568,7 +1568,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
         [UIButtonConfiguration filledButtonConfiguration];
     config.background.backgroundColor = _installed
         ? [UIColor tertiarySystemFillColor]
-        : [UIColor systemBlueColor];
+        : LCUpdaterAccentColor();
     config.background.cornerRadius = 16;
     config.baseForegroundColor = _installed
         ? [UIColor secondaryLabelColor] : [UIColor whiteColor];
@@ -1726,8 +1726,8 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
         }
         LCUpdaterStyleSettingsCell(cell);
         LCUpdaterSetCellIconTile(cell, @"doc.on.doc",
-                                 [UIColor systemBlueColor]);
-        cell.textLabel.textColor = [UIColor systemBlueColor];
+                                 LCUpdaterAccentColor());
+        cell.textLabel.textColor = LCUpdaterAccentColor();
         cell.textLabel.text = LCLocalized(@"Copy owner/repo");
         cell.detailTextLabel.numberOfLines = 1;
         cell.detailTextLabel.lineBreakMode =
@@ -1785,7 +1785,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
         cell.textLabel.numberOfLines = 1;
         cell.textLabel.font =
             LCScaledFont(15, UIFontWeightRegular);
-        cell.textLabel.textColor = [UIColor systemBlueColor];
+        cell.textLabel.textColor = LCUpdaterAccentColor();
         cell.textLabel.adjustsFontForContentSizeCategory = YES;
         cell.textLabel.text = LCLocalized(
             _readmeExpanded ? @"Show Less" : @"Show More");
@@ -1806,7 +1806,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
         cell.textLabel.numberOfLines = 1;
         cell.textLabel.font =
             LCScaledFont(15, UIFontWeightRegular);
-        cell.textLabel.textColor = [UIColor systemBlueColor];
+        cell.textLabel.textColor = LCUpdaterAccentColor();
         cell.textLabel.adjustsFontForContentSizeCategory = YES;
         cell.textLabel.text = LCLocalized(@"Retry");
         cell.accessoryType = UITableViewCellAccessoryNone;
@@ -2269,12 +2269,12 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
 - (void)loadView {
     UIView *container = [[UIView alloc]
         initWithFrame:UIScreen.mainScreen.bounds];
-    container.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    container.backgroundColor = LCUpdaterPaperColor();
     container.opaque = YES;
     UITableView *table = [[UITableView alloc]
         initWithFrame:CGRectZero
                 style:UITableViewStyleInsetGrouped];
-    table.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    table.backgroundColor = LCUpdaterPaperColor();
     table.opaque = YES;
     table.translatesAutoresizingMaskIntoConstraints = NO;
     // Register before the data source is wired (setTableView:)
@@ -2386,7 +2386,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     self.title = _folder.length ? [_folder lastPathComponent]
         : (LCUpdaterIsNativeEmbedded(self)
             ? nil : LCLocalized(@"Tweaks"));
-    self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    self.view.backgroundColor = LCUpdaterPaperColor();
     // Unify with Installed/Sources (Hui 2026-12-17): inline title.
     self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
     if (!_folder.length && !LCUpdaterIsNativeEmbedded(self)) {
@@ -3735,7 +3735,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
         return cell;
     }
     [cell applyIconTileSymbol:@"magnifyingglass"
-                        color:[UIColor systemBlueColor]
+                        color:LCUpdaterAccentColor()
                        dimmed:NO];
     LCUpdaterSetLabelText(cell.titleLabel,
         LCLocalized(@"Search / Import from GitHub"));
@@ -3765,7 +3765,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
         LCUpdaterTweakItem *folder = _visibleFolders[indexPath.row];
         cell.alpha = 1.0;
         [cell applyIconTileSymbol:@"folder.fill"
-                            color:[UIColor systemBlueColor]
+                            color:LCUpdaterAccentColor()
                            dimmed:NO];
         LCUpdaterSetLabelText(cell.titleLabel, folder.displayName);
         LCUpdaterSetLabelColor(cell.titleLabel, [UIColor labelColor]);
@@ -4204,7 +4204,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
         return;
     }
     UIView *bar = [[UIView alloc] init];
-    bar.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
+    bar.backgroundColor = LCUpdaterSurfaceColor();
     bar.layer.cornerRadius = 16;
     bar.layer.borderWidth = 1.0 / UIScreen.mainScreen.scale;
     bar.layer.borderColor = [UIColor separatorColor].CGColor;
@@ -7357,7 +7357,7 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     UIView *wrap = [[UIView alloc] initWithFrame:CGRectMake(0, 0, MAX(width, 1), 1)];
     UIView *card = [[UIView alloc] init];
     card.translatesAutoresizingMaskIntoConstraints = NO;
-    card.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
+    card.backgroundColor = LCUpdaterSurfaceColor();
     card.layer.cornerRadius = 16;
     card.layer.cornerCurve = kCACornerCurveContinuous;
 
@@ -7372,7 +7372,7 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     UIView *icon = [[UIView alloc] init];
     icon.translatesAutoresizingMaskIntoConstraints = NO;
     icon.backgroundColor = item.isFolder
-        ? [UIColor systemBlueColor]
+        ? LCUpdaterAccentColor()
         : LCUpdaterTweakTileColor(cleanedName);
     icon.layer.cornerRadius = 12;
     icon.layer.cornerCurve = kCACornerCurveContinuous;
@@ -7421,7 +7421,7 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     } else if (updateInfo.available) {
         NSString *version = updateInfo.version.length ? updateInfo.version : LCLocalized(@"new version");
         status.text = LCLocalizedFormat(@"Update available: %@", version);
-        status.textColor = [UIColor systemBlueColor];
+        status.textColor = LCUpdaterAccentColor();
     } else if (updateInfo) {
         status.text = LCLocalized(@"Up to Date");
         status.textColor = [UIColor systemGreenColor];
@@ -7505,7 +7505,7 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     [super viewDidLoad];
     self.title = LCLocalized(@"Manage");
     self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
-    self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    self.view.backgroundColor = LCUpdaterPaperColor();
     self.tableView.rowHeight = UITableViewAutomaticDimension;
     self.tableView.estimatedRowHeight = 58;
     LCApplyCardSectionInset(self.tableView);
@@ -7942,7 +7942,7 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     cell.accessoryType = UITableViewCellAccessoryNone;
     cell.selectionStyle = UITableViewCellSelectionStyleDefault;
     if (row == LCUpdaterTweakManageUpdateCheck) {
-        LCUpdaterStyleManageCell(cell, @"magnifyingglass", [UIColor systemBlueColor], [UIColor systemBlueColor]);
+        LCUpdaterStyleManageCell(cell, @"magnifyingglass", LCUpdaterAccentColor(), LCUpdaterAccentColor());
         cell.textLabel.text = LCLocalized(@"Check for Updates");
         if (_checking) {
             UIActivityIndicatorView *spinner =
@@ -7958,7 +7958,7 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
         return cell;
     }
     if (row == LCUpdaterTweakManageUpdateReinstall) {
-        LCUpdaterStyleManageCell(cell, @"arrow.clockwise", [UIColor systemBlueColor], [UIColor systemBlueColor]);
+        LCUpdaterStyleManageCell(cell, @"arrow.clockwise", LCUpdaterAccentColor(), LCUpdaterAccentColor());
         cell.accessoryView = nil;
         cell.selectionStyle = UITableViewCellSelectionStyleDefault;
         cell.textLabel.text = LCLocalized(@"Reinstall");
@@ -8003,7 +8003,7 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     }
     if (row == LCUpdaterTweakManageUpdateRollback) {
         // 1.5.16: roll back to the newest pre-update backup.
-        LCUpdaterStyleManageCell(cell, @"arrow.uturn.backward", [UIColor systemBlueColor], [UIColor systemBlueColor]);
+        LCUpdaterStyleManageCell(cell, @"arrow.uturn.backward", LCUpdaterAccentColor(), LCUpdaterAccentColor());
         cell.accessoryView = nil;
         cell.accessoryType = UITableViewCellAccessoryNone;
         cell.selectionStyle = UITableViewCellSelectionStyleDefault;
@@ -8011,7 +8011,7 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
         cell.detailTextLabel.text = [self rollbackDetailText];
         return cell;
     }
-    LCUpdaterStyleManageCell(cell, @"arrow.down.circle", [UIColor systemBlueColor], [UIColor systemBlueColor]);
+    LCUpdaterStyleManageCell(cell, @"arrow.down.circle", LCUpdaterAccentColor(), LCUpdaterAccentColor());
     cell.accessoryView = nil;
     NSString *version = _updateInfo.version.length ? _updateInfo.version : LCLocalized(@"new version");
     cell.textLabel.text = LCLocalizedFormat(@"Update to %@", version);
@@ -8053,7 +8053,7 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     }
     if (row == LCUpdaterTweakManageSourceSearchGitHub) {
         LCUpdaterStyleManageCell(cell, @"magnifyingglass",
-                                 [UIColor systemBlueColor], [UIColor systemBlueColor]);
+                                 LCUpdaterAccentColor(), LCUpdaterAccentColor());
         cell.accessoryView = nil;
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         cell.selectionStyle = UITableViewCellSelectionStyleDefault;
@@ -8073,7 +8073,7 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
         return cell;
     }
     LCUpdaterStyleManageCell(cell, _source ? @"arrow.triangle.2.circlepath" : @"plus.circle",
-                             [UIColor systemBlueColor], [UIColor systemBlueColor]);
+                             LCUpdaterAccentColor(), LCUpdaterAccentColor());
     cell.accessoryView = nil;
     cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
     cell.selectionStyle = UITableViewCellSelectionStyleDefault;
@@ -8095,7 +8095,7 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     // History (Hui 2026-12-28: four rows repeating the
     // repo name was noise).
     LCUpdaterStyleManageCell(cell, @"doc.text",
-                             [UIColor systemBlueColor], [UIColor systemBlueColor]);
+                             LCUpdaterAccentColor(), LCUpdaterAccentColor());
     cell.textLabel.text = @"GitHub";
     // No repo subtitle: Current Update Source above
     // already names it (Hui 2026-12-28).
@@ -8114,7 +8114,7 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     // Copy owner/repo + Copy File Path moved to the
     // Current Update Source row's long-press menu.
     LCUpdaterStyleManageCell(cell, @"doc.plaintext",
-                             [UIColor systemBlueColor], [UIColor systemBlueColor]);
+                             LCUpdaterAccentColor(), LCUpdaterAccentColor());
     cell.textLabel.text = LCLocalized(@"View Logs");
     cell.detailTextLabel.text = nil;
     return cell;
@@ -8220,8 +8220,8 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     BOOL moveRow = row == LCUpdaterTweakManageActionMove;
     LCUpdaterStyleManageCell(cell,
                              deleteRow ? @"trash" : moveRow ? @"folder" : @"pencil",
-                             deleteRow ? [UIColor systemRedColor] : [UIColor systemBlueColor],
-                             deleteRow ? [UIColor systemRedColor] : [UIColor systemBlueColor]);
+                             deleteRow ? [UIColor systemRedColor] : LCUpdaterAccentColor(),
+                             deleteRow ? [UIColor systemRedColor] : LCUpdaterAccentColor());
     cell.textLabel.text = deleteRow ? LCLocalized(@"Delete")
         : moveRow ? LCLocalized(@"Move to Folder")
         : LCLocalized(@"Rename");
@@ -9345,7 +9345,7 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
 }
 - (UIView *)inputCardWithFields:(NSArray<UITextField *> *)fields {
     UIView *card = [[UIView alloc] init];
-    card.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
+    card.backgroundColor = LCUpdaterSurfaceColor();
     card.layer.cornerRadius = 16;
     card.layer.cornerCurve = kCACornerCurveContinuous;
     card.translatesAutoresizingMaskIntoConstraints = NO;
@@ -9419,7 +9419,7 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = _item.displayName;
-    self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    self.view.backgroundColor = LCUpdaterPaperColor();
     UILabel *title = [[UILabel alloc] init];
     title.text = _item.displayName;
     title.font = [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline];

@@ -28,11 +28,11 @@
     self = [super initWithStyle:style reuseIdentifier:reuseIdentifier];
     if (self) {
         self.accessoryType = UITableViewCellAccessoryNone;
-        self.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
+        self.backgroundColor = LCUpdaterSurfaceColor();
         _iconView = LCMakeAppIconView();
-        _iconView.layer.cornerRadius = 10; // 44pt icon
+        _iconView.layer.cornerRadius = 12; // 43pt icon, v3
         _titleLabel = [[UILabel alloc] init];
-        _titleLabel.font = LCScaledFont(16, UIFontWeightSemibold);
+        _titleLabel.font = LCScaledFont(14.5, UIFontWeightSemibold);
         _titleLabel.textColor = [UIColor labelColor];
         _titleLabel.numberOfLines = 1;
         _titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
@@ -115,14 +115,14 @@
         [NSLayoutConstraint activateConstraints:@[
             [_iconView.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor constant:kCellMargin],
             [_iconView.centerYAnchor constraintEqualToAnchor:self.contentView.centerYAnchor],
-            _iconWidth = [_iconView.widthAnchor constraintEqualToConstant:44],
-            _iconHeight = [_iconView.heightAnchor constraintEqualToConstant:44],
-            [_iconView.topAnchor constraintGreaterThanOrEqualToAnchor:self.contentView.topAnchor constant:10],
-            [_iconView.bottomAnchor constraintLessThanOrEqualToAnchor:self.contentView.bottomAnchor constant:-10],
+            _iconWidth = [_iconView.widthAnchor constraintEqualToConstant:43],
+            _iconHeight = [_iconView.heightAnchor constraintEqualToConstant:43],
+            [_iconView.topAnchor constraintGreaterThanOrEqualToAnchor:self.contentView.topAnchor constant:8],
+            [_iconView.bottomAnchor constraintLessThanOrEqualToAnchor:self.contentView.bottomAnchor constant:-8],
             [text.leadingAnchor constraintEqualToAnchor:_iconView.trailingAnchor constant:kIconTextGap],
             [text.centerYAnchor constraintEqualToAnchor:self.contentView.centerYAnchor],
-            [text.topAnchor constraintGreaterThanOrEqualToAnchor:self.contentView.topAnchor constant:10],
-            [text.bottomAnchor constraintLessThanOrEqualToAnchor:self.contentView.bottomAnchor constant:-10],
+            [text.topAnchor constraintGreaterThanOrEqualToAnchor:self.contentView.topAnchor constant:8],
+            [text.bottomAnchor constraintLessThanOrEqualToAnchor:self.contentView.bottomAnchor constant:-8],
             [_actionButton.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-kCellMargin],
             [_actionButton.centerYAnchor constraintEqualToAnchor:self.contentView.centerYAnchor]
         ]];
@@ -130,7 +130,7 @@
         _textTrailingToEdge = [text.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-kCellMargin];
         _textTrailingToAction.active = YES;
         // Separator aligned with the text column (16 + 44 + 12).
-        self.separatorInset = UIEdgeInsetsMake(0, 72, 0, 0);
+        self.separatorInset = UIEdgeInsetsMake(0, 73, 0, 0);
     }
     return self;
 }
@@ -449,7 +449,7 @@ static UIColor *LCSourceLetterTileColor(NSString *name) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         palette = @[
-            [UIColor systemBlueColor], [UIColor systemIndigoColor],
+            LCUpdaterAccentColor(), [UIColor systemIndigoColor],
             [UIColor systemPurpleColor], [UIColor systemPinkColor],
             [UIColor systemRedColor], [UIColor systemOrangeColor],
             [UIColor systemGreenColor], [UIColor systemTealColor],
@@ -470,7 +470,7 @@ static UIColor *LCSourceLetterTileColor(NSString *name) {
     self = [super initWithStyle:style reuseIdentifier:reuseIdentifier];
     if (self) {
         self.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-        self.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
+        self.backgroundColor = LCUpdaterSurfaceColor();
         // Icon tile like Browse List rows (44pt, radius 10):
         // dot + two lines alone read as empty (Hui
         // 2026-12-25, twice). Letter label sits under the
@@ -489,9 +489,9 @@ static UIColor *LCSourceLetterTileColor(NSString *name) {
         // as a badge on the tile corner, not part of the icon.
         _statusDot.layer.borderWidth = 1.5;
         _statusDot.layer.borderColor =
-            [UIColor secondarySystemGroupedBackgroundColor].CGColor;
+            LCUpdaterSurfaceColor().CGColor;
         _titleLabel = [[UILabel alloc] init];
-        _titleLabel.font = LCScaledFont(16, UIFontWeightSemibold);
+        _titleLabel.font = LCScaledFont(14.5, UIFontWeightSemibold);
         _titleLabel.textColor = [UIColor labelColor];
         _titleLabel.numberOfLines = 1;
         _titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
@@ -530,8 +530,8 @@ static UIColor *LCSourceLetterTileColor(NSString *name) {
             [_iconView.widthAnchor constraintEqualToConstant:44],
             [_iconView.heightAnchor constraintEqualToConstant:44],
             // Browse List row: 44 tile + 10 top/bottom = 64.
-            [_iconView.topAnchor constraintGreaterThanOrEqualToAnchor:self.contentView.topAnchor constant:10],
-            [_iconView.bottomAnchor constraintLessThanOrEqualToAnchor:self.contentView.bottomAnchor constant:-10],
+            [_iconView.topAnchor constraintGreaterThanOrEqualToAnchor:self.contentView.topAnchor constant:8],
+            [_iconView.bottomAnchor constraintLessThanOrEqualToAnchor:self.contentView.bottomAnchor constant:-8],
             [_letterLabel.centerXAnchor constraintEqualToAnchor:_iconView.centerXAnchor],
             [_letterLabel.centerYAnchor constraintEqualToAnchor:_iconView.centerYAnchor],
             // Health dot on the tile's bottom-right corner.
@@ -541,8 +541,8 @@ static UIColor *LCSourceLetterTileColor(NSString *name) {
             [_statusDot.heightAnchor constraintEqualToConstant:10],
             [text.leadingAnchor constraintEqualToAnchor:_iconView.trailingAnchor constant:kIconTextGap],
             [text.centerYAnchor constraintEqualToAnchor:self.contentView.centerYAnchor],
-            [text.topAnchor constraintGreaterThanOrEqualToAnchor:self.contentView.topAnchor constant:10],
-            [text.bottomAnchor constraintLessThanOrEqualToAnchor:self.contentView.bottomAnchor constant:-10],
+            [text.topAnchor constraintGreaterThanOrEqualToAnchor:self.contentView.topAnchor constant:8],
+            [text.bottomAnchor constraintLessThanOrEqualToAnchor:self.contentView.bottomAnchor constant:-8],
             [text.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-4],
             [self.contentView.heightAnchor constraintGreaterThanOrEqualToConstant:64]
         ]];
@@ -553,7 +553,7 @@ static UIColor *LCSourceLetterTileColor(NSString *name) {
     [super traitCollectionDidChange:previousTraitCollection];
     LCApplyIconBorder(_iconView);
     _statusDot.layer.borderColor =
-        [UIColor secondarySystemGroupedBackgroundColor].CGColor;
+        LCUpdaterSurfaceColor().CGColor;
 }
 - (void)prepareForReuse {
     [super prepareForReuse];
@@ -917,13 +917,13 @@ static UIColor *LCSourceLetterTileColor(NSString *name) {
     self = [super initWithStyle:style reuseIdentifier:reuseIdentifier];
     if (self) {
         self.selectionStyle = UITableViewCellSelectionStyleNone;
-        self.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
+        self.backgroundColor = LCUpdaterSurfaceColor();
         _iconView = [[UIImageView alloc] init];
         _iconView.translatesAutoresizingMaskIntoConstraints = NO;
         _iconView.tintColor = [UIColor tertiaryLabelColor];
         _iconView.contentMode = UIViewContentModeScaleAspectFit;
         _titleLabel = [[UILabel alloc] init];
-        _titleLabel.font = LCScaledFont(16, UIFontWeightSemibold);
+        _titleLabel.font = LCScaledFont(14.5, UIFontWeightSemibold);
         _titleLabel.textColor = [UIColor labelColor];
         _titleLabel.textAlignment = NSTextAlignmentCenter;
         _titleLabel.numberOfLines = 0;
@@ -1105,7 +1105,7 @@ static UIColor *LCSourceLetterTileColor(NSString *name) {
 /// width-independent so rows align.
 CGFloat LCUpdaterGridCellHeight(CGFloat cellWidth) {
     (void)cellWidth;
-    CGFloat height = 10 + 44 + 6 + 10;
+    CGFloat height = 10 + 52 + 6 + 10;
     height += ceil(LCScaledFont(11.5, UIFontWeightMedium).lineHeight);
     height += 2 + ceil(LCScaledFont(9.5, UIFontWeightRegular).lineHeight);
     return height;
@@ -1128,18 +1128,18 @@ CGFloat LCUpdaterGridCellHeight(CGFloat cellWidth) {
     self = [super initWithFrame:frame];
     if (self) {
         self.backgroundColor =
-            [UIColor secondarySystemGroupedBackgroundColor];
+            LCUpdaterSurfaceColor();
         self.contentView.backgroundColor = [UIColor clearColor];
         self.layer.cornerRadius = 16;
         self.layer.cornerCurve = kCACornerCurveContinuous;
         self.clipsToBounds = YES;
         _iconView = LCMakeAppIconView();
         _updateDot = [[UIView alloc] init];
-        _updateDot.backgroundColor = [UIColor systemBlueColor];
+        _updateDot.backgroundColor = LCUpdaterAccentColor();
         _updateDot.layer.cornerRadius = 5;
         _updateDot.layer.borderWidth = 1.5;
         _updateDot.layer.borderColor =
-            [UIColor secondarySystemGroupedBackgroundColor].CGColor;
+            LCUpdaterSurfaceColor().CGColor;
         _updateDot.hidden = YES;
         _updateDot.translatesAutoresizingMaskIntoConstraints = NO;
         _nameLabel = [[UILabel alloc] init];
@@ -1165,15 +1165,15 @@ CGFloat LCUpdaterGridCellHeight(CGFloat cellWidth) {
         text.translatesAutoresizingMaskIntoConstraints = NO;
         UIView *content = [[UIView alloc] init];
         content.backgroundColor = [UIColor clearColor];
-        _iconView.layer.cornerRadius = 44 * 0.225;
+        _iconView.layer.cornerRadius = 15;
         [content addSubview:_iconView];
         [content addSubview:_updateDot];
         [content addSubview:text];
         [NSLayoutConstraint activateConstraints:@[
             [_iconView.topAnchor constraintEqualToAnchor:content.topAnchor constant:10],
             [_iconView.centerXAnchor constraintEqualToAnchor:content.centerXAnchor],
-            [_iconView.widthAnchor constraintEqualToConstant:44],
-            [_iconView.heightAnchor constraintEqualToConstant:44],
+            [_iconView.widthAnchor constraintEqualToConstant:52],
+            [_iconView.heightAnchor constraintEqualToConstant:52],
             [_updateDot.widthAnchor constraintEqualToConstant:10],
             [_updateDot.heightAnchor constraintEqualToConstant:10],
             [_updateDot.topAnchor constraintEqualToAnchor:_iconView.topAnchor constant:-2],
@@ -1201,7 +1201,7 @@ CGFloat LCUpdaterGridCellHeight(CGFloat cellWidth) {
     [super traitCollectionDidChange:previousTraitCollection];
     LCApplyIconBorder(_iconView);
     _updateDot.layer.borderColor =
-        [UIColor secondarySystemGroupedBackgroundColor].CGColor;
+        LCUpdaterSurfaceColor().CGColor;
 }
 - (void)configureName:(NSString *)name
                  meta:(NSString *)meta

@@ -41,7 +41,7 @@ NSString * const kOnboardingSeenKey = @"LCAppUpdaterOnboardingSeen";
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    self.view.backgroundColor = LCUpdaterPaperColor();
     self.modalInPresentation = NO;
 
     _skipButton = [UIButton buttonWithType:UIButtonTypeSystem];
@@ -54,12 +54,12 @@ NSString * const kOnboardingSeenKey = @"LCAppUpdaterOnboardingSeen";
 
     UIView *iconCircle = [[UIView alloc] init];
     iconCircle.translatesAutoresizingMaskIntoConstraints = NO;
-    iconCircle.backgroundColor = [[UIColor systemBlueColor] colorWithAlphaComponent:0.12];
+    iconCircle.backgroundColor = [LCUpdaterAccentColor() colorWithAlphaComponent:0.12];
     iconCircle.layer.cornerRadius = 44;
     iconCircle.layer.cornerCurve = kCACornerCurveContinuous;
     _iconView = [[UIImageView alloc] init];
     _iconView.translatesAutoresizingMaskIntoConstraints = NO;
-    _iconView.tintColor = [UIColor systemBlueColor];
+    _iconView.tintColor = LCUpdaterAccentColor();
     _iconView.contentMode = UIViewContentModeScaleAspectFit;
     [iconCircle addSubview:_iconView];
 
@@ -81,13 +81,13 @@ NSString * const kOnboardingSeenKey = @"LCAppUpdaterOnboardingSeen";
     _dots = [[UIPageControl alloc] init];
     _dots.translatesAutoresizingMaskIntoConstraints = NO;
     _dots.numberOfPages = (NSInteger)[self steps].count;
-    _dots.currentPageIndicatorTintColor = [UIColor systemBlueColor];
+    _dots.currentPageIndicatorTintColor = LCUpdaterAccentColor();
     _dots.pageIndicatorTintColor = [UIColor tertiaryLabelColor];
     _dots.userInteractionEnabled = NO;
 
     _nextButton = [LCUpdaterActionButton buttonWithType:UIButtonTypeCustom];
     _nextButton.translatesAutoresizingMaskIntoConstraints = NO;
-    _nextButton.backgroundColor = [UIColor systemBlueColor];
+    _nextButton.backgroundColor = LCUpdaterAccentColor();
     [_nextButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
     _nextButton.titleLabel.font = LCScaledFont(16, UIFontWeightSemibold);
     _nextButton.titleLabel.adjustsFontForContentSizeCategory = YES;
@@ -258,14 +258,14 @@ NSAttributedString *LCUpdaterConfirmNotesText(NSString *rawNotes);
     UIView *chip = [[UIView alloc] init];
     chip.translatesAutoresizingMaskIntoConstraints = NO;
     chip.backgroundColor = highlighted
-        ? [[UIColor systemBlueColor] colorWithAlphaComponent:0.14]
+        ? [LCUpdaterAccentColor() colorWithAlphaComponent:0.14]
         : [UIColor tertiarySystemFillColor];
     chip.layer.cornerRadius = 14;
     chip.layer.cornerCurve = kCACornerCurveContinuous;
     UILabel *label = [[UILabel alloc] init];
     label.translatesAutoresizingMaskIntoConstraints = NO;
     label.font = LCScaledMono(12, UIFontWeightSemibold);
-    label.textColor = highlighted ? [UIColor systemBlueColor] : [UIColor secondaryLabelColor];
+    label.textColor = highlighted ? LCUpdaterAccentColor() : [UIColor secondaryLabelColor];
     label.numberOfLines = 1;
     label.lineBreakMode = NSLineBreakByTruncatingMiddle;
     label.adjustsFontSizeToFitWidth = YES;
@@ -290,7 +290,7 @@ NSAttributedString *LCUpdaterConfirmNotesText(NSString *rawNotes);
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    self.view.backgroundColor = LCUpdaterPaperColor();
     self.presentationController.delegate = self;
 
     UIImageView *icon = LCMakeAppIconView();
@@ -302,7 +302,7 @@ NSAttributedString *LCUpdaterConfirmNotesText(NSString *rawNotes);
         icon.image = [UIImage systemImageNamed:self.placeholderSymbol
                              withConfiguration:[UIImageSymbolConfiguration
                                  configurationWithPointSize:22 weight:UIImageSymbolWeightRegular]];
-        icon.tintColor = [UIColor systemBlueColor];
+        icon.tintColor = LCUpdaterAccentColor();
         icon.contentMode = UIViewContentModeCenter;
         icon.backgroundColor = [UIColor tertiarySystemFillColor];
         LCApplyIconBorder(icon);
@@ -916,7 +916,7 @@ static void LCUpdaterPresentConfirmSheetAttempt(
                 UISheetPresentationControllerDetent.mediumDetent];
         }
         sheet.sheetPresentationController.prefersGrabberVisible = YES;
-        sheet.sheetPresentationController.preferredCornerRadius = 28;
+        sheet.sheetPresentationController.preferredCornerRadius = 26;
         LCUpdaterApplySolidSheetBackground(sheet);
     }
     __weak UIViewController *weakPresenter = presenter;

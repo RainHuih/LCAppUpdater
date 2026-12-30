@@ -61,7 +61,7 @@ void LCUpdaterApplySolidSheetBackground(UIViewController *controller) {
     if (!controller) {
         return;
     }
-    UIColor *background = [UIColor systemGroupedBackgroundColor];
+    UIColor *background = LCUpdaterPaperColor();
     if (controller.isViewLoaded) {
         controller.view.backgroundColor = background;
         controller.view.opaque = YES;
@@ -80,7 +80,7 @@ void LCUpdaterApplySolidSheetBackground(UIViewController *controller) {
                         UIViewController *strong = weakController;
                         if (strong.isViewLoaded) {
                             strong.view.backgroundColor =
-                                [UIColor systemGroupedBackgroundColor];
+                                LCUpdaterPaperColor();
                             strong.view.opaque = YES;
                             LCUpdaterForceRedrawView(strong.view);
                         }
@@ -620,7 +620,7 @@ NSString *LCUpdaterFittingCacheKey(
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    self.view.backgroundColor = LCUpdaterPaperColor();
     NSMutableArray<UIView *> *rows = [NSMutableArray array];
     if (self.title.length) {
         UILabel *title = [[UILabel alloc] init];
@@ -800,7 +800,7 @@ NSString *LCUpdaterFittingCacheKey(
     // modalInPresentation=YES: a grabber would promise a
     // swipe-to-dismiss the card then refuses.
     self.sheetPresentationController.prefersGrabberVisible = NO;
-    self.sheetPresentationController.preferredCornerRadius = 28;
+    self.sheetPresentationController.preferredCornerRadius = 26;
     LCUpdaterApplySolidSheetBackground(self);
 }
 - (void)dealloc { [[NSNotificationCenter defaultCenter] removeObserver:self]; }
@@ -1837,7 +1837,7 @@ void LCUpdaterPresentWaitingAlertAttempt(UIViewController *host,
         }
         // Both cards are modalInPresentation; no grabber.
         alert.sheetPresentationController.prefersGrabberVisible = NO;
-        alert.sheetPresentationController.preferredCornerRadius = 28;
+        alert.sheetPresentationController.preferredCornerRadius = 26;
         LCUpdaterApplySolidSheetBackground(alert);
     }
     __weak UIViewController *weakHost = host;
@@ -2410,7 +2410,7 @@ void LCUpdaterSetCellIconTile(UITableViewCell *cell,
         ]];
     }
     tile.hidden = NO;
-    tile.image = LCUpdaterIconTileImage(symbol, tint ?: [UIColor systemBlueColor]);
+    tile.image = LCUpdaterIconTileImage(symbol, tint ?: LCUpdaterAccentColor());
     UIEdgeInsets margins = cell.contentView.layoutMargins;
     margins.left = 16 + 29 + 12;
     cell.contentView.layoutMargins = margins;
@@ -2909,7 +2909,7 @@ void LCUpdaterInstallAppListSurfaces(
     tableView.delegate = (id<UITableViewDelegate>)host;
     tableView.prefetchDataSource =
         (id<UITableViewDataSourcePrefetching>)host;
-    tableView.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    tableView.backgroundColor = LCUpdaterPaperColor();
     tableView.rowHeight = UITableViewAutomaticDimension;
     tableView.estimatedRowHeight = estimatedRowHeight;
     tableView.sectionHeaderHeight = sectionHeaderHeight;
@@ -2936,7 +2936,7 @@ void LCUpdaterInstallAppListSurfaces(
     collectionView.delegate = (id<UICollectionViewDelegateFlowLayout>)host;
     collectionView.prefetchDataSource =
         (id<UICollectionViewDataSourcePrefetching>)host;
-    collectionView.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    collectionView.backgroundColor = LCUpdaterPaperColor();
     collectionView.alwaysBounceVertical = YES;
     [collectionView registerClass:[LCUpdaterBrowseGridCell class] forCellWithReuseIdentifier:@"grid"];
     UIRefreshControl *collectionRefresh = [[UIRefreshControl alloc] init];
@@ -3036,7 +3036,7 @@ void LCUpdaterInstallAppListSurfaces(
         // top and bottom exactly.
         _backdrop = [[UIView alloc] init];
         _backdrop.backgroundColor =
-            [UIColor systemGroupedBackgroundColor];
+            LCUpdaterPaperColor();
         _backdrop.opaque = YES;
         _backdrop.translatesAutoresizingMaskIntoConstraints = NO;
         _backdrop.userInteractionEnabled = NO;
@@ -4314,8 +4314,8 @@ const CGFloat kActionPillRadius = 15.0;
 const CGFloat kCurrentBadgeWidth = 40.0;
 const CGFloat kCurrentBadgeHeight = 20.0;
 const CGFloat kAppIconSize = 48.0;
-const CGFloat kCellMargin = 16.0;
-const CGFloat kCellPaddingY = 12.0;
+const CGFloat kCellMargin = 18.0;
+const CGFloat kCellPaddingY = 8.0;
 // 1.5.0: tighter vertical padding for app rows (LCUpdaterAppCell only);
 // other cells keep kCellPaddingY.
 const CGFloat kIconTextGap = 12.0;
@@ -4438,7 +4438,7 @@ NSAttributedString *LCVersionTransitionText(NSString *from, NSString *to, BOOL e
         }]];
     }
     if (to.length) {
-        UIColor *color = emphasizeNew ? [UIColor systemBlueColor] : [UIColor secondaryLabelColor];
+        UIColor *color = emphasizeNew ? LCUpdaterAccentColor() : [UIColor secondaryLabelColor];
         [text appendAttributedString:[[NSAttributedString alloc] initWithString:to attributes:@{
             NSFontAttributeName: font,
             NSForegroundColorAttributeName: color
@@ -5290,6 +5290,41 @@ NSAttributedString *LCDescriptionAttributedString(NSString *description) {
 }
 @end
 
+UIColor *LCUpdaterPaperColor(void) {
+    return [UIColor colorWithDynamicProvider:
+        ^UIColor *(UITraitCollection *traits) {
+            return traits.userInterfaceStyle ==
+                    UIUserInterfaceStyleDark
+                ? [UIColor blackColor]
+                : [UIColor colorWithRed:0.980 green:0.976
+                                   blue:0.965 alpha:1];
+        }];
+}
+UIColor *LCUpdaterSurfaceColor(void) {
+    return [UIColor colorWithDynamicProvider:
+        ^UIColor *(UITraitCollection *traits) {
+            return traits.userInterfaceStyle ==
+                    UIUserInterfaceStyleDark
+                ? [UIColor colorWithRed:0.110 green:0.110
+                                   blue:0.118 alpha:1]
+                : [UIColor whiteColor];
+        }];
+}
+UIColor *LCUpdaterInkColor(void) {
+    return [UIColor colorWithDynamicProvider:
+        ^UIColor *(UITraitCollection *traits) {
+            return traits.userInterfaceStyle ==
+                    UIUserInterfaceStyleDark
+                ? [UIColor whiteColor]
+                : [UIColor colorWithRed:0.078 green:0.078
+                                   blue:0.102 alpha:1];
+        }];
+}
+UIColor *LCUpdaterAccentColor(void) {
+    return [UIColor colorWithRed:0.486 green:0.361
+                            blue:1.0 alpha:1];
+}
+
 /// Single source for action-pill colors. Alpha tints over the
 /// cell background hold up in dark mode (systemBlue/systemOrange
 /// are dynamic); text is the full-strength system color.
@@ -5298,13 +5333,13 @@ static void LCUpdaterPillColors(LCPillStyle style,
                                 UIColor **foreground) {
     switch (style) {
         case LCPillStylePrimary: // Update
-            *background = [UIColor systemBlueColor];
+            *background = LCUpdaterAccentColor();
             *foreground = [UIColor whiteColor];
             break;
         case LCPillStyleSecondary: // Install
-            *background = [[UIColor systemBlueColor]
+            *background = [LCUpdaterAccentColor()
                 colorWithAlphaComponent:0.12];
-            *foreground = [UIColor systemBlueColor];
+            *foreground = LCUpdaterAccentColor();
             break;
         case LCPillStyleReinstall:
             *background = [[UIColor systemOrangeColor]
@@ -6351,12 +6386,12 @@ void LCDismissAndInstall(UIViewController *from, NSURL *url,
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    self.view.backgroundColor = LCUpdaterPaperColor();
     self.modalInPresentation = YES;
     UIActivityIndicatorView *spinner = [[UIActivityIndicatorView alloc]
         initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleLarge];
     spinner.translatesAutoresizingMaskIntoConstraints = NO;
-    spinner.color = [UIColor systemBlueColor];
+    spinner.color = LCUpdaterAccentColor();
     [spinner startAnimating];
     UILabel *title = [[UILabel alloc] init];
     title.translatesAutoresizingMaskIntoConstraints = NO;
@@ -6821,7 +6856,7 @@ void LCUpdaterConfirmEnableDespiteConflicts(
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    self.view.backgroundColor = LCUpdaterPaperColor();
     self.modalInPresentation = YES;
 
     UIView *ring = [[UIView alloc] init];
@@ -6831,7 +6866,7 @@ void LCUpdaterConfirmEnableDespiteConflicts(
     _ringTrackLayer = [CAShapeLayer layer];
     _ringTrackLayer.fillColor = [UIColor clearColor].CGColor;
     _ringTrackLayer.strokeColor =
-        [[UIColor systemBlueColor] colorWithAlphaComponent:0.15].CGColor;
+        [LCUpdaterAccentColor() colorWithAlphaComponent:0.15].CGColor;
     _ringTrackLayer.lineWidth = 4;
     // Butt cap on the progress arc: a round cap extends half
     // the line width before the path start, so the arc tail
@@ -6847,7 +6882,7 @@ void LCUpdaterConfirmEnableDespiteConflicts(
     [ring.layer addSublayer:_ringTrackLayer];
     _ringLayer = [CAShapeLayer layer];
     _ringLayer.fillColor = [UIColor clearColor].CGColor;
-    _ringLayer.strokeColor = [UIColor systemBlueColor].CGColor;
+    _ringLayer.strokeColor = LCUpdaterAccentColor().CGColor;
     _ringLayer.lineWidth = 4;
     _ringLayer.lineCap = kCALineCapButt;
     // CAShapeLayer defaults strokeEnd to 1: setting 0 bare would
@@ -6861,7 +6896,7 @@ void LCUpdaterConfirmEnableDespiteConflicts(
     _ringLayer.hidden = YES;
     [CATransaction commit];
     _ringEndDotLayer = [CAShapeLayer layer];
-    _ringEndDotLayer.fillColor = [UIColor systemBlueColor].CGColor;
+    _ringEndDotLayer.fillColor = LCUpdaterAccentColor().CGColor;
     _ringEndDotLayer.strokeColor = [UIColor clearColor].CGColor;
     _ringEndDotLayer.hidden = YES;
     _ringSpinLayer = [CALayer layer];
@@ -6998,7 +7033,7 @@ void LCUpdaterConfirmEnableDespiteConflicts(
         [UIButtonConfiguration filledButtonConfiguration];
     backgroundConfig.cornerStyle = UIButtonConfigurationCornerStyleFixed;
     backgroundConfig.background.cornerRadius = 14;
-    backgroundConfig.baseBackgroundColor = [UIColor systemBlueColor];
+    backgroundConfig.baseBackgroundColor = LCUpdaterAccentColor();
     backgroundConfig.baseForegroundColor = [UIColor whiteColor];
     backgroundConfig.title = LCLocalized(@"Background");
     backgroundConfig.image =
@@ -7612,7 +7647,7 @@ static void LCUpdaterPresentDownloadProgressAttemptImpl(
                 UISheetPresentationControllerDetent.mediumDetent];
         }
         card.sheetPresentationController.prefersGrabberVisible = NO;
-        card.sheetPresentationController.preferredCornerRadius = 28;
+        card.sheetPresentationController.preferredCornerRadius = 26;
         LCUpdaterApplySolidSheetBackground(card);
     }
     __weak UIViewController *weakHost = host;
@@ -10885,7 +10920,7 @@ void LCUpdaterPresentFullNotes(UIViewController *host, NSString *title, NSString
     textView.selectable = YES;
     textView.font = LCScaledFont(15, UIFontWeightRegular);
     textView.textColor = [UIColor labelColor];
-    textView.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    textView.backgroundColor = LCUpdaterPaperColor();
     textView.textContainerInset = UIEdgeInsetsMake(16, 16, 16, 16);
     // Cap source-controlled notes before the text view,
     // the Markdown parser, and any translation request:
@@ -14116,7 +14151,7 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
         ? [UIColor systemGreenColor]
         : style == LCUpdaterToastStyleInfo ||
               style == LCUpdaterToastStyleProgress
-            ? [UIColor systemBlueColor]
+            ? LCUpdaterAccentColor()
             : [UIColor systemOrangeColor];
     UIButtonConfiguration *config =
         [UIButtonConfiguration plainButtonConfiguration];
@@ -14919,7 +14954,7 @@ UIView *LCMakeAppSummaryHeader(CGFloat width,
     UIView *wrap = [[UIView alloc] initWithFrame:CGRectMake(0, 0, MAX(width, 1), 1)];
     UIView *card = [[UIView alloc] init];
     card.translatesAutoresizingMaskIntoConstraints = NO;
-    card.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
+    card.backgroundColor = LCUpdaterSurfaceColor();
     card.layer.cornerRadius = 16;
     card.layer.cornerCurve = kCACornerCurveContinuous;
     UIImageView *icon = LCMakeAppIconView();
@@ -15031,7 +15066,7 @@ UIView *LCMakeAppSummaryHeader(CGFloat width,
     UILabel *status = [[UILabel alloc] init];
     status.translatesAutoresizingMaskIntoConstraints = NO;
     status.font = LCScaledFont(12, UIFontWeightSemibold);
-    status.textColor = [UIColor systemBlueColor];
+    status.textColor = LCUpdaterAccentColor();
     status.adjustsFontForContentSizeCategory = YES;
     status.numberOfLines = 1;
     status.lineBreakMode = NSLineBreakByTruncatingTail;
@@ -15077,7 +15112,7 @@ UIView *LCMakeAppSummaryHeader(CGFloat width,
         primaryConfig.background.backgroundColor =
             primaryStyle == LCPillStyleReinstall
                 ? [UIColor systemOrangeColor]
-                : [UIColor systemBlueColor];
+                : LCUpdaterAccentColor();
         primaryConfig.background.cornerRadius = 16;
         primaryConfig.baseForegroundColor = [UIColor whiteColor];
         primaryConfig.contentInsets = NSDirectionalEdgeInsetsZero;

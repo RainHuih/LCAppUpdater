@@ -360,7 +360,7 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
     [super viewDidLoad];
     self.title = LCUpdaterIsNativeEmbedded(self)
         ? nil : LCLocalized(@"Installed");
-    self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    self.view.backgroundColor = LCUpdaterPaperColor();
     if (!LCUpdaterIsNativeEmbedded(self)) {
         self.navigationItem.leftBarButtonItem = LCSymbolBarItem(@"xmark", LCLocalized(@"Close"), self, @selector(close));
     }
@@ -1729,11 +1729,11 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
     UIButtonConfiguration *config =
         [UIButtonConfiguration plainButtonConfiguration];
     config.background.backgroundColor = filtering
-        ? [[UIColor systemBlueColor] colorWithAlphaComponent:0.16]
+        ? [LCUpdaterAccentColor() colorWithAlphaComponent:0.16]
         : [UIColor clearColor];
     config.background.cornerRadius = 12;
     config.baseForegroundColor = filtering
-        ? [UIColor systemBlueColor] : [UIColor labelColor];
+        ? LCUpdaterAccentColor() : [UIColor labelColor];
     config.image = [UIImage systemImageNamed:
         @"line.3.horizontal.decrease"
         withConfiguration:[UIImageSymbolConfiguration
@@ -2389,7 +2389,7 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
             [weakSelf startUpdateForMatch:match];
             completionHandler(YES);
         }];
-    update.backgroundColor = [UIColor systemBlueColor];
+    update.backgroundColor = LCUpdaterAccentColor();
     update.image = [UIImage systemImageNamed:@"arrow.down.circle"];
     UISwipeActionsConfiguration *config =
         [UISwipeActionsConfiguration configurationWithActions:@[update]];
@@ -2749,7 +2749,7 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
         gridMeta = [NSString stringWithFormat:@"→ %@",
             LCUpdaterGridPlainVersion(resolution,
                                       installed, installed.version)];
-        gridMetaColor = [UIColor systemBlueColor];
+        gridMetaColor = LCUpdaterAccentColor();
     } else if (match && match.ignored) {
         gridMeta = LCLocalized(@"Ignored");
     } else if (itemStatus ==
@@ -3004,7 +3004,7 @@ void LCUpdaterStyleManageCell(UITableViewCell *cell,
     cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
     cell.detailTextLabel.numberOfLines = 2;
     if (symbol.length) {
-        UIColor *tileTint = tint ?: [UIColor systemBlueColor];
+        UIColor *tileTint = tint ?: LCUpdaterAccentColor();
         // isEqual, not pointer equality: dynamic system
         // colors are not guaranteed singleton instances.
         if ([tileTint isEqual:[UIColor secondaryLabelColor]]) {
@@ -3151,7 +3151,7 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
     [self logManageTiming:@"viewDidLoad-super"];
     self.title = LCLocalized(@"Manage");
     self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
-    self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    self.view.backgroundColor = LCUpdaterPaperColor();
     self.tableView.rowHeight = UITableViewAutomaticDimension;
     self.tableView.estimatedRowHeight = 60;
     LCApplyCardSectionInset(self.tableView);
@@ -4164,8 +4164,8 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
         // Same presentation as tweak Manage's backup row; the
         // detail names the archived previous version it installs.
         LCUpdaterStyleManageCell(cell, @"arrow.uturn.backward",
-                                 [UIColor systemBlueColor],
-                                 [UIColor systemBlueColor]);
+                                 LCUpdaterAccentColor(),
+                                 LCUpdaterAccentColor());
         cell.textLabel.text =
             LCLocalized(@"Roll Back to Previous Version");
         // Name the actual previous version it installs, not
@@ -4222,8 +4222,8 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
     }
     LCUpdaterStyleManageCell(cell,
                              row == LCUpdaterManageActionUpdate ? @"arrow.down.circle" : @"arrow.clockwise",
-                             [UIColor systemBlueColor],
-                             [UIColor systemBlueColor]);
+                             LCUpdaterAccentColor(),
+                             LCUpdaterAccentColor());
     cell.textLabel.text = title;
     cell.detailTextLabel.text = [meta componentsJoinedByString:@" · "];
     // A reused rollback cell must not keep its rollback label.
@@ -4270,8 +4270,8 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
         : (row == LCUpdaterManageSourceChange ? LCLocalized(@"Change Link") : LCLocalized(@"Unlink")));
     LCUpdaterStyleManageCell(cell,
                              symbol,
-                             destructive ? [UIColor systemRedColor] : [UIColor systemBlueColor],
-                             destructive ? [UIColor systemRedColor] : [UIColor systemBlueColor]);
+                             destructive ? [UIColor systemRedColor] : LCUpdaterAccentColor(),
+                             destructive ? [UIColor systemRedColor] : LCUpdaterAccentColor());
     cell.textLabel.text = title;
     LCUpdaterSourceDisplayIdentity *bindingIdentity =
         LCUpdaterDisplayIdentityForBinding(_binding, _displayMap);
@@ -4330,7 +4330,7 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
                 toggle.selectionStyle = UITableViewCellSelectionStyleDefault;
                 toggle.textLabel.numberOfLines = 1;
                 toggle.textLabel.font = LCScaledFont(15, UIFontWeightRegular);
-                toggle.textLabel.textColor = [UIColor systemBlueColor];
+                toggle.textLabel.textColor = LCUpdaterAccentColor();
                 toggle.textLabel.adjustsFontForContentSizeCategory = YES;
                 toggle.textLabel.text = LCLocalized(
                     _descriptionExpanded ? @"Show Less" : @"Show More");
@@ -4348,7 +4348,7 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
                 toggle.selectionStyle = UITableViewCellSelectionStyleDefault;
                 toggle.textLabel.numberOfLines = 1;
                 toggle.textLabel.font = LCScaledFont(15, UIFontWeightRegular);
-                toggle.textLabel.textColor = [UIColor systemBlueColor];
+                toggle.textLabel.textColor = LCUpdaterAccentColor();
                 toggle.textLabel.adjustsFontForContentSizeCategory = YES;
                 toggle.textLabel.text = _descriptionTranslator.toggleTitle;
                 toggle.detailTextLabel.text = nil;
@@ -4419,7 +4419,7 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
                 cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
                                               reuseIdentifier:@"manage-copy"];
             }
-            LCUpdaterStyleManageCell(cell, @"doc.on.doc", [UIColor systemBlueColor], [UIColor systemBlueColor]);
+            LCUpdaterStyleManageCell(cell, @"doc.on.doc", LCUpdaterAccentColor(), LCUpdaterAccentColor());
             cell.textLabel.text = LCLocalized(@"Copy bundle ID");
             cell.detailTextLabel.text = _app.bundleIdentifier;
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
@@ -5199,7 +5199,7 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
     [super viewDidLoad];
     self.title = [self bundleListTitle];
     self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
-    self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    self.view.backgroundColor = LCUpdaterPaperColor();
     [self.tableView registerClass:[LCUpdaterEmptyCell class]
            forCellReuseIdentifier:@"empty"];
     [self.tableView registerClass:[LCUpdaterAppCell class]

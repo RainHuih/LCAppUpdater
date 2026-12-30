@@ -68,6 +68,12 @@ typedef NS_ENUM(NSInteger, LCPillStyle) {
     LCPillStyleNeutral,
     LCPillStyleReinstall
 };
+/// v3 design tokens (SPEC-v3, Hui 2026-12-30): paper +
+/// ink + purple accent; dark mode inverts the same layout.
+UIColor *LCUpdaterPaperColor(void);
+UIColor *LCUpdaterSurfaceColor(void);
+UIColor *LCUpdaterInkColor(void);
+UIColor *LCUpdaterAccentColor(void);
 extern const CGFloat kCellMargin;
 extern const CGFloat kCellPaddingY;
 extern const CGFloat kTextButtonGap;
