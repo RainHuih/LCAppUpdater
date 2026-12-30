@@ -423,8 +423,9 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
     _sectionKinds = @[];
     _headerContainer = [[UIView alloc] init];
     _headerContainer.translatesAutoresizingMaskIntoConstraints = NO;
-    _pageHeader = LCUpdaterPageHeaderView(
-        LCLocalized(@"Updates"), LCLocalized(@"Updates"), nil);
+    _pageHeader = LCUpdaterPageHeaderViewWithInsets(
+        LCLocalized(@"Updates"), LCLocalized(@"Updates"), nil,
+        4, 2);
     _pageHeader.translatesAutoresizingMaskIntoConstraints = NO;
     // Status-filter dropdown + sort/layout control live on the
     // search row (Hui 2026-12-25, same as Browse); counts are
@@ -455,6 +456,9 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
         &tableView, &collectionView,
         &tableRefresh, &collectionRefresh);
     _tableView = tableView;
+    _tableView.sectionHeaderTopPadding = 0;
+    _tableView.sectionFooterHeight = 0;
+    _tableView.estimatedSectionFooterHeight = 0;
     _collectionView = collectionView;
     _tableRefresh = tableRefresh;
     _collectionRefresh = collectionRefresh;
@@ -573,7 +577,7 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
             LCLocalized(@"Import IPA from File")];
     _directDownloadButton.menu = [self directImportMenu];
     _searchBar.placeholder =
-        LCLocalized(@"Search apps, bundle IDs, or sources");
+        LCLocalized(@"Search installed apps");
     @try {
         [_searchBar setValue:LCLocalized(@"Cancel")
                       forKey:@"cancelButtonText"];
@@ -1296,8 +1300,8 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
         _sectionKinds[(NSUInteger)indexPath.section]
                 .integerValue ==
             LCUpdaterInstalledSectionHero) {
-        // Card 128 + top margin 16, locked (cap 1.0).
-        return 144;
+        // Card 126 + top margin 8, locked (cap 1.0).
+        return 134;
     }
     return [self installedRowHeight];
 }
@@ -2706,7 +2710,13 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
     heightForHeaderInSection:(NSInteger)section {
     if (![self tableView:tableView
             titleForHeaderInSection:section].length) {
-        return 12;
+        // Hero section: no header block at all, the card
+        // top margin alone sets search->hero = 16.
+        NSInteger kind = section >= 0 &&
+                section < (NSInteger)_sectionKinds.count
+            ? _sectionKinds[(NSUInteger)section].integerValue
+            : -1;
+        return kind == LCUpdaterInstalledSectionHero ? 0 : 12;
     }
     // Updates inbox kicker line above the section title.
     NSInteger kind = section >= 0 &&
@@ -2755,7 +2765,9 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
 - (CGFloat)tableView:(UITableView *)tableView
     heightForFooterInSection:(NSInteger)section {
     (void)tableView; (void)section;
-    return 12;
+    // Prototype .sec margin-top 16 lives in the next
+    // header's label top inset; a footer would stack.
+    return 0;
 }
 - (UIView *)tableView:(UITableView *)tableView
     viewForFooterInSection:(NSInteger)section {
@@ -2792,6 +2804,27 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
 /// dequeue. Action handler/icon stay per-configure (cheap,
 /// identity-bound). Ignored/hasUpdate ride in the key: they
 /// can flip on the same match object without a new snapshot.
+/// Prototype subtitle is version · size · source name
+/// only: an .ipa/.tipa asset filename riding in the
+/// source identity (direct-link sources) or version
+/// string never shows. Drops whole " · " segments that
+/// are filenames; a lone filename yields nil.
+static NSString *LCUpdaterMetaPartWithoutIPAFileName(
+        NSString *part) {
+    if (!part.length) { return part; }
+    NSMutableArray<NSString *> *kept = [NSMutableArray array];
+    for (NSString *segment in
+         [part componentsSeparatedByString:@" · "]) {
+        NSString *lower = segment.lowercaseString;
+        if ([lower hasSuffix:@".ipa"] ||
+            [lower hasSuffix:@".tipa"]) {
+            continue;
+        }
+        [kept addObject:segment];
+    }
+    return kept.count
+        ? [kept componentsJoinedByString:@" · "] : nil;
+}
 - (NSDictionary *)rowModelForItem:(id)item
                         installed:(LCInstalledApp *)installed
                             match:(LCAppUpdateMatch *)match {
@@ -2830,8 +2863,11 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
     // Version + size complete, source name last and
     // truncatable (prototype subtitle order).
     if (sizeText.length) { [sourceParts addObject:sizeText]; }
-    if (identity.wideDisplayName.length) {
-        [sourceParts addObject:identity.wideDisplayName];
+    NSString *sourceName =
+        LCUpdaterMetaPartWithoutIPAFileName(
+            identity.wideDisplayName);
+    if (sourceName.length) {
+        [sourceParts addObject:sourceName];
     }
     // No real launch/open action exists for LC-hosted apps,
     // so the gray pill is Manage; Update only when actually
@@ -2840,8 +2876,10 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
         resolution.hasAllowedDownload && targetVersion;
     NSAttributedString *meta = LCUpdaterAppCellMetaAttributedLocked(
         isUpdate ? (installed.version ?: @"?") : nil,
-        match ? (LCUpdaterResolutionListVersionString(
-                     resolution, installed, installed.version)
+        match ? (LCUpdaterMetaPartWithoutIPAFileName(
+                     LCUpdaterResolutionListVersionString(
+                         resolution, installed,
+                         installed.version))
                      ?: @"?")
               : (installed.version ?: @"?"),
         isUpdate && !match.ignored,

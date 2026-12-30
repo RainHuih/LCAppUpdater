@@ -5489,6 +5489,12 @@ void LCUpdaterUpdatePageHeader(UIView *header,
 UIView *LCUpdaterPageHeaderView(NSString *kicker,
                                 NSString *title,
                                 NSString *meta) {
+    return LCUpdaterPageHeaderViewWithInsets(
+        kicker, title, meta, 12, 4);
+}
+UIView *LCUpdaterPageHeaderViewWithInsets(
+        NSString *kicker, NSString *title, NSString *meta,
+        CGFloat topInset, CGFloat bottomInset) {
     UIView *header = [[UIView alloc] init];
     header.backgroundColor = [UIColor clearColor];
     UILabel *k = [[UILabel alloc] init];
@@ -5531,10 +5537,10 @@ UIView *LCUpdaterPageHeaderView(NSString *kicker,
                            constant:-16],
         [stack.topAnchor
             constraintEqualToAnchor:header.topAnchor
-                           constant:12],
+                           constant:topInset],
         [stack.bottomAnchor
             constraintEqualToAnchor:header.bottomAnchor
-                           constant:-4],
+                           constant:-bottomInset],
     ]];
     LCUpdaterUpdatePageHeader(header, kicker, title, meta);
     return header;

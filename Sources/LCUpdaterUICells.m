@@ -1069,10 +1069,11 @@ static UIColor *LCSourceLetterTileColor(NSString *name) {
     [_notesButton addTarget:self
                      action:@selector(notesTapped)
            forControlEvents:UIControlEventTouchUpInside];
-    // Hero anatomy: icon 44 r12 left, name/meta right of
-    // it, Update/What's New capsules h36 below.
-    _iconView.translatesAutoresizingMaskIntoConstraints = NO;
-    for (UIView *view in @[_iconView, _titleLabel, _metaLabel,
+    // Hero anatomy (prototype screen0): no icon, name/meta
+    // left-aligned on the card 16 line, Update/What's New
+    // capsules h36 below. iconView stays off-card;
+    // applyIcon: remains a harmless no-op visually.
+    for (UIView *view in @[_titleLabel, _metaLabel,
                            _updateButton, _notesButton]) {
         [_card addSubview:view];
     }
@@ -1083,23 +1084,18 @@ static UIColor *LCSourceLetterTileColor(NSString *name) {
         [_card.trailingAnchor
             constraintEqualToAnchor:self.contentView.trailingAnchor
                            constant:-16],
+        // Search field bottom -> card top = 16 total:
+        // row pad 6 + content inset gap 2 + this 8
+        // (hero section header height is 0).
         [_card.topAnchor
             constraintEqualToAnchor:self.contentView.topAnchor
-                           constant:16],
+                           constant:8],
         [_card.bottomAnchor
             constraintEqualToAnchor:self.contentView.bottomAnchor
                            constant:0],
-        [_iconView.leadingAnchor
+        [_titleLabel.leadingAnchor
             constraintEqualToAnchor:_card.leadingAnchor
                            constant:16],
-        [_iconView.topAnchor
-            constraintEqualToAnchor:_card.topAnchor
-                           constant:16],
-        [_iconView.widthAnchor constraintEqualToConstant:44],
-        [_iconView.heightAnchor constraintEqualToConstant:44],
-        [_titleLabel.leadingAnchor
-            constraintEqualToAnchor:_iconView.trailingAnchor
-                           constant:12],
         [_titleLabel.trailingAnchor
             constraintEqualToAnchor:_card.trailingAnchor
                            constant:-16],
@@ -1116,11 +1112,8 @@ static UIColor *LCSourceLetterTileColor(NSString *name) {
             constraintEqualToAnchor:_card.leadingAnchor
                            constant:16],
         [_updateButton.topAnchor
-            constraintEqualToAnchor:_iconView.bottomAnchor
+            constraintEqualToAnchor:_metaLabel.bottomAnchor
                            constant:16],
-        [_updateButton.topAnchor
-            constraintGreaterThanOrEqualToAnchor:_metaLabel.bottomAnchor
-                           constant:12],
         [_updateButton.heightAnchor constraintEqualToConstant:36],
         [_updateButton.bottomAnchor
             constraintEqualToAnchor:_card.bottomAnchor

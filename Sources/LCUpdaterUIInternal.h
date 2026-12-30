@@ -91,6 +91,14 @@ void LCUpdaterApplyPrototypeTableStyle(UITableView *tableView);
 UIView *LCUpdaterPageHeaderView(NSString * _Nullable kicker,
                                 NSString * _Nullable title,
                                 NSString * _Nullable meta);
+/// Same header with caller top/bottom insets (Updates
+/// inbox tightens both against prototype screen0;
+/// other pages keep the default 12/4 above).
+UIView *LCUpdaterPageHeaderViewWithInsets(
+    NSString * _Nullable kicker,
+    NSString * _Nullable title,
+    NSString * _Nullable meta,
+    CGFloat topInset, CGFloat bottomInset);
 void LCUpdaterInstallSecondaryPageHeader(
     UIViewController *controller);
 void LCUpdaterUpdatePageHeader(UIView *header,
