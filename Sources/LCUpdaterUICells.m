@@ -970,34 +970,57 @@ static UIColor *LCSourceLetterTileColor(NSString *name) {
     _metaLabel.adjustsFontForContentSizeCategory = YES;
     _updateButton = [UIButton buttonWithType:UIButtonTypeCustom];
     _updateButton.translatesAutoresizingMaskIntoConstraints = NO;
-    _updateButton.backgroundColor = [UIColor whiteColor];
-    _updateButton.layer.cornerRadius = 20;
-    [_updateButton setTitleColor:
+    // Configuration owns insets/background/font: the legacy
+    // contentEdgeInsets is deprecated (iOS 15) and ignored
+    // once a configuration is set.
+    UIButtonConfiguration *updateConfig =
+        [UIButtonConfiguration plainButtonConfiguration];
+    updateConfig.background.backgroundColor =
+        [UIColor whiteColor];
+    updateConfig.background.cornerRadius = 20;
+    updateConfig.baseForegroundColor =
         [UIColor colorWithRed:0x5E / 255.0 green:0x5C / 255.0
-                         blue:0xE6 / 255.0 alpha:1]
-                        forState:UIControlStateNormal];
-    _updateButton.titleLabel.font =
-        LCScaledFont(14, UIFontWeightBold);
+                         blue:0xE6 / 255.0 alpha:1];
+    updateConfig.contentInsets =
+        NSDirectionalEdgeInsetsMake(0, 20, 0, 20);
+    updateConfig.titleTextAttributesTransformer =
+        ^NSDictionary<NSAttributedStringKey, id> *
+        (NSDictionary<NSAttributedStringKey, id> *attributes) {
+            NSMutableDictionary<NSAttributedStringKey, id> *updated =
+                [attributes mutableCopy];
+            updated[NSFontAttributeName] =
+                LCScaledFont(14, UIFontWeightBold);
+            return updated;
+        };
+    _updateButton.configuration = updateConfig;
     _updateButton.titleLabel.adjustsFontForContentSizeCategory = YES;
-    _updateButton.contentEdgeInsets =
-        UIEdgeInsetsMake(0, 20, 0, 20);
     [_updateButton addTarget:self
                       action:@selector(updateTapped)
             forControlEvents:UIControlEventTouchUpInside];
     _notesButton = [UIButton buttonWithType:UIButtonTypeCustom];
     _notesButton.translatesAutoresizingMaskIntoConstraints = NO;
-    _notesButton.backgroundColor = [UIColor clearColor];
-    _notesButton.layer.cornerRadius = 20;
-    _notesButton.layer.borderWidth = 1.5;
-    _notesButton.layer.borderColor =
-        [[UIColor whiteColor] colorWithAlphaComponent:0.6].CGColor;
-    [_notesButton setTitleColor:[UIColor whiteColor]
-                       forState:UIControlStateNormal];
-    _notesButton.titleLabel.font =
-        LCScaledFont(14, UIFontWeightSemibold);
+    UIButtonConfiguration *notesConfig =
+        [UIButtonConfiguration plainButtonConfiguration];
+    notesConfig.background.backgroundColor =
+        [UIColor clearColor];
+    notesConfig.background.cornerRadius = 20;
+    notesConfig.background.strokeWidth = 1.5;
+    notesConfig.background.strokeColor =
+        [[UIColor whiteColor] colorWithAlphaComponent:0.6];
+    notesConfig.baseForegroundColor = [UIColor whiteColor];
+    notesConfig.contentInsets =
+        NSDirectionalEdgeInsetsMake(0, 16, 0, 16);
+    notesConfig.titleTextAttributesTransformer =
+        ^NSDictionary<NSAttributedStringKey, id> *
+        (NSDictionary<NSAttributedStringKey, id> *attributes) {
+            NSMutableDictionary<NSAttributedStringKey, id> *updated =
+                [attributes mutableCopy];
+            updated[NSFontAttributeName] =
+                LCScaledFont(14, UIFontWeightSemibold);
+            return updated;
+        };
+    _notesButton.configuration = notesConfig;
     _notesButton.titleLabel.adjustsFontForContentSizeCategory = YES;
-    _notesButton.contentEdgeInsets =
-        UIEdgeInsetsMake(0, 16, 0, 16);
     [_notesButton addTarget:self
                      action:@selector(notesTapped)
            forControlEvents:UIControlEventTouchUpInside];
