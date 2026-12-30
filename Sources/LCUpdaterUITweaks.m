@@ -9396,6 +9396,10 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
         : [UIButtonConfiguration grayButtonConfiguration];
     config.cornerStyle = UIButtonConfigurationCornerStyleFixed;
     config.background.cornerRadius = 14;
+    if (primary) {
+        config.baseBackgroundColor = LCUpdaterAccentColor();
+        config.baseForegroundColor = [UIColor whiteColor];
+    }
     config.title = title;
     // Font through the configuration: titleLabel.font is
     // overwritten whenever UIKit reapplies it.

@@ -512,7 +512,7 @@ typedef NS_ENUM(NSInteger, LCSyncPasswordMode) {
     // Warning / strength / action-pill rows run well past
     // 44; a 44 estimate made the scroll position jump as
     // real heights landed.
-    self.tableView.estimatedRowHeight = 56;
+    self.tableView.estimatedRowHeight = 48;
     self.tableView.keyboardDismissMode =
         UIScrollViewKeyboardDismissModeOnDrag;
     self.tableView.sectionHeaderTopPadding = 2;
@@ -963,13 +963,14 @@ static NSNumber *LCSyncCount(NSDictionary *counts,
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = LCLocalized(@"Cloud Sync");
+    self.tableView.backgroundColor = LCUpdaterPaperColor();
     self.navigationItem.largeTitleDisplayMode =
         UINavigationItemLargeTitleDisplayModeNever;
     self.tableView.rowHeight = UITableViewAutomaticDimension;
     // Warning / strength / action-pill rows run well past
     // 44; a 44 estimate made the scroll position jump as
     // real heights landed.
-    self.tableView.estimatedRowHeight = 56;
+    self.tableView.estimatedRowHeight = 48;
     self.tableView.keyboardDismissMode =
         UIScrollViewKeyboardDismissModeOnDrag;
     self.tableView.sectionHeaderTopPadding = 2;

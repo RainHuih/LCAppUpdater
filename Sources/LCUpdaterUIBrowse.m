@@ -4253,6 +4253,8 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = LCLocalized(@"Link App");
+    self.tableView.backgroundColor = LCUpdaterPaperColor();
+    self.view.backgroundColor = LCUpdaterPaperColor();
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
     return 2;

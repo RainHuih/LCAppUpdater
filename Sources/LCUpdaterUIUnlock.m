@@ -212,6 +212,8 @@
         [UIButtonConfiguration filledButtonConfiguration];
     unlockConfig.cornerStyle = UIButtonConfigurationCornerStyleFixed;
     unlockConfig.background.cornerRadius = 14;
+    unlockConfig.baseBackgroundColor = LCUpdaterAccentColor();
+    unlockConfig.baseForegroundColor = [UIColor whiteColor];
     unlockConfig.title = self.showsFields ? LCLocalized(@"Unlock")
                                            : LCLocalized(@"OK");
     _unlockButton.configuration = unlockConfig;

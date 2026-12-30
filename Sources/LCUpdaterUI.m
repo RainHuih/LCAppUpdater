@@ -487,7 +487,7 @@ NSString *LCUpdaterFittingCacheKey(
     if (!_textFields) { _textFields = [NSMutableArray array]; }
     UITextField *field = [[UITextField alloc] init];
     field.translatesAutoresizingMaskIntoConstraints = NO;
-    field.backgroundColor = [UIColor secondarySystemBackgroundColor];
+    field.backgroundColor = LCUpdaterSurfaceColor();
     field.layer.cornerRadius = 12;
     field.layer.cornerCurve = kCACornerCurveContinuous;
     field.leftView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 12, 1)];
@@ -517,6 +517,8 @@ NSString *LCUpdaterFittingCacheKey(
         config.baseForegroundColor = [UIColor whiteColor];
     } else if (primary) {
         config = [UIButtonConfiguration filledButtonConfiguration];
+        config.baseBackgroundColor = LCUpdaterAccentColor();
+        config.baseForegroundColor = [UIColor whiteColor];
     } else {
         config = [UIButtonConfiguration grayButtonConfiguration];
     }
@@ -2361,11 +2363,11 @@ UIImage *LCUpdaterIconTileImage(NSString *symbol, UIColor *tint) {
         format.opaque = NO;
         UIGraphicsImageRenderer *renderer =
             [[UIGraphicsImageRenderer alloc]
-                initWithSize:CGSizeMake(29, 29) format:format];
+                initWithSize:CGSizeMake(28, 28) format:format];
         UIImage *tile = [renderer
             imageWithActions:^(__unused UIGraphicsImageRendererContext *ctx) {
                 UIBezierPath *path = [UIBezierPath
-                    bezierPathWithRoundedRect:CGRectMake(0, 0, 29, 29)
+                    bezierPathWithRoundedRect:CGRectMake(0, 0, 28, 28)
                                  cornerRadius:7];
                 [fill setFill];
                 [path fill];
@@ -2376,8 +2378,8 @@ UIImage *LCUpdaterIconTileImage(NSString *symbol, UIColor *tint) {
                 CGSize fitted = CGSizeMake(size.width * scale,
                                            size.height * scale);
                 [glyph drawInRect:CGRectMake(
-                    (29 - fitted.width) / 2,
-                    (29 - fitted.height) / 2,
+                    (28 - fitted.width) / 2,
+                    (28 - fitted.height) / 2,
                     fitted.width, fitted.height)];
             }];
         [asset registerImage:tile withTraitCollection:traits];
@@ -2403,18 +2405,18 @@ void LCUpdaterSetCellIconTile(UITableViewCell *cell,
         tile.clipsToBounds = YES;
         [cell.contentView addSubview:tile];
         [NSLayoutConstraint activateConstraints:@[
-            [tile.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:16],
+            [tile.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:18],
             [tile.centerYAnchor constraintEqualToAnchor:cell.contentView.centerYAnchor],
-            [tile.widthAnchor constraintEqualToConstant:29],
-            [tile.heightAnchor constraintEqualToConstant:29],
+            [tile.widthAnchor constraintEqualToConstant:28],
+            [tile.heightAnchor constraintEqualToConstant:28],
         ]];
     }
     tile.hidden = NO;
     tile.image = LCUpdaterIconTileImage(symbol, tint ?: LCUpdaterAccentColor());
     UIEdgeInsets margins = cell.contentView.layoutMargins;
-    margins.left = 16 + 29 + 12;
+    margins.left = 18 + 28 + 12;
     cell.contentView.layoutMargins = margins;
-    cell.separatorInset = UIEdgeInsetsMake(0, 16 + 29 + 12, 0, 0);
+    cell.separatorInset = UIEdgeInsetsMake(0, 18 + 28 + 12, 0, 0);
 }
 
 void LCUpdaterHideCellIconTile(UITableViewCell *cell) {
@@ -2450,7 +2452,7 @@ void LCUpdaterStyleSettingsCell(UITableViewCell *cell) {
     cell.contentView.layoutMargins = margins;
     margins.right = cell.layoutMargins.right;
     cell.layoutMargins = margins;
-    cell.textLabel.font = LCScaledFont(16, UIFontWeightRegular);
+    cell.textLabel.font = LCScaledFont(14.5, UIFontWeightRegular);
     cell.textLabel.adjustsFontForContentSizeCategory = YES;
     cell.detailTextLabel.font = LCScaledFont(12, UIFontWeightRegular);
     cell.detailTextLabel.adjustsFontForContentSizeCategory = YES;
@@ -2468,7 +2470,7 @@ void LCUpdaterStyleSettingsCell(UITableViewCell *cell) {
     LCUpdaterHideCellIconTile(cell);
     // Separator aligns with the text column (margin + 29pt
     // icon tile + 12pt gap), iOS Settings style.
-    cell.separatorInset = UIEdgeInsetsMake(0, kCellMargin + 29 + 12, 0, 0);
+    cell.separatorInset = UIEdgeInsetsMake(0, kCellMargin + 28 + 12, 0, 0);
 }
 
 void LCUpdaterHideScrollEdgeEffects(UIScrollView *scrollView) {
@@ -4314,7 +4316,7 @@ const CGFloat kActionPillHeight = 30.0;
 const CGFloat kActionPillRadius = 15.0;
 const CGFloat kCurrentBadgeWidth = 40.0;
 const CGFloat kCurrentBadgeHeight = 20.0;
-const CGFloat kAppIconSize = 48.0;
+const CGFloat kAppIconSize = 43.0;
 const CGFloat kCellMargin = 18.0;
 const CGFloat kCellPaddingY = 8.0;
 // 1.5.0: tighter vertical padding for app rows (LCUpdaterAppCell only);

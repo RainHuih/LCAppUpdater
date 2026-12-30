@@ -321,6 +321,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
 
 - (void)viewDidLoad {
     [super viewDidLoad];
+    self.tableView.backgroundColor = LCUpdaterPaperColor();
     // Self-sizing rows: GitHub search candidates carry a second
     // score/reason line that a fixed 44pt row would clip.
     self.tableView.rowHeight = UITableViewAutomaticDimension;
@@ -453,10 +454,11 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = LCLocalized(@"About Tokens");
+    self.tableView.backgroundColor = LCUpdaterPaperColor();
     self.navigationItem.largeTitleDisplayMode =
         UINavigationItemLargeTitleDisplayModeNever;
     self.tableView.rowHeight = UITableViewAutomaticDimension;
-    self.tableView.estimatedRowHeight = 56;
+    self.tableView.estimatedRowHeight = 48;
     LCApplyCardSectionInset(self.tableView);
 }
 
@@ -563,6 +565,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = LCLocalized(@"Translation");
+    self.tableView.backgroundColor = LCUpdaterPaperColor();
     self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
     self.tableView.rowHeight = UITableViewAutomaticDimension;
     self.tableView.estimatedRowHeight = 44;
