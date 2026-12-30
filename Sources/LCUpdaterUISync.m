@@ -488,7 +488,7 @@ typedef NS_ENUM(NSInteger, LCSyncPasswordMode) {
 - (instancetype)initWithMode:(LCSyncPasswordMode)mode
                   onFinished:(void (^)(BOOL, BOOL, NSDictionary *,
                                        NSString *))onFinished {
-    self = [super initWithStyle:UITableViewStyleInsetGrouped];
+    self = [super initWithStyle:UITableViewStylePlain];
     if (self) {
         _mode = mode;
         _onFinished = [onFinished copy];
@@ -501,6 +501,10 @@ typedef NS_ENUM(NSInteger, LCSyncPasswordMode) {
 
 - (void)viewDidLoad {
     [super viewDidLoad];
+    if ([self isKindOfClass:[UITableViewController class]]) {
+        LCUpdaterApplyPrototypeTableStyle(
+            ((UITableViewController *)self).tableView);
+    }
     self.title = _mode == LCSyncPasswordModeChange
         ? LCLocalized(@"Change Password")
         : (_mode == LCSyncPasswordModeReset
@@ -515,12 +519,13 @@ typedef NS_ENUM(NSInteger, LCSyncPasswordMode) {
     self.tableView.estimatedRowHeight = 48;
     self.tableView.keyboardDismissMode =
         UIScrollViewKeyboardDismissModeOnDrag;
-    self.tableView.sectionHeaderTopPadding = 2;
+    self.tableView.sectionHeaderTopPadding = 0;
     LCApplyCardSectionInset(self.tableView);
 }
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    LCUpdaterInstallSecondaryPageHeader(self);
     if (_busy) {
         // Re-lock after a page pushed over the busy form
         // (viewWillDisappear restored the shared gesture
@@ -952,7 +957,7 @@ static NSNumber *LCSyncCount(NSDictionary *counts,
 }
 
 - (instancetype)init {
-    self = [super initWithStyle:UITableViewStyleInsetGrouped];
+    self = [super initWithStyle:UITableViewStylePlain];
     if (self) {
         _password = @"";
         _confirm = @"";
@@ -962,6 +967,10 @@ static NSNumber *LCSyncCount(NSDictionary *counts,
 
 - (void)viewDidLoad {
     [super viewDidLoad];
+    if ([self isKindOfClass:[UITableViewController class]]) {
+        LCUpdaterApplyPrototypeTableStyle(
+            ((UITableViewController *)self).tableView);
+    }
     self.title = LCLocalized(@"Cloud Sync");
     self.tableView.backgroundColor = LCUpdaterPaperColor();
     self.navigationItem.largeTitleDisplayMode =
@@ -973,7 +982,7 @@ static NSNumber *LCSyncCount(NSDictionary *counts,
     self.tableView.estimatedRowHeight = 48;
     self.tableView.keyboardDismissMode =
         UIScrollViewKeyboardDismissModeOnDrag;
-    self.tableView.sectionHeaderTopPadding = 2;
+    self.tableView.sectionHeaderTopPadding = 0;
     LCApplyCardSectionInset(self.tableView);
 }
 
@@ -987,6 +996,7 @@ static NSNumber *LCSyncCount(NSDictionary *counts,
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    LCUpdaterInstallSecondaryPageHeader(self);
     // Token / sync state may have changed on another page.
     _statusSignature = [self statusSignature];
     [self.tableView reloadData];

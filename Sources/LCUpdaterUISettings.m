@@ -307,7 +307,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
                       options:(NSArray<NSString *> *)options
                 selectedIndex:(NSInteger)selectedIndex
                      onSelect:(void (^)(NSInteger index))onSelect {
-    self = [super initWithStyle:UITableViewStyleInsetGrouped];
+    self = [super initWithStyle:UITableViewStylePlain];
     if (self) {
         self.title = title;
         _footer = [footer copy];
@@ -321,6 +321,10 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
 
 - (void)viewDidLoad {
     [super viewDidLoad];
+    if ([self isKindOfClass:[UITableViewController class]]) {
+        LCUpdaterApplyPrototypeTableStyle(
+            ((UITableViewController *)self).tableView);
+    }
     self.tableView.backgroundColor = LCUpdaterPaperColor();
     // Self-sizing rows: GitHub search candidates carry a second
     // score/reason line that a fixed 44pt row would clip.
@@ -394,8 +398,10 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     static NSString *reuseID = @"LCUpdaterChoiceCell";
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:reuseID];
+    cell.backgroundColor = LCUpdaterPaperColor();
     if (!cell) {
         cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:reuseID];
+        cell.backgroundColor = LCUpdaterPaperColor();
     }
     LCUpdaterStyleSettingsCell(cell);
     // No icon tile on choice rows: text sits at the plain
@@ -453,6 +459,10 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
 
 - (void)viewDidLoad {
     [super viewDidLoad];
+    if ([self isKindOfClass:[UITableViewController class]]) {
+        LCUpdaterApplyPrototypeTableStyle(
+            ((UITableViewController *)self).tableView);
+    }
     self.title = LCLocalized(@"About Tokens");
     self.tableView.backgroundColor = LCUpdaterPaperColor();
     self.navigationItem.largeTitleDisplayMode =
@@ -564,6 +574,10 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
 
 - (void)viewDidLoad {
     [super viewDidLoad];
+    if ([self isKindOfClass:[UITableViewController class]]) {
+        LCUpdaterApplyPrototypeTableStyle(
+            ((UITableViewController *)self).tableView);
+    }
     self.title = LCLocalized(@"Translation");
     self.tableView.backgroundColor = LCUpdaterPaperColor();
     self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
@@ -660,6 +674,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
 }
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    LCUpdaterInstallSecondaryPageHeader(self);
     if (!_translationHasAppeared) {
         _translationHasAppeared = YES;
         [self.tableView reloadData];
@@ -737,9 +752,11 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
 - (UITableViewCell *)tableView:(UITableView *)tableView
          cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"tr"];
+    cell.backgroundColor = LCUpdaterPaperColor();
     if (!cell) {
         cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1
                                       reuseIdentifier:@"tr"];
+        cell.backgroundColor = LCUpdaterPaperColor();
     }
     // Shared style also hides any tile left by reuse (all rows
     // share the @"tr" identifier); each branch sets its tile.
@@ -1364,7 +1381,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     NSInteger _settingsPage;
 }
 - (instancetype)initWithSettingsPage:(NSInteger)page {
-    self = [super initWithStyle:UITableViewStyleInsetGrouped];
+    self = [super initWithStyle:UITableViewStylePlain];
     if (self) { _settingsPage = page; }
     return self;
 }
@@ -1376,6 +1393,10 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
+    if ([self isKindOfClass:[UITableViewController class]]) {
+        LCUpdaterApplyPrototypeTableStyle(
+            ((UITableViewController *)self).tableView);
+    }
     if (_settingsPage != 0) {
         // Subpage title matches its entry row name/scope.
         NSArray<NSString *> *titles = @[@"",
@@ -1400,7 +1421,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     self.tableView.estimatedRowHeight = 48;
     // Compact grouping: inset-grouped defaults leave
     // large gaps between the seven sections.
-    self.tableView.sectionHeaderTopPadding = 2;
+    self.tableView.sectionHeaderTopPadding = 0;
     LCApplyCardSectionInset(self.tableView);
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(selfUpdateChanged) name:LCUpdaterSelfUpdateDidChangeNotification object:nil];
     // Sources/snapshot changes touch no header state and
@@ -1497,6 +1518,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
 }
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    LCUpdaterInstallSecondaryPageHeader(self);
     // Only the main page is a root page (nav bar hidden);
     // Plan A subpages reuse this class and must show the
     // bar with title + back button (Hui 2026-12-26:
@@ -1990,169 +2012,74 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
 }
 
 - (UIView *)makeHeaderCardWithWidth:(CGFloat)width {
-    LCUpdaterSelfUpdateInfo *info = [LCUpdaterSelfUpdate sharedUpdater].latestInfo;
-    UIView *wrap = [[UIView alloc] initWithFrame:CGRectMake(0, 0, MAX(width, 1), 1)];
-    UIView *card = [[UIView alloc] init];
-    card.translatesAutoresizingMaskIntoConstraints = NO;
-    card.backgroundColor = LCUpdaterSurfaceColor();
-    card.layer.cornerRadius = 20;
-    card.layer.cornerCurve = kCACornerCurveContinuous;
-    UIImageView *icon = [[UIImageView alloc] init];
-    icon.translatesAutoresizingMaskIntoConstraints = NO;
-    UIImageSymbolConfiguration *config = [UIImageSymbolConfiguration configurationWithPointSize:26 weight:UIImageSymbolWeightSemibold];
-    icon.image = [UIImage systemImageNamed:@"arrow.down.app" withConfiguration:config] ?: [UIImage systemImageNamed:@"arrow.down.circle"];
-    // Solid tile + white glyph, same language as the row
-    // icon tiles below.
-    icon.tintColor = [UIColor whiteColor];
-    icon.contentMode = UIViewContentModeCenter;
-    icon.backgroundColor = LCUpdaterAccentColor();
-    icon.layer.cornerRadius = 13;
-    icon.layer.cornerCurve = kCACornerCurveContinuous;
-    icon.clipsToBounds = YES;
-    UILabel *name = [[UILabel alloc] init];
-    name.translatesAutoresizingMaskIntoConstraints = NO;
-    name.font = LCScaledFont(19, UIFontWeightSemibold);
-    name.textColor = [UIColor labelColor];
-    name.adjustsFontForContentSizeCategory = YES;
-    name.text = @"LCAppUpdater";
-    UILabel *version = [[UILabel alloc] init];
-    version.translatesAutoresizingMaskIntoConstraints = NO;
-    version.font = LCScaledMono(11, UIFontWeightMedium);
-    version.adjustsFontSizeToFitWidth = YES;
-    version.minimumScaleFactor = 0.8;
-    version.textColor = [UIColor secondaryLabelColor];
-    version.adjustsFontForContentSizeCategory = YES;
-    NSString *fullVersion = LCUpdaterVersion;
-    version.text = fullVersion;
-    version.accessibilityLabel = fullVersion;
-    UILabel *state = [[UILabel alloc] init];
-    state.translatesAutoresizingMaskIntoConstraints = NO;
-    state.font = LCScaledFont(13, UIFontWeightRegular);
-    state.adjustsFontForContentSizeCategory = YES;
-    state.numberOfLines = 1;
+    // Prototype page header (no card): kicker = version,
+    // title Settings, meta = self-update state; check /
+    // update stays as the 36 round action at the right.
+    LCUpdaterSelfUpdateInfo *info =
+        [LCUpdaterSelfUpdate sharedUpdater].latestInfo;
+    NSString *state;
     if (_checkingUpdate) {
-        state.text = LCLocalized(@"Checking for Updates…");
-        state.textColor = [UIColor secondaryLabelColor];
+        state = LCLocalized(@"Checking for Updates…");
     } else if (info.isNewer) {
-        state.text = info.isPrerelease
-            ? LCLocalizedFormat(@"Beta %@ available", info.version)
-            : LCLocalizedFormat(@"Version %@ Available", info.version);
-        state.textColor = LCUpdaterAccentColor();
+        state = info.isPrerelease
+            ? LCLocalizedFormat(@"Beta %@ available",
+                                info.version)
+            : LCLocalizedFormat(@"Version %@ Available",
+                                info.version);
     } else if (_lastCheckFailed) {
-        state.text = LCLocalized(@"Update Check Failed");
-        state.textColor = [UIColor systemRedColor];
+        state = LCLocalized(@"Update Check Failed");
     } else {
-        state.text = LCLocalized(@"Up to date");
-        state.textColor = [UIColor systemGreenColor];
+        state = LCLocalized(@"Up to date");
     }
-    // Header text truncates before the action pill deforms: the
-    // button keeps its intrinsic width (required hugging/compression),
-    // labels give way at large Dynamic Type / long state text.
-    for (UILabel *label in @[name, version, state]) {
-        label.numberOfLines = 1;
-        label.lineBreakMode = NSLineBreakByTruncatingTail;
-        [label setContentCompressionResistancePriority:UILayoutPriorityDefaultLow
-                                                forAxis:UILayoutConstraintAxisHorizontal];
-    }
-    version.lineBreakMode = NSLineBreakByTruncatingTail;
-    UIStackView *text = [[UIStackView alloc] initWithArrangedSubviews:@[name, version, state]];
-    text.axis = UILayoutConstraintAxisVertical;
-    text.spacing = 4.0;
-    text.translatesAutoresizingMaskIntoConstraints = NO;
-    [card addSubview:icon];
-    [card addSubview:text];
-    [wrap addSubview:card];
-    NSMutableArray<NSLayoutConstraint *> *constraints = [NSMutableArray arrayWithArray:@[
-        [icon.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:kCellMargin],
-        [icon.centerYAnchor constraintEqualToAnchor:card.centerYAnchor],
-        // Top floor with centerY: card can never shrink below
-        // icon + 2x12 and clip the text stack (Manage header
-        // squeeze pattern); no change at current heights.
-        [icon.topAnchor constraintGreaterThanOrEqualToAnchor:card.topAnchor constant:12],
-        [icon.widthAnchor constraintEqualToConstant:52],
-        [icon.heightAnchor constraintEqualToConstant:52],
-        [text.leadingAnchor constraintEqualToAnchor:icon.trailingAnchor constant:kIconTextGap],
-        [text.topAnchor constraintEqualToAnchor:card.topAnchor constant:12],
-        [text.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-12],
-        [card.leadingAnchor constraintEqualToAnchor:wrap.leadingAnchor constant:20],
-        [card.trailingAnchor constraintEqualToAnchor:wrap.trailingAnchor constant:-20],
-        [card.topAnchor constraintEqualToAnchor:wrap.topAnchor constant:4],
-        // Bottom 17, not 4: insetGrouped adds its inter-section
-        // spacing between sections but not after the table header,
-        // so the first section title sat ~13pt closer to this card
-        // than later titles sit to the card above (measured on
-        // device: card-to-card 26.7pt first vs 40pt between
-        // sections, header height 24 + footer 2 + top padding 2
-        // in both). The extra 13 here equalizes all seven titles.
-        [card.bottomAnchor constraintEqualToAnchor:wrap.bottomAnchor constant:-17]
-    ]];
-    // Check / Update lives on the header card's right side; no
-    // separate Check row in the LCAppUpdater section below.
+    UIView *wrap = [[UIView alloc]
+        initWithFrame:CGRectMake(0, 0, MAX(width, 1), 1)];
+    UIView *header = LCUpdaterPageHeaderView(
+        LCUpdaterVersion, LCLocalized(@"Settings"), state);
+    header.translatesAutoresizingMaskIntoConstraints = NO;
+    [wrap addSubview:header];
     BOOL canUpdate = info.isNewer && !_checkingUpdate;
-    // Compact header action: circular refresh button normally,
-    // primary Update pill only when an update exists. A wide
-    // "Check Updates" pill squeezed the version label.
-    UIButton *action;
-    if (canUpdate) {
-        // Same circular spec as the detail header: solid blue
-        // circle + white download glyph; version in the
-        // accessibility label below. 40pt to match this card's
-        // Check circle so the card does not jump between states.
-        action = [LCUpdaterHeaderActionButton buttonWithType:UIButtonTypeCustom];
-        UIButtonConfiguration *cfg =
-            [UIButtonConfiguration filledButtonConfiguration];
-        cfg.background.backgroundColor = LCUpdaterAccentColor();
-        cfg.background.cornerRadius = 20;
-        cfg.baseForegroundColor = [UIColor whiteColor];
-        cfg.contentInsets = NSDirectionalEdgeInsetsZero;
-        cfg.image = [UIImage systemImageNamed:@"arrow.down.to.line"
+    UIButton *action = LCUpdaterMakeRoundActionButton();
+    LCUpdaterStyleRoundActionButton(action,
+        canUpdate ? LCLocalized(@"Update")
+                  : LCLocalized(@"Manage"),
+        canUpdate ? LCPillStylePrimary : LCPillStyleSecondary);
+    if (!canUpdate) {
+        [action setImage:[UIImage
+            systemImageNamed:@"arrow.clockwise"
             withConfiguration:[UIImageSymbolConfiguration
-                configurationWithPointSize:17
-                                    weight:UIImageSymbolWeightSemibold]];
-        action.configuration = cfg;
-        action.translatesAutoresizingMaskIntoConstraints = NO;
-        [NSLayoutConstraint activateConstraints:@[
-            [action.widthAnchor constraintEqualToConstant:40],
-            [action.heightAnchor constraintEqualToConstant:40]
-        ]];
-    } else {
-        action = [LCUpdaterHeaderActionButton buttonWithType:UIButtonTypeCustom];
-        UIButtonConfiguration *cfg =
-            [UIButtonConfiguration plainButtonConfiguration];
-        cfg.image = [UIImage systemImageNamed:@"arrow.clockwise"
-                            withConfiguration:
-                                [UIImageSymbolConfiguration
-                                    configurationWithPointSize:17
-                                                        weight:
-                                                            UIImageSymbolWeightSemibold]];
-        cfg.background.backgroundColor =
-            [LCUpdaterAccentColor() colorWithAlphaComponent:0.14];
-        cfg.background.cornerRadius = 20;
-        cfg.baseForegroundColor = LCUpdaterAccentColor();
-        cfg.contentInsets = NSDirectionalEdgeInsetsMake(0, 0, 0, 0);
-        if (_checkingUpdate) { cfg.showsActivityIndicator = YES; }
-        action.configuration = cfg;
-        action.translatesAutoresizingMaskIntoConstraints = NO;
-        [NSLayoutConstraint activateConstraints:@[
-            [action.widthAnchor constraintEqualToConstant:40],
-            [action.heightAnchor constraintEqualToConstant:40]
-        ]];
+                configurationWithPointSize:15
+                                    weight:
+                                        UIImageSymbolWeightSemibold]]
+                forState:UIControlStateNormal];
     }
     action.enabled = !_checkingUpdate;
     [action addTarget:self
-               action:canUpdate ? @selector(installPluginUpdate)
-                                : @selector(checkPluginUpdate)
+               action:canUpdate
+                   ? @selector(installPluginUpdate)
+                   : @selector(checkPluginUpdate)
      forControlEvents:UIControlEventTouchUpInside];
     action.accessibilityLabel = canUpdate
-        ? LCLocalizedFormat(@"Update to %@", info.version ?: @"")
+        ? LCLocalizedFormat(@"Update to %@",
+                            info.version ?: @"")
         : LCLocalized(@"Check Updates");
-    [card addSubview:action];
-    [constraints addObjectsFromArray:@[
-        [action.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-kCellMargin],
-        [action.centerYAnchor constraintEqualToAnchor:card.centerYAnchor],
-        [text.trailingAnchor constraintEqualToAnchor:action.leadingAnchor constant:-kTextButtonGap]
+    [wrap addSubview:action];
+    [NSLayoutConstraint activateConstraints:@[
+        [header.leadingAnchor
+            constraintEqualToAnchor:wrap.leadingAnchor],
+        [header.trailingAnchor
+            constraintEqualToAnchor:action.leadingAnchor
+                           constant:-8],
+        [header.topAnchor
+            constraintEqualToAnchor:wrap.topAnchor],
+        [header.bottomAnchor
+            constraintEqualToAnchor:wrap.bottomAnchor
+                           constant:-8],
+        [action.trailingAnchor
+            constraintEqualToAnchor:wrap.trailingAnchor
+                           constant:-16],
+        [action.centerYAnchor
+            constraintEqualToAnchor:header.centerYAnchor],
     ]];
-    [NSLayoutConstraint activateConstraints:constraints];
     return wrap;
 }
 - (void)close {
@@ -2280,11 +2207,11 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
 }
 - (CGFloat)tableView:(UITableView *)tableView heightForHeaderInSection:(NSInteger)section {
     if (_settingsPage != 0) return 2;
-    return section <= 1 ? LCScaledValue(24) : LCScaledValue(8);
+    return section <= 1 ? 40 : 8;
 }
 - (CGFloat)tableView:(UITableView *)tableView estimatedHeightForHeaderInSection:(NSInteger)section {
     if (_settingsPage != 0) return 2;
-    return section <= 1 ? LCScaledValue(24) : LCScaledValue(8);
+    return section <= 1 ? 40 : 8;
 }
 - (CGFloat)tableView:(UITableView *)tableView heightForFooterInSection:(NSInteger)section {
     return [self tableView:tableView titleForFooterInSection:section].length ? UITableViewAutomaticDimension : 2;
@@ -2357,8 +2284,10 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         // 1.5.16 (item 9): how long a source's cache counts as fresh
         // before it is re-fetched. One row, four choices.
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"refreshinterval"];
+        cell.backgroundColor = LCUpdaterPaperColor();
         if (!cell) {
             cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"refreshinterval"];
+            cell.backgroundColor = LCUpdaterPaperColor();
         }
         [self styleSettingsCell:cell];
         [self setSettingsRowIcon:cell symbol:@"clock.arrow.2.circlepath" tint:LCUpdaterAccentColor()];
@@ -2372,8 +2301,10 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         // bundle ID + version from another configured source.
         // Default ON (see LCUpdaterFallbackPolicy).
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"fallbacksource"];
+        cell.backgroundColor = LCUpdaterPaperColor();
         if (!cell) {
             cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"fallbacksource"];
+            cell.backgroundColor = LCUpdaterPaperColor();
         }
         [self styleSettingsCell:cell];
         [self setSettingsRowIcon:cell symbol:@"arrow.left.arrow.right" tint:LCUpdaterAccentColor()];
@@ -2386,8 +2317,10 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     if (indexPath.section == 0 && indexPath.row >= 2) {
         BOOL isCopy = indexPath.row == 2;
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:isCopy ? @"srccopy" : @"srcimport"];
+        cell.backgroundColor = LCUpdaterPaperColor();
         if (!cell) {
             cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:isCopy ? @"srccopy" : @"srcimport"];
+            cell.backgroundColor = LCUpdaterPaperColor();
         }
         [self styleSettingsCell:cell];
         [self setSettingsRowIcon:cell
@@ -2400,8 +2333,10 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     }
     if (indexPath.section == 0) {
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"sources"];
+        cell.backgroundColor = LCUpdaterPaperColor();
         if (!cell) {
             cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"sources"];
+            cell.backgroundColor = LCUpdaterPaperColor();
         }
         [self styleSettingsCell:cell];
         [self setSettingsRowIcon:cell symbol:@"tray.full" tint:LCUpdaterAccentColor()];
@@ -2418,8 +2353,10 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     if (indexPath.section == 1) {
         if (indexPath.row == 0) {
             UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"beta"];
+            cell.backgroundColor = LCUpdaterPaperColor();
             if (!cell) {
                 cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"beta"];
+                cell.backgroundColor = LCUpdaterPaperColor();
             }
             [self styleSettingsCell:cell];
             [self setSettingsRowIcon:cell symbol:@"testtube.2" tint:[UIColor systemOrangeColor]];
@@ -2431,8 +2368,10 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         }
         if (indexPath.row == 1) {
             UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"devchannel"];
+            cell.backgroundColor = LCUpdaterPaperColor();
             if (!cell) {
                 cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"devchannel"];
+                cell.backgroundColor = LCUpdaterPaperColor();
             }
             [self styleSettingsCell:cell];
             [self setSettingsRowIcon:cell symbol:@"hammer.fill" tint:[UIColor systemPurpleColor]];
@@ -2448,8 +2387,10 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         // The repo row is gone in 1.5.1: the repo is fixed to the default
         // and is not displayed or editable.
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"notes"];
+        cell.backgroundColor = LCUpdaterPaperColor();
         if (!cell) {
             cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"notes"];
+            cell.backgroundColor = LCUpdaterPaperColor();
         }
         [self styleSettingsCell:cell];
         [self setSettingsRowIcon:cell symbol:@"doc.text" tint:LCUpdaterAccentColor()];
@@ -2472,8 +2413,10 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         // a UserDefaults key (LCAppUpdaterGitHubAccount).
         if (indexPath.row == 0) {
             UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"ghaccount"];
+            cell.backgroundColor = LCUpdaterPaperColor();
             if (!cell) {
                 cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"ghaccount"];
+                cell.backgroundColor = LCUpdaterPaperColor();
             }
             [self styleSettingsCell:cell];
             [self setSettingsRowIcon:cell symbol:@"person" tint:LCUpdaterAccentColor()];
@@ -2485,8 +2428,10 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         }
         if (indexPath.row == 1) {
             UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"ghtoken"];
+            cell.backgroundColor = LCUpdaterPaperColor();
             if (!cell) {
                 cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"ghtoken"];
+                cell.backgroundColor = LCUpdaterPaperColor();
             }
             [self styleSettingsCell:cell];
             [self setSettingsRowIcon:cell symbol:@"lock" tint:LCUpdaterAccentColor()];
@@ -2502,8 +2447,10 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         }
         if (indexPath.row == 2) {
             UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"ghedit"];
+            cell.backgroundColor = LCUpdaterPaperColor();
             if (!cell) {
                 cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"ghedit"];
+                cell.backgroundColor = LCUpdaterPaperColor();
             }
             [self styleSettingsCell:cell];
             [self setSettingsRowIcon:cell symbol:@"pencil" tint:LCUpdaterAccentColor()];
@@ -2513,8 +2460,10 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         }
         if (indexPath.row == 3) {
             UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"ghverify"];
+            cell.backgroundColor = LCUpdaterPaperColor();
             if (!cell) {
                 cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"ghverify"];
+                cell.backgroundColor = LCUpdaterPaperColor();
             }
             [self styleSettingsCell:cell];
             [self setSettingsRowIcon:cell symbol:@"checkmark.shield" tint:LCUpdaterAccentColor()];
@@ -2543,8 +2492,10 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         }
         if (indexPath.row == 4) {
             UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"ghclear"];
+            cell.backgroundColor = LCUpdaterPaperColor();
             if (!cell) {
                 cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"ghclear"];
+                cell.backgroundColor = LCUpdaterPaperColor();
             }
             [self styleSettingsCell:cell];
             [self setSettingsRowIcon:cell symbol:@"trash" tint:[UIColor systemRedColor]];
@@ -2554,8 +2505,10 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
             return cell;
         }
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"tokinfo"];
+        cell.backgroundColor = LCUpdaterPaperColor();
         if (!cell) {
             cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"tokinfo"];
+            cell.backgroundColor = LCUpdaterPaperColor();
         }
         [self styleSettingsCell:cell];
         [self setSettingsRowIcon:cell symbol:@"info.circle" tint:LCUpdaterAccentColor()];
@@ -2570,8 +2523,10 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         // functional, not display-only.
         if (indexPath.row == 0) {
             UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"downloads"];
+            cell.backgroundColor = LCUpdaterPaperColor();
             if (!cell) {
                 cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"downloads"];
+                cell.backgroundColor = LCUpdaterPaperColor();
             }
             [self styleSettingsCell:cell];
             [self setSettingsRowIcon:cell symbol:@"arrow.down.circle" tint:LCUpdaterAccentColor()];
@@ -2585,8 +2540,10 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
             // ON; servers that reject ranges fall back to the
             // single connection automatically).
             UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"multithread"];
+            cell.backgroundColor = LCUpdaterPaperColor();
             if (!cell) {
                 cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"multithread"];
+                cell.backgroundColor = LCUpdaterPaperColor();
             }
             [self styleSettingsCell:cell];
             [self setSettingsRowIcon:cell symbol:@"arrow.triangle.branch" tint:LCUpdaterAccentColor()];
@@ -2597,8 +2554,10 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
             return cell;
         }
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"archivekeep"];
+        cell.backgroundColor = LCUpdaterPaperColor();
         if (!cell) {
             cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"archivekeep"];
+            cell.backgroundColor = LCUpdaterPaperColor();
         }
         [self styleSettingsCell:cell];
         [self setSettingsRowIcon:cell symbol:@"tray.and.arrow.down" tint:LCUpdaterAccentColor()];
@@ -2612,8 +2571,10 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     }
     if (indexPath.section == 13) {
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"entrymode"];
+        cell.backgroundColor = LCUpdaterPaperColor();
         if (!cell) {
             cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"entrymode"];
+            cell.backgroundColor = LCUpdaterPaperColor();
         }
         [self styleSettingsCell:cell];
         [self setSettingsRowIcon:cell symbol:@"arrow.down.circle.fill" tint:LCUpdaterAccentColor()];
@@ -2637,8 +2598,10 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     }
     if (indexPath.section == 10) {
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"translation"];
+        cell.backgroundColor = LCUpdaterPaperColor();
         if (!cell) {
             cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"translation"];
+            cell.backgroundColor = LCUpdaterPaperColor();
         }
         [self styleSettingsCell:cell];
         [self setSettingsRowIcon:cell symbol:@"character.book.closed" tint:LCUpdaterAccentColor()];
@@ -2650,8 +2613,10 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     }
     if (indexPath.section == 11) {
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"language"];
+        cell.backgroundColor = LCUpdaterPaperColor();
         if (!cell) {
             cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"language"];
+            cell.backgroundColor = LCUpdaterPaperColor();
         }
         [self styleSettingsCell:cell];
         // Main page: entry row named for the subpage it
@@ -2683,8 +2648,10 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         // Cloud Sync (#35): status detail mirrors the sync page —
         // Off, last sync time, or Failed.
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"cloudsync"];
+        cell.backgroundColor = LCUpdaterPaperColor();
         if (!cell) {
             cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"cloudsync"];
+            cell.backgroundColor = LCUpdaterPaperColor();
         }
         [self styleSettingsCell:cell];
         LCUpdaterGistSync *sync = [LCUpdaterGistSync sharedSync];
@@ -2713,8 +2680,10 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         // (see confirmExportConfigBackup / confirmImportConfigBackup).
         BOOL isBackup = (indexPath.row == 0);
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:isBackup ? @"cfgbackup" : @"cfgrestore"];
+        cell.backgroundColor = LCUpdaterPaperColor();
         if (!cell) {
             cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:isBackup ? @"cfgbackup" : @"cfgrestore"];
+            cell.backgroundColor = LCUpdaterPaperColor();
         }
         [self styleSettingsCell:cell];
         [self setSettingsRowIcon:cell symbol:isBackup ? @"square.and.arrow.up" : @"square.and.arrow.down" tint:LCUpdaterAccentColor()];
@@ -2724,8 +2693,10 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     }
     if (indexPath.section == 7) {
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"notify"];
+        cell.backgroundColor = LCUpdaterPaperColor();
         if (!cell) {
             cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"notify"];
+            cell.backgroundColor = LCUpdaterPaperColor();
         }
         [self styleSettingsCell:cell];
         [self setSettingsRowIcon:cell symbol:@"bell.badge" tint:[UIColor systemOrangeColor]];
@@ -2749,8 +2720,10 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     }
     if (indexPath.section == 12) {
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"followed"];
+        cell.backgroundColor = LCUpdaterPaperColor();
         if (!cell) {
             cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"followed"];
+            cell.backgroundColor = LCUpdaterPaperColor();
         }
         [self styleSettingsCell:cell];
         [self setSettingsRowIcon:cell symbol:@"star.fill" tint:[UIColor systemYellowColor]];
@@ -2765,8 +2738,10 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     }
     if (indexPath.section == 8) {
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"ignored"];
+        cell.backgroundColor = LCUpdaterPaperColor();
         if (!cell) {
             cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"ignored"];
+            cell.backgroundColor = LCUpdaterPaperColor();
         }
         [self styleSettingsCell:cell];
         [self setSettingsRowIcon:cell symbol:@"bell.slash" tint:[UIColor systemOrangeColor]];
@@ -2781,8 +2756,10 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     }
     if (indexPath.section == 9) {
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"autocheck"];
+        cell.backgroundColor = LCUpdaterPaperColor();
         if (!cell) {
             cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"autocheck"];
+            cell.backgroundColor = LCUpdaterPaperColor();
         }
         [self styleSettingsCell:cell];
         [self setSettingsRowIcon:cell symbol:@"timer" tint:LCUpdaterAccentColor()];
@@ -2807,6 +2784,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
             : (entryRow ? @"diagnosticsentry"
                 : (isStorage ? @"storage" : @"diagnostics"));
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:identifier];
+        cell.backgroundColor = LCUpdaterPaperColor();
         if (!cell) {
             cell = [[UITableViewCell alloc]
                 initWithStyle:entryRow
@@ -2836,8 +2814,10 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         return cell;
     }
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"about"];
+    cell.backgroundColor = LCUpdaterPaperColor();
     if (!cell) {
         cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"about"];
+        cell.backgroundColor = LCUpdaterPaperColor();
     }
     return cell; // unreachable; every section is handled above
 }
@@ -2892,7 +2872,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         return;
     }
     if (indexPath.section == 3 && indexPath.row == 0) {
-        LCUpdaterDownloadsViewController *page = [[LCUpdaterDownloadsViewController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        LCUpdaterDownloadsViewController *page = [[LCUpdaterDownloadsViewController alloc] initWithStyle:UITableViewStylePlain];
         [self.navigationController pushViewController:page animated:YES];
         return;
     }
@@ -2915,7 +2895,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     if (indexPath.section == 10) {
         LCUpdaterTranslationSettingsViewController *page =
             [[LCUpdaterTranslationSettingsViewController alloc]
-                initWithStyle:UITableViewStyleInsetGrouped];
+                initWithStyle:UITableViewStylePlain];
         [self.navigationController pushViewController:page animated:YES];
         return;
     }
@@ -2936,21 +2916,21 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     if (indexPath.section == 6 && indexPath.row == 2) {
         LCUpdaterStorageViewController *page =
             [[LCUpdaterStorageViewController alloc]
-                initWithStyle:UITableViewStyleInsetGrouped];
+                initWithStyle:UITableViewStylePlain];
         [self.navigationController pushViewController:page animated:YES];
         return;
     }
     if (indexPath.section == 12) {
         LCUpdaterFollowedAppsViewController *page =
             [[LCUpdaterFollowedAppsViewController alloc]
-                initWithStyle:UITableViewStyleInsetGrouped];
+                initWithStyle:UITableViewStylePlain];
         [self.navigationController pushViewController:page animated:YES];
         return;
     }
     if (indexPath.section == 8) {
         LCUpdaterIgnoredAppsViewController *page =
             [[LCUpdaterIgnoredAppsViewController alloc]
-                initWithStyle:UITableViewStyleInsetGrouped];
+                initWithStyle:UITableViewStylePlain];
         [self.navigationController pushViewController:page animated:YES];
         return;
     }
@@ -2980,7 +2960,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         // used to check that the token belongs to the expected user.
         LCUpdaterAboutTokensViewController *page =
             [[LCUpdaterAboutTokensViewController alloc]
-                initWithStyle:UITableViewStyleInsetGrouped];
+                initWithStyle:UITableViewStylePlain];
         [self.navigationController pushViewController:page animated:YES];
         return;
     }

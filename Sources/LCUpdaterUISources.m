@@ -179,6 +179,10 @@ static CGFloat LCUpdaterFixedAppRowHeight(void) {
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
+    if ([self isKindOfClass:[UITableViewController class]]) {
+        LCUpdaterApplyPrototypeTableStyle(
+            ((UITableViewController *)self).tableView);
+    }
     self.title = LCLocalized(@"Manage");
     self.view.backgroundColor = LCUpdaterPaperColor();
     self.navigationItem.rightBarButtonItem = LCSymbolBarItem(@"plus", LCLocalized(@"Add"), self, @selector(addSource));
@@ -941,8 +945,10 @@ static CGFloat LCUpdaterFixedAppRowHeight(void) {
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     if (indexPath.section == 0) {
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"st"];
+        cell.backgroundColor = LCUpdaterPaperColor();
         if (!cell) {
             cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"st"];
+            cell.backgroundColor = LCUpdaterPaperColor();
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
         }
         LCUpdaterStyleSettingsCell(cell);
@@ -1006,8 +1012,10 @@ static CGFloat LCUpdaterFixedAppRowHeight(void) {
     if (indexPath.section == 1) {
         BOOL isCopy = indexPath.row == 0;
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:isCopy ? @"srccopy" : @"srcimport"];
+        cell.backgroundColor = LCUpdaterPaperColor();
         if (!cell) {
             cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:isCopy ? @"srccopy" : @"srcimport"];
+            cell.backgroundColor = LCUpdaterPaperColor();
         }
         LCUpdaterStyleSettingsCell(cell);
         LCUpdaterSetCellIconTile(cell, isCopy ? @"doc.on.clipboard" : @"clipboard", LCUpdaterAccentColor());
@@ -1018,6 +1026,7 @@ static CGFloat LCUpdaterFixedAppRowHeight(void) {
     NSArray<LCSourceStatus *> *items = indexPath.section == 2 ? _snapshot.jsonStatuses : _snapshot.gitHubStatuses;
     if (items.count == 0) {
         LCUpdaterEmptyCell *empty = [tableView dequeueReusableCellWithIdentifier:@"empty" forIndexPath:indexPath];
+        empty.backgroundColor = LCUpdaterPaperColor();
         BOOL json = indexPath.section == 2;
         NSUInteger configured = json
             ? [[LCUpdaterService sharedService] jsonSourceURLs].count
@@ -1059,6 +1068,7 @@ static CGFloat LCUpdaterFixedAppRowHeight(void) {
         return empty;
     }
     LCUpdaterSourceCell *cell = [tableView dequeueReusableCellWithIdentifier:@"src" forIndexPath:indexPath];
+    cell.backgroundColor = LCUpdaterPaperColor();
     LCSourceStatus *status = items[indexPath.row];
     LCUpdaterSourceDisplayIdentity *identity =
         LCUpdaterDisplayIdentityForStatus(status, _displayMap);
@@ -1336,7 +1346,7 @@ void LCUpdaterOpenSourceManagement(id<LCUpdaterPageContainer> tabs) {
             return;
         }
     }
-    LCUpdaterSourcesViewController *page = [[LCUpdaterSourcesViewController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+    LCUpdaterSourcesViewController *page = [[LCUpdaterSourcesViewController alloc] initWithStyle:UITableViewStylePlain];
     [nav pushViewController:page animated:YES];
 }
 
@@ -1452,7 +1462,7 @@ static NSUInteger LCUpdaterDisplayedAppsHash(
     NSString *_cachedRowHeightCategory;
 }
 - (instancetype)initWithStatus:(LCSourceStatus *)status repo:(LCGitHubRepo *)repo {
-    self = [super initWithStyle:UITableViewStyleInsetGrouped];
+    self = [super initWithStyle:UITableViewStylePlain];
     if (self) {
         _status = status;
         _repo = repo;
@@ -1461,6 +1471,10 @@ static NSUInteger LCUpdaterDisplayedAppsHash(
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
+    if ([self isKindOfClass:[UITableViewController class]]) {
+        LCUpdaterApplyPrototypeTableStyle(
+            ((UITableViewController *)self).tableView);
+    }
     self.title = LCLocalized(@"Source Details");
     self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
     self.view.backgroundColor = LCUpdaterPaperColor();
@@ -1523,6 +1537,7 @@ static NSUInteger LCUpdaterDisplayedAppsHash(
 }
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    LCUpdaterInstallSecondaryPageHeader(self);
     BOOL bindingChanged = _status.isGitHub && _repo &&
         ![_repo.bundleIdentifier ?: @"" isEqualToString:_status.boundBundleIdentifier ?: @""];
     // Pick up a sort restored from a config backup while this
@@ -2408,8 +2423,10 @@ static NSUInteger LCUpdaterDisplayedAppsHash(
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     if (indexPath.section == 0) {
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"info"];
+        cell.backgroundColor = LCUpdaterPaperColor();
         if (!cell) {
             cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"info"];
+            cell.backgroundColor = LCUpdaterPaperColor();
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
         }
         LCUpdaterStyleSettingsCell(cell);
@@ -2458,8 +2475,10 @@ static NSUInteger LCUpdaterDisplayedAppsHash(
     }
     if (indexPath.section == 1) {
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"manage"];
+        cell.backgroundColor = LCUpdaterPaperColor();
         if (!cell) {
             cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"manage"];
+            cell.backgroundColor = LCUpdaterPaperColor();
         }
         cell.textLabel.textColor = [UIColor labelColor];
         cell.detailTextLabel.text = nil;
@@ -2508,6 +2527,7 @@ static NSUInteger LCUpdaterDisplayedAppsHash(
     }
     if (_displayedApps.count == 0) {
         LCUpdaterEmptyCell *empty = [tableView dequeueReusableCellWithIdentifier:@"empty" forIndexPath:indexPath];
+        empty.backgroundColor = LCUpdaterPaperColor();
         empty.actionHandler = nil;
         if (_rebuildPending) {
             // Async rebuild has not installed yet: the empty
@@ -2530,6 +2550,7 @@ static NSUInteger LCUpdaterDisplayedAppsHash(
         return empty;
     }
     LCUpdaterAppCell *cell = [tableView dequeueReusableCellWithIdentifier:@"app" forIndexPath:indexPath];
+    cell.backgroundColor = LCUpdaterPaperColor();
     if (indexPath.row < 0 ||
         indexPath.row >= (NSInteger)_displayedApps.count) {
         cell.accessoryType = UITableViewCellAccessoryNone;

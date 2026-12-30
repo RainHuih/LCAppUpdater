@@ -290,7 +290,7 @@ static void LCUpdaterStorageDeleteItems(
     container.opaque = YES;
     UITableView *table = [[UITableView alloc]
         initWithFrame:CGRectZero
-                style:UITableViewStyleInsetGrouped];
+                style:UITableViewStylePlain];
     table.backgroundColor = LCUpdaterPaperColor();
     table.opaque = YES;
     // Wired in setTableView: above (our own accessor, so the
@@ -312,6 +312,10 @@ static void LCUpdaterStorageDeleteItems(
 
 - (void)viewDidLoad {
     [super viewDidLoad];
+    if ([self isKindOfClass:[UITableViewController class]]) {
+        LCUpdaterApplyPrototypeTableStyle(
+            ((UITableViewController *)self).tableView);
+    }
     self.title = LCLocalized(@"Storage");
     // Fixed heights: AutomaticDimension with a 52 estimate
     // against ~64-140 actual rows churned estimated heights
@@ -428,6 +432,7 @@ static void LCUpdaterStorageDeleteItems(
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    LCUpdaterInstallSecondaryPageHeader(self);
     if (_confirmingClean && _confirmAlertPresented &&
         !_confirmAlert.presentingViewController &&
         !_confirmAlert.isBeingPresented) {
@@ -1501,8 +1506,7 @@ static UIImageView *LCStorageIcon(UITableViewCell *cell, NSInteger tag) {
     if (indexPath.section == 0) {
         return LCScaledValue(150);
     }
-    return indexPath.row == 0 ? LCScaledValue(50)
-                              : LCScaledValue(62);
+    return 44;
 }
 
 - (CGFloat)tableView:(UITableView *)tableView
@@ -2066,8 +2070,8 @@ UIView *LCUpdaterMakeSelfUpdateBanner(UIViewController *host, CGFloat width) {
     UIView *wrap = [[UIView alloc] initWithFrame:CGRectMake(0, 0, MAX(width, 1), 1)];
     UIView *card = [[UIView alloc] init];
     card.translatesAutoresizingMaskIntoConstraints = NO;
-    card.backgroundColor = LCUpdaterSurfaceColor();
-    card.layer.cornerRadius = 12;
+    card.backgroundColor = [UIColor clearColor];
+    card.layer.cornerRadius = 0;
     card.layer.cornerCurve = kCACornerCurveContinuous;
     UIImageView *icon = [[UIImageView alloc] init];
     icon.translatesAutoresizingMaskIntoConstraints = NO;
@@ -2288,6 +2292,10 @@ NSArray<NSString *> *LCUpdaterDiagnosticsExactSecrets(void) {
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
+    if ([self isKindOfClass:[UITableViewController class]]) {
+        LCUpdaterApplyPrototypeTableStyle(
+            ((UITableViewController *)self).tableView);
+    }
     self.title = LCLocalized(@"Log");
     self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
     self.view.backgroundColor = LCUpdaterPaperColor();

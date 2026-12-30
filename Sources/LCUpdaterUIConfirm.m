@@ -41,6 +41,10 @@ NSString * const kOnboardingSeenKey = @"LCAppUpdaterOnboardingSeen";
 
 - (void)viewDidLoad {
     [super viewDidLoad];
+    if ([self isKindOfClass:[UITableViewController class]]) {
+        LCUpdaterApplyPrototypeTableStyle(
+            ((UITableViewController *)self).tableView);
+    }
     self.view.backgroundColor = LCUpdaterPaperColor();
     self.modalInPresentation = NO;
 
@@ -290,6 +294,10 @@ NSAttributedString *LCUpdaterConfirmNotesText(NSString *rawNotes);
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
+    if ([self isKindOfClass:[UITableViewController class]]) {
+        LCUpdaterApplyPrototypeTableStyle(
+            ((UITableViewController *)self).tableView);
+    }
     self.view.backgroundColor = LCUpdaterPaperColor();
     self.presentationController.delegate = self;
 

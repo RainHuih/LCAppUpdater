@@ -252,7 +252,7 @@ static void LCSetButtonTitleIfChanged(UIButton *button,
     self = [super initWithStyle:style reuseIdentifier:reuseIdentifier];
     if (self) {
         self.selectionStyle = UITableViewCellSelectionStyleNone;
-        self.backgroundColor = LCUpdaterSurfaceColor();
+        self.backgroundColor = LCUpdaterPaperColor();
         _shownState = -1;
         _shownPercent = -2;
         _titleLabel = [[UILabel alloc] init];
@@ -1362,6 +1362,10 @@ static NSString *LCDownloadsDisplaySignature(
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
+    if ([self isKindOfClass:[UITableViewController class]]) {
+        LCUpdaterApplyPrototypeTableStyle(
+            ((UITableViewController *)self).tableView);
+    }
     _deletingPaths = [NSMutableSet set];
     // Render the cached scan first; the background refresh
     // below replaces it. No sync archivedIPAs on push.
@@ -1389,6 +1393,7 @@ static NSString *LCDownloadsDisplaySignature(
 }
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    LCUpdaterInstallSecondaryPageHeader(self);
     BOOL wasDirty = _downloadsDirty;
     _downloadsDirty = NO;
     [[LCUpdaterAppDownloadManager sharedManager] reconcileInstallHandoffs];
@@ -1890,7 +1895,7 @@ static NSString *LCDownloadsDisplaySignature(
     heightForHeaderInSection:(NSInteger)section {
     if ([self tableView:tableView
             titleForHeaderInSection:section].length) {
-        return UITableViewAutomaticDimension;
+        return 40;
     }
     // Clear All is a destructive outlier: 32 of air above
     // it separates it from Settings (spacing scale).
@@ -1982,6 +1987,7 @@ static NSString *LCDownloadsDisplaySignature(
     }
     if (indexPath.section == [self downloadsSection]) {
         LCUpdaterDownloadCell *cell = [tableView dequeueReusableCellWithIdentifier:@"download" forIndexPath:indexPath];
+        cell.backgroundColor = LCUpdaterPaperColor();
         LCUpdaterAppDownload *download = _downloads[indexPath.row];
         [cell configureWithDownload:download];
         [self bindHandlersForDownloadCell:cell download:download];
@@ -1990,10 +1996,12 @@ static NSString *LCDownloadsDisplaySignature(
     if (indexPath.section == [self archivesSection]) {
         if (_archives.count == 0) {
             LCUpdaterEmptyCell *empty = [tableView dequeueReusableCellWithIdentifier:@"empty" forIndexPath:indexPath];
+            empty.backgroundColor = LCUpdaterPaperColor();
             [empty configureSymbol:@"tray.and.arrow.down" title:LCLocalized(@"No Downloaded IPAs") detail:nil actionTitle:nil];
             return empty;
         }
         LCUpdaterAppCell *cell = [tableView dequeueReusableCellWithIdentifier:@"app" forIndexPath:indexPath];
+        cell.backgroundColor = LCUpdaterPaperColor();
         LCUpdaterArchivedIPA *archived = _archives[indexPath.row];
         NSString *effectiveBundle =
             LCUpdaterEffectiveArchiveBundleIdentifier(
@@ -2160,8 +2168,10 @@ static NSString *LCDownloadsDisplaySignature(
         return cell;
     }
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"clear"];
+    cell.backgroundColor = LCUpdaterPaperColor();
     if (!cell) {
         cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"clear"];
+        cell.backgroundColor = LCUpdaterPaperColor();
     }
     LCUpdaterStyleSettingsCell(cell);
     LCUpdaterSetCellIconTile(cell, @"trash", [UIColor systemRedColor]);

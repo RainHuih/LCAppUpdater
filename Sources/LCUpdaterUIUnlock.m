@@ -72,6 +72,10 @@
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
+    if ([self isKindOfClass:[UITableViewController class]]) {
+        LCUpdaterApplyPrototypeTableStyle(
+            ((UITableViewController *)self).tableView);
+    }
     self.view.backgroundColor = LCUpdaterPaperColor();
 
     UIView *iconCircle = [[UIView alloc] init];

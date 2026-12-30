@@ -67,7 +67,7 @@ static BOOL LCDescriptionExceedsCollapsedLines(
     self = [super initWithStyle:style reuseIdentifier:reuseIdentifier];
     if (self) {
         self.selectionStyle = UITableViewCellSelectionStyleNone;
-        self.backgroundColor = LCUpdaterSurfaceColor();
+        self.backgroundColor = LCUpdaterPaperColor();
         _versionLabel = [[UILabel alloc] init];
         _versionLabel.font = LCScaledFont(16, UIFontWeightSemibold);
         _versionLabel.textColor = [UIColor labelColor];
@@ -714,7 +714,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
                         match:(LCAppUpdateMatch *)match
            bundleIdentifier:(NSString *)bundleIdentifier
                       iconURL:(NSURL *)iconURL {
-    self = [super initWithStyle:UITableViewStyleInsetGrouped];
+    self = [super initWithStyle:UITableViewStylePlain];
     if (self) {
         _pageTitle = [title copy];
         // Title + large-title mode at init, not viewDidLoad:
@@ -761,6 +761,10 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
 - (void)viewDidLoad {
     _detailTimingStart = [NSDate timeIntervalSinceReferenceDate];
     [super viewDidLoad];
+    if ([self isKindOfClass:[UITableViewController class]]) {
+        LCUpdaterApplyPrototypeTableStyle(
+            ((UITableViewController *)self).tableView);
+    }
     [self logDetailTiming:@"viewDidLoad-super"];
     self.title = _pageTitle.length ? _pageTitle : LCLocalized(@"Version History");
     self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
@@ -2244,6 +2248,7 @@ typedef struct {
 }
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    LCUpdaterInstallSecondaryPageHeader(self);
     [self logDetailTiming:@"viewWillAppear"];
     // Transition-complete evidence: will->did spans ~520ms
     // in device logs while tap/viewDidLoad are single-digit
@@ -4000,8 +4005,10 @@ typedef struct {
     LCUpdaterVersionsSectionKind kind = [self sectionKindAtIndex:indexPath.section];
     if (kind == LCUpdaterVersionsSectionSources) {
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"source"];
+        cell.backgroundColor = LCUpdaterPaperColor();
         if (!cell) {
             cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"source"];
+            cell.backgroundColor = LCUpdaterPaperColor();
         }
         if (indexPath.row < 0 ||
             indexPath.row >= (NSInteger)_sourceApps.count) {
@@ -4097,8 +4104,10 @@ typedef struct {
             // Show More/Less under the collapsed
             // description (Hui 2026-12-28).
             UITableViewCell *toggle = [tableView dequeueReusableCellWithIdentifier:@"desc-expand"];
+            toggle.backgroundColor = LCUpdaterPaperColor();
             if (!toggle) {
                 toggle = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"desc-expand"];
+                toggle.backgroundColor = LCUpdaterPaperColor();
             }
             toggle.selectionStyle = UITableViewCellSelectionStyleDefault;
             toggle.textLabel.numberOfLines = 1;
@@ -4112,8 +4121,10 @@ typedef struct {
         }
         if (indexPath.row > 0) {
             UITableViewCell *toggle = [tableView dequeueReusableCellWithIdentifier:@"desc-translate"];
+            toggle.backgroundColor = LCUpdaterPaperColor();
             if (!toggle) {
                 toggle = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"desc-translate"];
+                toggle.backgroundColor = LCUpdaterPaperColor();
             }
             toggle.selectionStyle = UITableViewCellSelectionStyleDefault;
             toggle.textLabel.numberOfLines = 1;
@@ -4125,8 +4136,10 @@ typedef struct {
             return toggle;
         }
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"desc"];
+        cell.backgroundColor = LCUpdaterPaperColor();
         if (!cell) {
             cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"desc"];
+            cell.backgroundColor = LCUpdaterPaperColor();
         }
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
         cell.textLabel.numberOfLines =
@@ -4153,8 +4166,10 @@ typedef struct {
     }
     if (kind == LCUpdaterVersionsSectionCopy) {
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"copy"];
+        cell.backgroundColor = LCUpdaterPaperColor();
         if (!cell) {
             cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"copy"];
+            cell.backgroundColor = LCUpdaterPaperColor();
         }
         BOOL bundleRow = _bundleIdentifier.length > 0 && indexPath.row == 0;
         LCUpdaterStyleSettingsCell(cell);
@@ -4188,6 +4203,7 @@ typedef struct {
     }
     if (_versions.count == 0) {
         LCUpdaterEmptyCell *empty = [tableView dequeueReusableCellWithIdentifier:@"empty" forIndexPath:indexPath];
+        empty.backgroundColor = LCUpdaterPaperColor();
         if (_installed && _match.bound) {
             // Bound source exists but offers no IPA/version:
             // distinct from unmatched (which claims no linked
@@ -4204,6 +4220,7 @@ typedef struct {
         return empty;
     }
     LCUpdaterVersionCell *cell = [tableView dequeueReusableCellWithIdentifier:@"ver" forIndexPath:indexPath];
+    cell.backgroundColor = LCUpdaterPaperColor();
     NSInteger versionIndex = [self versionIndexForDisplayRow:indexPath.row];
     if (versionIndex < 0 || versionIndex >= (NSInteger)_versions.count) {
         // Stale row index (model shrank under a cached
@@ -4607,7 +4624,7 @@ typedef struct {
                 isKindOfClass:[LCUpdaterTranslationSettingsViewController class]]) {
             LCUpdaterTranslationSettingsViewController *settings =
                 [[LCUpdaterTranslationSettingsViewController alloc]
-                    initWithStyle:UITableViewStyleInsetGrouped];
+                    initWithStyle:UITableViewStylePlain];
             [nav pushViewController:settings animated:YES];
         }
         return;
