@@ -478,6 +478,7 @@ static void LCUpdaterTabCapsuleApplySwitcherAppearance(
 static CGFloat LCUpdaterTabCapsuleSegmentWidth(
     NSUInteger index, NSInteger selected, NSUInteger count,
     CGFloat switcherWidth) {
+    (void)index;
     (void)selected;
     // v3 pure-icon capsule: equal slots.
     return switcherWidth / (CGFloat)MAX(count, 1);
