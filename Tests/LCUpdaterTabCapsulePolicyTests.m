@@ -64,7 +64,7 @@ int main(void) {
             @"negative inputs clamp to fallback");
         failures += LCExpect(
             LCNear(LCUpdaterTabCapsuleContentExtraInset(-5, -1),
-                   52),
+                   56),
             @"negative inputs clamp inset");
 
         // Toast: anchored to the container-published
@@ -158,10 +158,9 @@ int main(void) {
             LCUpdaterTabCapsuleShouldHide(3, YES),
             @"detail plus batch hides capsule");
 
-        // Geometry: 40pt visual height (hit area expands to
-        // the 44pt touch floor), 12pt gap, width from
-        // segment count (264 for four pages, narrower for
-        // three, clamped below one).
+        // Geometry: 44pt total height (v3 pure-icon capsule),
+        // 12pt gap, width from segment count (188 for four
+        // pages, narrower for three, clamped below one).
         failures += LCExpect(
             LCNear(LCUpdaterTabCapsuleHeight, 44) &&
             LCNear(LCUpdaterTabCapsuleGap, 12) &&
