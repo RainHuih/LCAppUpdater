@@ -2925,6 +2925,7 @@ void LCUpdaterInstallAppListSurfaces(
     tableView.estimatedSectionFooterHeight = 12;
     tableView.tableHeaderView = nil;
     [tableView registerClass:[LCUpdaterAppCell class] forCellReuseIdentifier:@"app"];
+    [tableView registerClass:[LCUpdaterHeroCell class] forCellReuseIdentifier:@"hero"];
     [tableView registerClass:[LCUpdaterEmptyCell class] forCellReuseIdentifier:@"empty"];
     UIRefreshControl *tableRefresh = [[UIRefreshControl alloc] init];
     [tableRefresh addTarget:host action:@selector(manualRefresh) forControlEvents:UIControlEventValueChanged];
@@ -13696,19 +13697,31 @@ void LCUpdaterShowToastStyled(UIView *hostView, NSString *text,
     LCUpdaterShowToastStyledWithOperation(hostView, text, style,
                                           nil, nil);
 }
+static void LCUpdaterShowToastCore(
+        UIView *hostView, NSString *text,
+        LCUpdaterToastStyle style, NSString *operationID,
+        NSString *actionTitle, LCUpdaterToastAction action,
+        LCUpdaterToastOutcome outcome);
 void LCUpdaterShowToastStyledWithOperation(
         UIView *hostView, NSString *text,
         LCUpdaterToastStyle style, NSString *operationID,
         LCUpdaterToastOutcome outcome) {
-    LCUpdaterShowToastWithAction(hostView, text, style,
-                                 nil, nil, outcome);
+    LCUpdaterShowToastCore(hostView, text, style, operationID,
+                           nil, nil, outcome);
 }
 void LCUpdaterShowToastWithAction(
         UIView *hostView, NSString *text,
         LCUpdaterToastStyle style, NSString *actionTitle,
         LCUpdaterToastAction action,
         LCUpdaterToastOutcome outcome) {
-    NSString *operationID = nil;
+    LCUpdaterShowToastCore(hostView, text, style, nil,
+                           actionTitle, action, outcome);
+}
+static void LCUpdaterShowToastCore(
+        UIView *hostView, NSString *text,
+        LCUpdaterToastStyle style, NSString *operationID,
+        NSString *actionTitle, LCUpdaterToastAction action,
+        LCUpdaterToastOutcome outcome) {
     if (!hostView || !text.length) {
         if (outcome) {
             dispatch_async(dispatch_get_main_queue(), ^{
@@ -13722,9 +13735,9 @@ void LCUpdaterShowToastWithAction(
         dispatch_async(dispatch_get_main_queue(), ^{
             UIView *strongHost = weakHost;
             if (strongHost) {
-                LCUpdaterShowToastWithAction(
-                    strongHost, text, style, actionTitle,
-                    action, outcome);
+                LCUpdaterShowToastCore(
+                    strongHost, text, style, operationID,
+                    actionTitle, action, outcome);
             } else if (outcome) {
                 LCUpdaterToastFireOutcome(outcome, NO);
             }
@@ -13738,9 +13751,9 @@ void LCUpdaterShowToastWithAction(
         dispatch_async(dispatch_get_main_queue(), ^{
             UIView *strongHost = weakHost;
             if (strongHost) {
-                LCUpdaterShowToastWithAction(
-                    strongHost, text, style, actionTitle,
-                    action, outcome);
+                LCUpdaterShowToastCore(
+                    strongHost, text, style, operationID,
+                    actionTitle, action, outcome);
             } else if (outcome) {
                 LCUpdaterToastFireOutcome(outcome, NO);
             }

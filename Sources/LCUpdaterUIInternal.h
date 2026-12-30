@@ -611,6 +611,19 @@ typedef NS_ENUM(NSInteger, LCUpdaterSourceHealth) {
           actionTitle:(nullable NSString *)actionTitle
           actionStyle:(LCPillStyle)style;
 @end
+/// Updates inbox hero card (prototype final): gradient
+/// card for the first waiting update, Update + What's New.
+@interface LCUpdaterHeroCell : UITableViewCell
+@property (nonatomic, strong) UIImageView *iconView;
+@property (nonatomic, strong) UILabel *titleLabel;
+@property (nonatomic, strong) UILabel *metaLabel;
+@property (nonatomic, strong) UIButton *updateButton;
+@property (nonatomic, strong) UIButton *notesButton;
+@property (nonatomic, copy, nullable) void (^updateHandler)(void);
+@property (nonatomic, copy, nullable) void (^notesHandler)(void);
+- (void)applyIcon:(nullable UIImage *)icon;
+- (void)applyIconURL:(nullable NSURL *)iconURL;
+@end
 /// The one meta-line builder (version transition ·
 /// secondary · source) shared by the cell and VM caches.
 NSAttributedString * _Nullable LCUpdaterAppCellMetaAttributed(

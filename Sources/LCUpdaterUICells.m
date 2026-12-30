@@ -917,6 +917,186 @@ static UIColor *LCSourceLetterTileColor(NSString *name) {
 #pragma mark - Empty state cell
 
 
+#pragma mark - Updates hero card
+
+@implementation LCUpdaterHeroCell {
+    UIView *_card;
+    CAGradientLayer *_gradient;
+    NSString *_iconToken;
+}
+- (instancetype)initWithStyle:(UITableViewCellStyle)style
+              reuseIdentifier:(NSString *)reuseIdentifier {
+    self = [super initWithStyle:style
+                reuseIdentifier:reuseIdentifier];
+    if (!self) { return nil; }
+    self.backgroundColor = [UIColor clearColor];
+    self.contentView.backgroundColor = [UIColor clearColor];
+    self.selectionStyle = UITableViewCellSelectionStyleNone;
+    self.separatorInset = UIEdgeInsetsMake(0, 10000, 0, 0);
+    _card = [[UIView alloc] init];
+    _card.translatesAutoresizingMaskIntoConstraints = NO;
+    _card.layer.cornerRadius = 24;
+    _card.layer.masksToBounds = YES;
+    _gradient = [CAGradientLayer layer];
+    _gradient.colors = @[
+        (id)[UIColor colorWithRed:0x5E / 255.0
+                            green:0x5C / 255.0
+                             blue:0xE6 / 255.0 alpha:1].CGColor,
+        (id)LCUpdaterAccentColor().CGColor,
+        (id)[UIColor colorWithRed:0xBF / 255.0
+                            green:0x5A / 255.0
+                             blue:0xF2 / 255.0 alpha:1].CGColor];
+    _gradient.locations = @[@0, @0.55, @1];
+    _gradient.startPoint = CGPointMake(0, 0);
+    _gradient.endPoint = CGPointMake(1, 1);
+    [_card.layer insertSublayer:_gradient atIndex:0];
+    [self.contentView addSubview:_card];
+    _iconView = LCMakeAppIconView();
+    _iconView.layer.cornerRadius = 12;
+    _titleLabel = [[UILabel alloc] init];
+    _titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    _titleLabel.font = LCScaledFont(16, UIFontWeightBold);
+    _titleLabel.textColor = [UIColor whiteColor];
+    _titleLabel.numberOfLines = 1;
+    _titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    _titleLabel.adjustsFontForContentSizeCategory = YES;
+    _metaLabel = [[UILabel alloc] init];
+    _metaLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    _metaLabel.font = LCScaledFont(12, UIFontWeightRegular);
+    _metaLabel.textColor =
+        [[UIColor whiteColor] colorWithAlphaComponent:0.85];
+    _metaLabel.numberOfLines = 1;
+    _metaLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    _metaLabel.adjustsFontForContentSizeCategory = YES;
+    _updateButton = [UIButton buttonWithType:UIButtonTypeCustom];
+    _updateButton.translatesAutoresizingMaskIntoConstraints = NO;
+    _updateButton.backgroundColor = [UIColor whiteColor];
+    _updateButton.layer.cornerRadius = 20;
+    [_updateButton setTitleColor:
+        [UIColor colorWithRed:0x5E / 255.0 green:0x5C / 255.0
+                         blue:0xE6 / 255.0 alpha:1]
+                        forState:UIControlStateNormal];
+    _updateButton.titleLabel.font =
+        LCScaledFont(14, UIFontWeightBold);
+    _updateButton.titleLabel.adjustsFontForContentSizeCategory = YES;
+    _updateButton.contentEdgeInsets =
+        UIEdgeInsetsMake(0, 20, 0, 20);
+    [_updateButton addTarget:self
+                      action:@selector(updateTapped)
+            forControlEvents:UIControlEventTouchUpInside];
+    _notesButton = [UIButton buttonWithType:UIButtonTypeCustom];
+    _notesButton.translatesAutoresizingMaskIntoConstraints = NO;
+    _notesButton.backgroundColor = [UIColor clearColor];
+    _notesButton.layer.cornerRadius = 20;
+    _notesButton.layer.borderWidth = 1.5;
+    _notesButton.layer.borderColor =
+        [[UIColor whiteColor] colorWithAlphaComponent:0.6].CGColor;
+    [_notesButton setTitleColor:[UIColor whiteColor]
+                       forState:UIControlStateNormal];
+    _notesButton.titleLabel.font =
+        LCScaledFont(14, UIFontWeightSemibold);
+    _notesButton.titleLabel.adjustsFontForContentSizeCategory = YES;
+    _notesButton.contentEdgeInsets =
+        UIEdgeInsetsMake(0, 16, 0, 16);
+    [_notesButton addTarget:self
+                     action:@selector(notesTapped)
+           forControlEvents:UIControlEventTouchUpInside];
+    for (UIView *view in @[_iconView, _titleLabel, _metaLabel,
+                           _updateButton, _notesButton]) {
+        [_card addSubview:view];
+    }
+    [NSLayoutConstraint activateConstraints:@[
+        [_card.leadingAnchor
+            constraintEqualToAnchor:self.contentView.leadingAnchor
+                           constant:16],
+        [_card.trailingAnchor
+            constraintEqualToAnchor:self.contentView.trailingAnchor
+                           constant:-16],
+        [_card.topAnchor
+            constraintEqualToAnchor:self.contentView.topAnchor
+                           constant:8],
+        [_card.bottomAnchor
+            constraintEqualToAnchor:self.contentView.bottomAnchor
+                           constant:-8],
+        [_iconView.leadingAnchor
+            constraintEqualToAnchor:_card.leadingAnchor
+                           constant:16],
+        [_iconView.topAnchor
+            constraintEqualToAnchor:_card.topAnchor constant:16],
+        [_iconView.widthAnchor constraintEqualToConstant:44],
+        [_iconView.heightAnchor constraintEqualToConstant:44],
+        [_titleLabel.leadingAnchor
+            constraintEqualToAnchor:_iconView.trailingAnchor
+                           constant:12],
+        [_titleLabel.trailingAnchor
+            constraintEqualToAnchor:_card.trailingAnchor
+                           constant:-16],
+        [_titleLabel.topAnchor
+            constraintEqualToAnchor:_card.topAnchor constant:16],
+        [_metaLabel.leadingAnchor
+            constraintEqualToAnchor:_titleLabel.leadingAnchor],
+        [_metaLabel.trailingAnchor
+            constraintEqualToAnchor:_titleLabel.trailingAnchor],
+        [_metaLabel.topAnchor
+            constraintEqualToAnchor:_titleLabel.bottomAnchor
+                           constant:4],
+        [_updateButton.leadingAnchor
+            constraintEqualToAnchor:_card.leadingAnchor
+                           constant:16],
+        [_updateButton.bottomAnchor
+            constraintEqualToAnchor:_card.bottomAnchor
+                           constant:-16],
+        [_updateButton.heightAnchor constraintEqualToConstant:40],
+        [_notesButton.leadingAnchor
+            constraintEqualToAnchor:_updateButton.trailingAnchor
+                           constant:8],
+        [_notesButton.centerYAnchor
+            constraintEqualToAnchor:_updateButton.centerYAnchor],
+        [_notesButton.heightAnchor constraintEqualToConstant:40],
+        [_notesButton.trailingAnchor
+            constraintLessThanOrEqualToAnchor:_card.trailingAnchor
+                                     constant:-16],
+    ]];
+    return self;
+}
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    _gradient.frame = _card.bounds;
+}
+- (void)prepareForReuse {
+    [super prepareForReuse];
+    _iconToken = nil;
+    self.updateHandler = nil;
+    self.notesHandler = nil;
+}
+- (void)updateTapped {
+    if (self.updateHandler) { self.updateHandler(); }
+}
+- (void)notesTapped {
+    if (self.notesHandler) { self.notesHandler(); }
+}
+- (void)applyIcon:(UIImage *)icon {
+    _iconToken = nil;
+    LCApplyIcon(self.iconView, icon);
+}
+- (void)applyIconURL:(NSURL *)iconURL {
+    NSString *token = iconURL.absoluteString;
+    _iconToken = token;
+    UIImage *cached = [[LCUpdaterIconLoader sharedLoader]
+        cachedIconForURL:iconURL];
+    LCApplyIcon(self.iconView, cached);
+    if (cached || !token.length) { return; }
+    __weak typeof(self) weakSelf = self;
+    [[LCUpdaterIconLoader sharedLoader]
+        loadIconURL:iconURL completion:^(UIImage *image) {
+            LCUpdaterHeroCell *cell = weakSelf;
+            if (cell && [cell->_iconToken isEqualToString:token]) {
+                LCApplyIcon(cell.iconView, image);
+            }
+        }];
+}
+@end
+
 @implementation LCUpdaterEmptyCell {
     UIStackView *_stack;
     LCUpdaterRecommendedSourcesView *_recommendedSourcesView;

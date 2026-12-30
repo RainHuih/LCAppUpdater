@@ -112,6 +112,8 @@ typedef NS_ENUM(NSInteger, LCUpdaterInstalledSectionKind) {
     LCUpdaterInstalledSectionUpdates = 0,
     LCUpdaterInstalledSectionUpToDate,
     LCUpdaterInstalledSectionUnmatched,
+    LCUpdaterInstalledSectionHero,
+    LCUpdaterInstalledSectionAlsoWaiting,
 };
 
 /// Recent search queries (max 8), shared by Installed/Sources.
@@ -1069,10 +1071,32 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
                 [kinds addObject:@(kind)];
             }
         };
+    // Prototype inbox: first waiting update is the hero
+    // card, the rest gather under Also waiting. Search
+    // keeps the flat Updates section (results, not inbox).
+    void (^addUpdateSections)(NSArray *) = ^(NSArray *group) {
+        if (query.length || group.count == 0) {
+            addSection(group, LCUpdaterInstalledSectionUpdates);
+            return;
+        }
+        NSUInteger heroIndex = NSNotFound;
+        for (NSUInteger i = 0; i < group.count; i++) {
+            LCAppUpdateMatch *match = group[i];
+            if (!match.ignored) { heroIndex = i; break; }
+        }
+        if (heroIndex == NSNotFound) {
+            addSection(group, LCUpdaterInstalledSectionUpdates);
+            return;
+        }
+        NSMutableArray *rest = [group mutableCopy];
+        id hero = rest[heroIndex];
+        [rest removeObjectAtIndex:heroIndex];
+        addSection(@[hero], LCUpdaterInstalledSectionHero);
+        addSection(rest, LCUpdaterInstalledSectionAlsoWaiting);
+    };
     switch (filter) {
         case LCUpdaterInstalledFilterUpdates:
-            addSection(visibleUpdateItems,
-                       LCUpdaterInstalledSectionUpdates);
+            addUpdateSections(visibleUpdateItems);
             break;
         case LCUpdaterInstalledFilterLatest:
             addSection(latest, LCUpdaterInstalledSectionUpToDate);
@@ -1082,7 +1106,7 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
             break;
         case LCUpdaterInstalledFilterAll:
         default:
-            addSection(updates, LCUpdaterInstalledSectionUpdates);
+            addUpdateSections(updates);
             addSection(latest, LCUpdaterInstalledSectionUpToDate);
             addSection(unmatched, LCUpdaterInstalledSectionUnmatched);
             break;
@@ -1234,9 +1258,19 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
 }
 - (CGFloat)tableView:(UITableView *)tableView
     heightForRowAtIndexPath:(NSIndexPath *)indexPath {
-    (void)tableView; (void)indexPath;
-    return _items.count > 0 ? [self installedRowHeight]
-                            : UITableViewAutomaticDimension;
+    (void)tableView;
+    if (_items.count == 0) {
+        return UITableViewAutomaticDimension;
+    }
+    if (indexPath.section >= 0 &&
+        indexPath.section < (NSInteger)_sectionKinds.count &&
+        _sectionKinds[(NSUInteger)indexPath.section]
+                .integerValue ==
+            LCUpdaterInstalledSectionHero) {
+        // Card 132 + 8/8 margins; Dynamic Type grows it.
+        return LCScaledValue(148);
+    }
+    return [self installedRowHeight];
 }
 - (void)prefetchItemsAtIndexPaths:(NSArray<NSIndexPath *> *)indexPaths
                           isTable:(BOOL)isTable {
@@ -2505,7 +2539,10 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
     switch ((LCUpdaterInstalledSectionKind)
                 _sectionKinds[(NSUInteger)section].integerValue) {
         case LCUpdaterInstalledSectionUpdates:
+        case LCUpdaterInstalledSectionHero:
             return LCLocalized(@"Updates Available");
+        case LCUpdaterInstalledSectionAlsoWaiting:
+            return LCLocalized(@"Also waiting");
         case LCUpdaterInstalledSectionUpToDate:
             return LCLocalized(@"Up to Date");
         case LCUpdaterInstalledSectionUnmatched:
@@ -2524,11 +2561,12 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
         return 12;
     }
     // Updates inbox kicker line above the section title.
-    BOOL updates = section >= 0 &&
-        section < (NSInteger)_sectionKinds.count &&
-        _sectionKinds[(NSUInteger)section].integerValue ==
-            LCUpdaterInstalledSectionUpdates;
-    return LCScaledValue(updates ? 54 : 36);
+    NSInteger kind = section >= 0 &&
+            section < (NSInteger)_sectionKinds.count
+        ? _sectionKinds[(NSUInteger)section].integerValue : -1;
+    BOOL updates = kind == LCUpdaterInstalledSectionUpdates ||
+        kind == LCUpdaterInstalledSectionHero;
+    return LCScaledValue(updates ? 56 : 36);
 }
 - (UIView *)tableView:(UITableView *)tableView
     viewForHeaderInSection:(NSInteger)section {
@@ -2540,10 +2578,11 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
     }
     NSString *title = [self tableView:tableView
         titleForHeaderInSection:section];
-    BOOL updates = section >= 0 &&
-        section < (NSInteger)_sectionKinds.count &&
-        _sectionKinds[(NSUInteger)section].integerValue ==
-            LCUpdaterInstalledSectionUpdates;
+    NSInteger kind = section >= 0 &&
+            section < (NSInteger)_sectionKinds.count
+        ? _sectionKinds[(NSUInteger)section].integerValue : -1;
+    BOOL updates = kind == LCUpdaterInstalledSectionUpdates ||
+        kind == LCUpdaterInstalledSectionHero;
     if (!updates || !title.length) {
         return LCUpdaterSectionHeaderView(title);
     }
@@ -2614,7 +2653,7 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
                            constant:16],
         [titleLabel.topAnchor
             constraintEqualToAnchor:kickerLabel.bottomAnchor
-                           constant:2],
+                           constant:4],
         [titleLabel.bottomAnchor
             constraintEqualToAnchor:header.bottomAnchor
                            constant:-8],
@@ -2781,6 +2820,44 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
     }
     LCInstalledApp *installed = [self installedOfItem:item];
     LCAppUpdateMatch *match = [item isKindOfClass:[LCAppUpdateMatch class]] ? item : nil;
+    if (indexPath.section >= 0 &&
+        indexPath.section < (NSInteger)_sectionKinds.count &&
+        _sectionKinds[(NSUInteger)indexPath.section]
+                .integerValue ==
+            LCUpdaterInstalledSectionHero) {
+        LCUpdaterHeroCell *hero = [tableView
+            dequeueReusableCellWithIdentifier:@"hero"
+                                 forIndexPath:indexPath];
+        if (installed.icon) {
+            [hero applyIcon:installed.icon];
+        } else {
+            [hero applyIconURL:match.sourceApp.iconURL];
+        }
+        NSDictionary *heroModel = [self rowModelForItem:item
+                                              installed:installed
+                                                  match:match];
+        hero.titleLabel.text = installed.displayName;
+        id heroMeta = heroModel[@"meta"];
+        hero.metaLabel.text =
+            heroMeta == [NSNull null] ? nil
+                : [heroMeta string];
+        [hero.updateButton
+            setTitle:heroModel[@"actionTitle"]
+                    ?: LCLocalized(@"Update")
+            forState:UIControlStateNormal];
+        [hero.notesButton setTitle:LCLocalized(@"What's New")
+                          forState:UIControlStateNormal];
+        __weak typeof(self) weakSelf = self;
+        hero.updateHandler = ^{
+            [weakSelf startUpdateForMatch:match];
+        };
+        hero.notesHandler = ^{
+            [weakSelf openVersionsForItem:item];
+        };
+        hero.accessibilityLabel =
+            heroModel[@"accessibilityLabel"];
+        return hero;
+    }
     LCUpdaterAppCell *cell = [tableView dequeueReusableCellWithIdentifier:@"app" forIndexPath:indexPath];
     // App Store purchased-apps style: no chevron, pill is the
     // affordance (Update blue filled, otherwise gray Manage).
