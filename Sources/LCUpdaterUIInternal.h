@@ -253,6 +253,8 @@ extern const CGFloat kCurrentBadgeHeight;
 @property (nonatomic, copy, nullable) void (^actionHandler)(void);
 @property (nonatomic, strong) UIButton *secondaryActionButton;
 @property (nonatomic, copy, nullable) void (^secondaryActionHandler)(void);
+/// Updates page only: fixed prototype fonts (cap 1.0).
+- (void)applyLockedPrototypeDensity;
 - (void)setSecondaryActionTitle:(NSString * _Nullable)title
                         handler:(void (^ _Nullable)(void))handler;
 /// Opt-in per configuration, like the secondary action: configure
@@ -613,6 +615,10 @@ typedef NS_ENUM(NSInteger, LCUpdaterSourceHealth) {
 /// 60pt icon, 17pt regular title, separator at text column.
 /// Reset in prepareForReuse so other lists keep 54/semibold.
 - (void)applyInstalledListStyle:(BOOL)installed;
+/// Updates page only (Hui/UI ruling 2026-12-31): lock
+/// fonts at prototype point sizes, cap 1.0, no Dynamic
+/// Type scaling. Other pages never set this.
+- (void)applyLockedPrototypeDensity;
 - (void)setActionAccessibilityLabel:(nullable NSString *)label;
 - (void)configureTitle:(NSString *)title
            versionFrom:(nullable NSString *)from
@@ -646,6 +652,13 @@ typedef NS_ENUM(NSInteger, LCUpdaterSourceHealth) {
 /// The one meta-line builder (version transition ·
 /// secondary · source) shared by the cell and VM caches.
 NSAttributedString * _Nullable LCUpdaterAppCellMetaAttributed(
+    NSString * _Nullable from, NSString * _Nullable to,
+    BOOL emphasizeNew, NSString * _Nullable secondary,
+    NSString * _Nullable source);
+/// Locked-density variant (Updates page): fixed 12pt
+/// fonts, no Dynamic Type scaling.
+NSAttributedString * _Nullable
+LCUpdaterAppCellMetaAttributedLocked(
     NSString * _Nullable from, NSString * _Nullable to,
     BOOL emphasizeNew, NSString * _Nullable secondary,
     NSString * _Nullable source);
@@ -813,6 +826,7 @@ NSString *LCUpdaterDownloadProgressText(LCUpdaterAppDownload *download);
 NSString *LCUpdaterTruncatedNameList(NSArray<NSString *> *names);
 void LCUpdaterPresentDownloadProgressAttempt(UIViewController *host, LCUpdaterDownloadProgressViewController *card, NSUInteger attempt);
 NSAttributedString *LCVersionTransitionText(NSString * _Nullable from, NSString * _Nullable to, BOOL emphasizeNew);
+NSAttributedString *LCVersionTransitionTextLocked(NSString * _Nullable from, NSString * _Nullable to, BOOL emphasizeNew);
 void LCActivateFixedSize(UIView *view, CGFloat width, CGFloat height);
 /// Posted (main queue, object = render key) when a
 /// background Markdown parse lands. Cell placeholders
@@ -1017,6 +1031,8 @@ NSArray<LCSourceStatus *> *LCUpdaterAllSourceStatuses(LCUpdaterSnapshot * _Nulla
                  icon:(UIImage * _Nullable)icon;
 - (void)setDetailsAccessibilityLabel:(nullable NSString *)label;
 - (UIView *)detailsControl;
+/// Updates grid only: fixed prototype fonts (cap 1.0).
+- (void)applyLockedPrototypeDensity;
 @end
 
 @interface LCUpdaterDescriptionTranslator : NSObject
@@ -1150,6 +1166,8 @@ NSArray<NSString *> *LCUpdaterFollowEquivalentKeysForBundle(
 NSString * _Nullable LCUpdaterFollowedKeyForBundle(
     NSString * _Nullable bundleIdentifier, LCUpdaterSnapshot * _Nullable snapshot);
 CGFloat LCUpdaterGridCellHeight(CGFloat cellWidth);
+/// Locked-density grid height (Updates page).
+CGFloat LCUpdaterGridCellHeightLocked(CGFloat cellWidth);
 NSString * _Nonnull LCUpdaterGridPlainVersion(LCUpdaterTargetResolution * _Nonnull resolution,
                                            LCInstalledApp * _Nullable installed,
                                            NSString * _Nullable fallback);

@@ -13,6 +13,7 @@
     NSLayoutConstraint *_iconHeight;
     BOOL _installedListStyle;
     BOOL _installedListStyleApplied;
+    BOOL _lockedPrototypeDensity;
     NSString *_actionPillTitle;
     LCPillStyle _actionPillStyle;
     BOOL _actionPillStyleApplied;
@@ -147,9 +148,11 @@
     _installedListStyleApplied = NO;
     // Beta badge: re-derive font + pill radius at the new
     // category (its height floor lets it grow past 16).
-    _betaBadgeLabel.font = LCScaledFont(11, UIFontWeightSemibold);
-    _betaBadgeLabel.layer.cornerRadius =
-        MAX(8, _betaBadgeLabel.font.lineHeight / 2);
+    if (!_lockedPrototypeDensity) {
+        _betaBadgeLabel.font = LCScaledFont(11, UIFontWeightSemibold);
+        _betaBadgeLabel.layer.cornerRadius =
+            MAX(8, _betaBadgeLabel.font.lineHeight / 2);
+    }
     // Meta fonts are category-scaled; a trait change
     // must not serve the old category's string.
     _metaSignatureValid = NO;
@@ -232,13 +235,14 @@
         self.actionButton.accessibilityLabel = title;
     }
 }
-NSAttributedString *LCUpdaterAppCellMetaAttributed(
+static NSAttributedString *LCUpdaterAppCellMetaAttributedImpl(
     NSString *from, NSString *to, BOOL emphasizeNew,
-    NSString *secondary, NSString *source) {
+    NSString *secondary, NSString *source, BOOL locked) {
     NSMutableAttributedString *meta =
         [[NSMutableAttributedString alloc] init];
-    NSAttributedString *versionText =
-        LCVersionTransitionText(from, to, emphasizeNew);
+    NSAttributedString *versionText = locked
+        ? LCVersionTransitionTextLocked(from, to, emphasizeNew)
+        : LCVersionTransitionText(from, to, emphasizeNew);
     if ((from.length + to.length) > 0 && versionText.length) {
         [meta appendAttributedString:versionText];
     }
@@ -249,8 +253,10 @@ NSAttributedString *LCUpdaterAppCellMetaAttributed(
         if (!part.length) { continue; }
         if (!segmentAttributes) {
             segmentAttributes = @{
-                NSFontAttributeName:
-                    LCScaledFont(12, UIFontWeightRegular),
+                NSFontAttributeName: locked
+                    ? [UIFont systemFontOfSize:12
+                                        weight:UIFontWeightRegular]
+                    : LCScaledFont(12, UIFontWeightRegular),
                 NSForegroundColorAttributeName:
                     [UIColor secondaryLabelColor]
             };
@@ -263,10 +269,25 @@ NSAttributedString *LCUpdaterAppCellMetaAttributed(
     }
     if (versionText.length) {
         [meta addAttribute:NSFontAttributeName
-                     value:LCScaledMono(12, UIFontWeightMedium)
+                     value:locked
+                         ? [UIFont monospacedDigitSystemFontOfSize:12
+                                                            weight:UIFontWeightMedium]
+                         : LCScaledMono(12, UIFontWeightMedium)
                      range:NSMakeRange(0, versionText.length)];
     }
     return meta.length ? meta : nil;
+}
+NSAttributedString *LCUpdaterAppCellMetaAttributed(
+    NSString *from, NSString *to, BOOL emphasizeNew,
+    NSString *secondary, NSString *source) {
+    return LCUpdaterAppCellMetaAttributedImpl(
+        from, to, emphasizeNew, secondary, source, NO);
+}
+NSAttributedString *LCUpdaterAppCellMetaAttributedLocked(
+    NSString *from, NSString *to, BOOL emphasizeNew,
+    NSString *secondary, NSString *source) {
+    return LCUpdaterAppCellMetaAttributedImpl(
+        from, to, emphasizeNew, secondary, source, YES);
 }
 - (void)configureTitle:(NSString *)title
            versionFrom:(NSString *)from
@@ -291,8 +312,11 @@ NSAttributedString *LCUpdaterAppCellMetaAttributed(
         ![signature isEqualToString:_metaSignature]) {
         _metaSignature = signature;
         _metaSignatureValid = YES;
-        _metaAttributed = LCUpdaterAppCellMetaAttributed(
-            from, to, emphasizeNew, secondary, source);
+        _metaAttributed = _lockedPrototypeDensity
+            ? LCUpdaterAppCellMetaAttributedLocked(
+                  from, to, emphasizeNew, secondary, source)
+            : LCUpdaterAppCellMetaAttributed(
+                  from, to, emphasizeNew, secondary, source);
     }
     [self configureTitle:title
         metaAttributed:_metaAttributed
@@ -392,6 +416,24 @@ NSAttributedString *LCUpdaterAppCellMetaAttributed(
         self.actionButton.accessibilityElementsHidden = !hasAction;
     }
 }
+/// Updates page only: prototype point sizes, cap 1.0.
+/// Geometry already fixed (icon 44, round button 36);
+/// this locks every font the row can show.
+- (void)applyLockedPrototypeDensity {
+    if (_lockedPrototypeDensity) { return; }
+    _lockedPrototypeDensity = YES;
+    _titleLabel.font = [UIFont systemFontOfSize:16
+                                         weight:UIFontWeightSemibold];
+    _versionLabel.font = [UIFont systemFontOfSize:12
+                                           weight:UIFontWeightRegular];
+    _subtitleLabel.font = _versionLabel.font;
+    _sourceLabel.font = _versionLabel.font;
+    _metaLabel.font = _versionLabel.font;
+    _betaBadgeLabel.font = [UIFont systemFontOfSize:11
+                                             weight:UIFontWeightSemibold];
+    _betaBadgeLabel.layer.cornerRadius = 8;
+    _metaSignatureValid = NO;
+}
 - (void)applyInstalledListStyle:(BOOL)installed {
     // prepareForReuse calls this on every dequeue; skip
     // the constant/font/separator writes when already in
@@ -408,7 +450,9 @@ NSAttributedString *LCUpdaterAppCellMetaAttributed(
     _iconWidth.constant = icon;
     _iconHeight.constant = icon;
     _iconView.layer.cornerRadius = 12;
-    _titleLabel.font = LCScaledFont(16, UIFontWeightSemibold);
+    if (!_lockedPrototypeDensity) {
+        _titleLabel.font = LCScaledFont(16, UIFontWeightSemibold);
+    }
     // Separator aligned with text column (16 + icon + 12).
     self.separatorInset = UIEdgeInsetsMake(0, 16, 0, 16);
 }
@@ -955,14 +999,14 @@ static UIColor *LCSourceLetterTileColor(NSString *name) {
     _iconView.layer.cornerRadius = 12;
     _titleLabel = [[UILabel alloc] init];
     _titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    _titleLabel.font = LCScaledFont(16, UIFontWeightBold);
+    _titleLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightBold]; // locked prototype density (Updates only)
     _titleLabel.textColor = [UIColor whiteColor];
     _titleLabel.numberOfLines = 1;
     _titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
     _titleLabel.adjustsFontForContentSizeCategory = NO;
     _metaLabel = [[UILabel alloc] init];
     _metaLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    _metaLabel.font = LCScaledFont(12, UIFontWeightRegular);
+    _metaLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightRegular];
     _metaLabel.textColor =
         [[UIColor whiteColor] colorWithAlphaComponent:0.85];
     _metaLabel.numberOfLines = 1;
@@ -989,7 +1033,7 @@ static UIColor *LCSourceLetterTileColor(NSString *name) {
             NSMutableDictionary<NSAttributedStringKey, id> *updated =
                 [attributes mutableCopy];
             updated[NSFontAttributeName] =
-                LCScaledFont(14, UIFontWeightBold);
+                [UIFont systemFontOfSize:14 weight:UIFontWeightBold];
             return updated;
         };
     _updateButton.configuration = updateConfig;
@@ -1016,7 +1060,8 @@ static UIColor *LCSourceLetterTileColor(NSString *name) {
             NSMutableDictionary<NSAttributedStringKey, id> *updated =
                 [attributes mutableCopy];
             updated[NSFontAttributeName] =
-                LCScaledFont(14, UIFontWeightSemibold);
+                [UIFont systemFontOfSize:14
+                                  weight:UIFontWeightSemibold];
             return updated;
         };
     _notesButton.configuration = notesConfig;
@@ -1181,6 +1226,14 @@ static UIColor *LCSourceLetterTileColor(NSString *name) {
     }
     return self;
 }
+- (void)applyLockedPrototypeDensity {
+    _titleLabel.font = [UIFont systemFontOfSize:16
+                                         weight:UIFontWeightSemibold];
+    _titleLabel.adjustsFontForContentSizeCategory = NO;
+    _detailLabel.font = [UIFont systemFontOfSize:12
+                                          weight:UIFontWeightRegular];
+    _detailLabel.adjustsFontForContentSizeCategory = NO;
+}
 - (void)handleAction {
     if (self.actionHandler) {
         self.actionHandler();
@@ -1313,6 +1366,16 @@ static UIColor *LCSourceLetterTileColor(NSString *name) {
     [self sendActionsForControlEvents:UIControlEventTouchUpInside];
     return YES;
 }
+- (void)applyLockedPrototypeDensity {
+    _nameLabel.font = [UIFont systemFontOfSize:12
+                                        weight:UIFontWeightSemibold];
+    _nameLabel.adjustsFontForContentSizeCategory = NO;
+    _metaLabel.font = [UIFont systemFontOfSize:11
+                                        weight:UIFontWeightRegular];
+    _metaLabel.adjustsFontForContentSizeCategory = NO;
+    _badgeMetaText = nil;
+    _badgeMetaAttributed = nil;
+}
 - (void)prepareForReuse {
     self.detailsHandler = nil;
     self.accessibilityLabel = nil;
@@ -1329,6 +1392,17 @@ CGFloat LCUpdaterGridCellHeight(CGFloat cellWidth) {
     CGFloat height = 52 + 4;
     height += ceil(LCScaledFont(12, UIFontWeightSemibold).lineHeight);
     height += 2 + ceil(LCScaledFont(11, UIFontWeightRegular).lineHeight);
+    return height;
+}
+CGFloat LCUpdaterGridCellHeightLocked(CGFloat cellWidth) {
+    (void)cellWidth;
+    CGFloat height = 52 + 4;
+    height += ceil([UIFont systemFontOfSize:12
+                                     weight:UIFontWeightSemibold]
+                       .lineHeight);
+    height += 2 + ceil([UIFont systemFontOfSize:11
+                                          weight:UIFontWeightRegular]
+                           .lineHeight);
     return height;
 }
 

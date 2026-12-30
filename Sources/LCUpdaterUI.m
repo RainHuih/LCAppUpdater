@@ -4451,9 +4451,10 @@ CGFloat LCScaledValue(CGFloat value) {
     return MIN(MAX(scaled, value), value * 1.15);
 }
 
-NSAttributedString *LCVersionTransitionText(NSString *from, NSString *to, BOOL emphasizeNew) {
+static NSAttributedString *LCVersionTransitionTextWithFont(
+        NSString *from, NSString *to, BOOL emphasizeNew,
+        UIFont *font) {
     NSMutableAttributedString *text = [[NSMutableAttributedString alloc] init];
-    UIFont *font = LCScaledMono(13, UIFontWeightMedium);
     if (from.length) {
         [text appendAttributedString:[[NSAttributedString alloc] initWithString:from attributes:@{
             NSFontAttributeName: font,
@@ -4472,6 +4473,17 @@ NSAttributedString *LCVersionTransitionText(NSString *from, NSString *to, BOOL e
         }]];
     }
     return text;
+}
+NSAttributedString *LCVersionTransitionText(NSString *from, NSString *to, BOOL emphasizeNew) {
+    return LCVersionTransitionTextWithFont(from, to,
+        emphasizeNew, LCScaledMono(13, UIFontWeightMedium));
+}
+/// Updates page locked density: fixed 13pt mono, cap 1.0.
+NSAttributedString *LCVersionTransitionTextLocked(NSString *from, NSString *to, BOOL emphasizeNew) {
+    return LCVersionTransitionTextWithFont(from, to,
+        emphasizeNew,
+        [UIFont monospacedDigitSystemFontOfSize:13
+                                         weight:UIFontWeightMedium]);
 }
 
 // Markdown release-notes rendering: parsing/structure by

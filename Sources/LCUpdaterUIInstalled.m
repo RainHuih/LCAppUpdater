@@ -384,6 +384,25 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
     _search = search;
     _embeddedSearchBar = embeddedSearchBar;
     _searchBar = searchBar;
+    // Locked prototype density (Updates only, cap 1.0):
+    // search field h40 r16, fixed 14pt, no DT growth.
+    // The shared style sets LCScaledFont(16) +
+    // adjustsFontForContentSizeCategory, which double-
+    // scales and let the system field reach ~51pt.
+    for (UISearchBar *bar in @[_searchBar ?: (id)[NSNull null],
+                               _embeddedSearchBar ?: (id)[NSNull null]]) {
+        if ((id)bar == [NSNull null]) { continue; }
+        bar.maximumContentSizeCategory =
+            UIContentSizeCategoryLarge;
+        UITextField *field = bar.searchTextField;
+        field.font = [UIFont systemFontOfSize:14
+                                       weight:UIFontWeightRegular];
+        field.adjustsFontForContentSizeCategory = NO;
+        field.maximumContentSizeCategory =
+            UIContentSizeCategoryLarge;
+        [field.heightAnchor constraintEqualToConstant:40]
+            .active = YES;
+    }
     // Search bar and inline title stay fixed: the native large-title/
     // search collapse (hidesSearchBarWhenScrolling + content scroll
     // view) reappeared over content on pull-down refresh, ghosting
@@ -738,7 +757,7 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
     CGFloat itemWidth =
         floor((available - spacing) / (CGFloat)columns);
     CGSize size = CGSizeMake(MAX(itemWidth, 1),
-        LCUpdaterGridCellHeight(MAX(itemWidth, 1)));
+        LCUpdaterGridCellHeightLocked(MAX(itemWidth, 1)));
     if (!CGSizeEqualToSize(flow.itemSize, size)) {
         flow.itemSize = size;
     }
@@ -1258,17 +1277,9 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
 /// scaled fonts); empty-state row stays automatic.
 /// Self-sizing measurement per row was scroll churn.
 - (CGFloat)installedRowHeight {
-    NSString *category =
-        self.traitCollection.preferredContentSizeCategory ?: @"";
-    if (_cachedRowHeight > 0 &&
-        [category isEqualToString:_cachedRowHeightCategory]) {
-        return _cachedRowHeight;
-    }
-    CGFloat text = LCScaledFont(16, UIFontWeightRegular).lineHeight +
-        4 + LCScaledFont(12, UIFontWeightRegular).lineHeight;
-    _cachedRowHeight = ceil(MAX(60, text + 16));
-    _cachedRowHeightCategory = [category copy];
-    return _cachedRowHeight;
+    // Locked prototype density (cap 1.0): pad 8 + icon
+    // 44 + pad 8, never grows with Dynamic Type.
+    return 60;
 }
 - (CGFloat)tableView:(UITableView *)tableView
     heightForRowAtIndexPath:(NSIndexPath *)indexPath {
@@ -1281,8 +1292,8 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
         _sectionKinds[(NSUInteger)indexPath.section]
                 .integerValue ==
             LCUpdaterInstalledSectionHero) {
-        // Card 132 + 8/8 margins; Dynamic Type grows it.
-        return LCScaledValue(144);
+        // Card 128 + top margin 16, locked (cap 1.0).
+        return 144;
     }
     return [self installedRowHeight];
 }
@@ -2823,7 +2834,7 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
     // downloadable.
     BOOL canUpdate = isUpdate && match && !match.ignored &&
         resolution.hasAllowedDownload && targetVersion;
-    NSAttributedString *meta = LCUpdaterAppCellMetaAttributed(
+    NSAttributedString *meta = LCUpdaterAppCellMetaAttributedLocked(
         isUpdate ? (installed.version ?: @"?") : nil,
         match ? (LCUpdaterResolutionListVersionString(
                      resolution, installed, installed.version)
@@ -2893,6 +2904,7 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
         selfCell.accessoryType =
             UITableViewCellAccessoryNone;
         [selfCell applyInstalledListStyle:YES];
+        [selfCell applyLockedPrototypeDensity];
         [selfCell applyIconURL:nil];
         LCUpdaterSelfUpdateInfo *info =
             [LCUpdaterSelfUpdate sharedUpdater].latestInfo;
@@ -2933,6 +2945,7 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
     if (!item) {
         LCUpdaterEmptyCell *empty = [tableView dequeueReusableCellWithIdentifier:@"empty" forIndexPath:indexPath];
         empty.backgroundColor = LCUpdaterPaperColor();
+        [empty applyLockedPrototypeDensity];
         if (!_snapshot) {
             [empty configureSymbol:@"arrow.clockwise" title:LCLocalized(@"Reading Installed Apps") detail:nil actionTitle:nil];
         } else if (_snapshot.installedApps.count == 0) {
@@ -2988,6 +3001,7 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
     // affordance (Update blue filled, otherwise gray Manage).
     cell.accessoryType = UITableViewCellAccessoryNone;
     [cell applyInstalledListStyle:YES];
+    [cell applyLockedPrototypeDensity];
     if (installed.icon) {
         [cell applyIcon:installed.icon];
     } else {
@@ -3125,6 +3139,7 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
         LCUpdaterBrowseGridCell *blank = [collectionView
             dequeueReusableCellWithReuseIdentifier:@"grid"
                                       forIndexPath:indexPath];
+        [blank applyLockedPrototypeDensity];
         [blank configureName:@"" meta:nil metaColor:nil
                  updateBadge:NO currentBadge:NO
                      iconURL:nil icon:nil];
@@ -3142,6 +3157,7 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
     id meta = model[@"meta"];
     id metaColor = model[@"metaColor"];
     LCUpdaterBrowseGridCell *cell = [collectionView dequeueReusableCellWithReuseIdentifier:@"grid" forIndexPath:indexPath];
+    [cell applyLockedPrototypeDensity];
     [cell configureName:installed.displayName
                    meta:meta == [NSNull null] ? nil : meta
               metaColor:metaColor == [NSNull null] ? nil : metaColor
