@@ -36,28 +36,28 @@
         _titleLabel.textColor = [UIColor labelColor];
         _titleLabel.numberOfLines = 1;
         _titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
-        _titleLabel.adjustsFontForContentSizeCategory = YES;
+        _titleLabel.adjustsFontForContentSizeCategory = NO;
         _titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
         _versionLabel = [[UILabel alloc] init];
         _versionLabel.font = LCScaledFont(12, UIFontWeightRegular);
         _versionLabel.textColor = [UIColor secondaryLabelColor];
         _versionLabel.numberOfLines = 1;
         _versionLabel.lineBreakMode = NSLineBreakByTruncatingTail;
-        _versionLabel.adjustsFontForContentSizeCategory = YES;
+        _versionLabel.adjustsFontForContentSizeCategory = NO;
         _versionLabel.translatesAutoresizingMaskIntoConstraints = NO;
         _subtitleLabel = [[UILabel alloc] init];
         _subtitleLabel.font = LCScaledFont(12, UIFontWeightRegular);
         _subtitleLabel.textColor = [UIColor secondaryLabelColor];
         _subtitleLabel.numberOfLines = 1;
         _subtitleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
-        _subtitleLabel.adjustsFontForContentSizeCategory = YES;
+        _subtitleLabel.adjustsFontForContentSizeCategory = NO;
         _subtitleLabel.translatesAutoresizingMaskIntoConstraints = NO;
         _sourceLabel = [[UILabel alloc] init];
         _sourceLabel.font = LCScaledFont(12, UIFontWeightRegular);
         _sourceLabel.textColor = [UIColor secondaryLabelColor];
         _sourceLabel.numberOfLines = 1;
         _sourceLabel.lineBreakMode = NSLineBreakByTruncatingTail;
-        _sourceLabel.adjustsFontForContentSizeCategory = YES;
+        _sourceLabel.adjustsFontForContentSizeCategory = NO;
         _sourceLabel.translatesAutoresizingMaskIntoConstraints = NO;
         _actionButton = LCUpdaterMakeRoundActionButton();
         [_actionButton addTarget:self action:@selector(handleAction) forControlEvents:UIControlEventTouchUpInside];
@@ -69,7 +69,7 @@
         _metaLabel.textColor = [UIColor secondaryLabelColor];
         _metaLabel.numberOfLines = 1;
         _metaLabel.lineBreakMode = NSLineBreakByTruncatingTail;
-        _metaLabel.adjustsFontForContentSizeCategory = YES;
+        _metaLabel.adjustsFontForContentSizeCategory = NO;
         _metaLabel.translatesAutoresizingMaskIntoConstraints = NO;
         _metaLabel.hidden = YES;
         _betaBadgeLabel = [[UILabel alloc] init];
@@ -83,7 +83,7 @@
         _betaBadgeLabel.layer.cornerCurve = kCACornerCurveContinuous;
         _betaBadgeLabel.clipsToBounds = YES;
         _betaBadgeLabel.hidden = YES;
-        _betaBadgeLabel.adjustsFontForContentSizeCategory = YES;
+        _betaBadgeLabel.adjustsFontForContentSizeCategory = NO;
         _betaBadgeLabel.translatesAutoresizingMaskIntoConstraints = NO;
         [_betaBadgeLabel setContentHuggingPriority:UILayoutPriorityRequired
                                            forAxis:UILayoutConstraintAxisHorizontal];
@@ -959,7 +959,7 @@ static UIColor *LCSourceLetterTileColor(NSString *name) {
     _titleLabel.textColor = [UIColor whiteColor];
     _titleLabel.numberOfLines = 1;
     _titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
-    _titleLabel.adjustsFontForContentSizeCategory = YES;
+    _titleLabel.adjustsFontForContentSizeCategory = NO;
     _metaLabel = [[UILabel alloc] init];
     _metaLabel.translatesAutoresizingMaskIntoConstraints = NO;
     _metaLabel.font = LCScaledFont(12, UIFontWeightRegular);
@@ -967,7 +967,7 @@ static UIColor *LCSourceLetterTileColor(NSString *name) {
         [[UIColor whiteColor] colorWithAlphaComponent:0.85];
     _metaLabel.numberOfLines = 1;
     _metaLabel.lineBreakMode = NSLineBreakByTruncatingTail;
-    _metaLabel.adjustsFontForContentSizeCategory = YES;
+    _metaLabel.adjustsFontForContentSizeCategory = NO;
     _updateButton = [UIButton buttonWithType:UIButtonTypeCustom];
     _updateButton.translatesAutoresizingMaskIntoConstraints = NO;
     // Configuration owns insets/background/font: the legacy
@@ -977,7 +977,7 @@ static UIColor *LCSourceLetterTileColor(NSString *name) {
         [UIButtonConfiguration plainButtonConfiguration];
     updateConfig.background.backgroundColor =
         [UIColor whiteColor];
-    updateConfig.background.cornerRadius = 20;
+    updateConfig.background.cornerRadius = 18;
     updateConfig.baseForegroundColor =
         [UIColor colorWithRed:0x5E / 255.0 green:0x5C / 255.0
                          blue:0xE6 / 255.0 alpha:1];
@@ -993,7 +993,7 @@ static UIColor *LCSourceLetterTileColor(NSString *name) {
             return updated;
         };
     _updateButton.configuration = updateConfig;
-    _updateButton.titleLabel.adjustsFontForContentSizeCategory = YES;
+    _updateButton.titleLabel.adjustsFontForContentSizeCategory = NO;
     [_updateButton addTarget:self
                       action:@selector(updateTapped)
             forControlEvents:UIControlEventTouchUpInside];
@@ -1003,7 +1003,7 @@ static UIColor *LCSourceLetterTileColor(NSString *name) {
         [UIButtonConfiguration plainButtonConfiguration];
     notesConfig.background.backgroundColor =
         [UIColor clearColor];
-    notesConfig.background.cornerRadius = 20;
+    notesConfig.background.cornerRadius = 18;
     notesConfig.background.strokeWidth = 1.5;
     notesConfig.background.strokeColor =
         [[UIColor whiteColor] colorWithAlphaComponent:0.6];
@@ -1020,13 +1020,14 @@ static UIColor *LCSourceLetterTileColor(NSString *name) {
             return updated;
         };
     _notesButton.configuration = notesConfig;
-    _notesButton.titleLabel.adjustsFontForContentSizeCategory = YES;
+    _notesButton.titleLabel.adjustsFontForContentSizeCategory = NO;
     [_notesButton addTarget:self
                      action:@selector(notesTapped)
            forControlEvents:UIControlEventTouchUpInside];
-    // Prototype hero has no icon: name/meta/buttons only.
-    _iconView.hidden = YES;
-    for (UIView *view in @[_titleLabel, _metaLabel,
+    // Hero anatomy: icon 44 r12 left, name/meta right of
+    // it, Update/What's New capsules h36 below.
+    _iconView.translatesAutoresizingMaskIntoConstraints = NO;
+    for (UIView *view in @[_iconView, _titleLabel, _metaLabel,
                            _updateButton, _notesButton]) {
         [_card addSubview:view];
     }
@@ -1039,13 +1040,21 @@ static UIColor *LCSourceLetterTileColor(NSString *name) {
                            constant:-16],
         [_card.topAnchor
             constraintEqualToAnchor:self.contentView.topAnchor
-                           constant:8],
+                           constant:16],
         [_card.bottomAnchor
             constraintEqualToAnchor:self.contentView.bottomAnchor
-                           constant:-8],
-        [_titleLabel.leadingAnchor
+                           constant:0],
+        [_iconView.leadingAnchor
             constraintEqualToAnchor:_card.leadingAnchor
                            constant:16],
+        [_iconView.topAnchor
+            constraintEqualToAnchor:_card.topAnchor
+                           constant:16],
+        [_iconView.widthAnchor constraintEqualToConstant:44],
+        [_iconView.heightAnchor constraintEqualToConstant:44],
+        [_titleLabel.leadingAnchor
+            constraintEqualToAnchor:_iconView.trailingAnchor
+                           constant:12],
         [_titleLabel.trailingAnchor
             constraintEqualToAnchor:_card.trailingAnchor
                            constant:-16],
@@ -1062,15 +1071,21 @@ static UIColor *LCSourceLetterTileColor(NSString *name) {
             constraintEqualToAnchor:_card.leadingAnchor
                            constant:16],
         [_updateButton.topAnchor
-            constraintEqualToAnchor:_metaLabel.bottomAnchor
+            constraintEqualToAnchor:_iconView.bottomAnchor
                            constant:16],
-        [_updateButton.heightAnchor constraintEqualToConstant:40],
+        [_updateButton.topAnchor
+            constraintGreaterThanOrEqualToAnchor:_metaLabel.bottomAnchor
+                           constant:12],
+        [_updateButton.heightAnchor constraintEqualToConstant:36],
+        [_updateButton.bottomAnchor
+            constraintEqualToAnchor:_card.bottomAnchor
+                           constant:-16],
         [_notesButton.leadingAnchor
             constraintEqualToAnchor:_updateButton.trailingAnchor
                            constant:8],
         [_notesButton.centerYAnchor
             constraintEqualToAnchor:_updateButton.centerYAnchor],
-        [_notesButton.heightAnchor constraintEqualToConstant:40],
+        [_notesButton.heightAnchor constraintEqualToConstant:36],
         [_notesButton.trailingAnchor
             constraintLessThanOrEqualToAnchor:_card.trailingAnchor
                                      constant:-16],

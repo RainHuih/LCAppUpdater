@@ -77,6 +77,8 @@ UIColor *LCUpdaterAccentColor(void);
 /// v3 unified section header: 15/700 ink at page margin,
 /// group gap handled by delegate height (36 titled).
 UIView * _Nullable LCUpdaterSectionHeaderView(NSString * _Nullable title);
+UIView * _Nullable LCUpdaterSectionHeaderViewWithTrailing(
+    NSString * _Nullable title, NSString * _Nullable trailing);
 /// Prototype hairline #ECEAE4 (dark: white 12%).
 UIColor *LCUpdaterSeparatorColor(void);
 /// Prototype list container: plain style (set at init),

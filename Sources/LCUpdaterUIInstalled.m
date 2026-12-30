@@ -393,7 +393,7 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
     self.definesPresentationContext = YES;
     _preferenceStorage =
         [[LCUpdaterUserDefaultsStorage alloc] initWithUserDefaults:[NSUserDefaults standardUserDefaults]];
-    _layout = LCUpdaterLoadBrowseLayout(_preferenceStorage);
+    _layout = LCUpdaterLoadInstalledLayout(_preferenceStorage);
     _items = @[];
     _sections = @[];
     _sectionKinds = @[];
@@ -427,7 +427,7 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
     UICollectionView *collectionView = nil;
     UIRefreshControl *tableRefresh = nil;
     UIRefreshControl *collectionRefresh = nil;
-    LCUpdaterInstallAppListSurfaces(self, topStack, 68, 24,
+    LCUpdaterInstallAppListSurfaces(self, topStack, 60, 24,
         &tableView, &collectionView,
         &tableRefresh, &collectionRefresh);
     _tableView = tableView;
@@ -568,7 +568,7 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
     if (languageChanged) {
         _chromeLanguageToken = languageToken;
     }
-    LCUpdaterBrowseLayout layout = LCUpdaterLoadBrowseLayout(_preferenceStorage);
+    LCUpdaterBrowseLayout layout = LCUpdaterLoadInstalledLayout(_preferenceStorage);
     BOOL layoutChanged = layout != _layout;
     if (layoutChanged) {
         // Layout changed on Browse while this page was
@@ -1621,14 +1621,25 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
 }
 - (void)refreshWarningHeader {
     [self scheduleSourceWarningToast];
+    // Prototype header: kicker = weekday + waiting state,
+    // meta = waiting / installed / unmatched counts.
+    NSDateFormatter *weekdayFormatter =
+        [[NSDateFormatter alloc] init];
+    weekdayFormatter.locale = LCUpdaterUILocale();
+    NSString *weekday = weekdayFormatter
+        .weekdaySymbols[[NSCalendar.currentCalendar
+            component:NSCalendarUnitWeekday
+             fromDate:[NSDate date]] - 1];
     LCUpdaterUpdatePageHeader(_pageHeader,
         _counts[1]
-            ? LCLocalizedFormat(@"%lu waiting",
+            ? LCLocalizedFormat(@"%@ · %lu waiting", weekday,
                   (unsigned long)_counts[1])
-            : LCLocalized(@"Up to date"),
+            : LCLocalizedFormat(@"%@ · %@", weekday,
+                  LCLocalized(@"Up to date")),
         LCLocalized(@"Updates"),
-        LCLocalizedFormat(@"%lu installed · %lu unmatched",
-            (unsigned long)_counts[0],
+        LCLocalizedFormat(@"%lu waiting · %lu installed · %lu unmatched",
+            (unsigned long)_counts[1],
+            (unsigned long)(_counts[2] + _counts[1]),
             (unsigned long)_counts[3]));
     // Same-value skip (Browse parity): every apply tore
     // the header down and rebuilt it unchanged.
@@ -2170,7 +2181,7 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
         return;
     }
     _layout = layout;
-    LCUpdaterSaveBrowseLayout(_preferenceStorage, layout);
+    LCUpdaterSaveInstalledLayout(_preferenceStorage, layout);
     LCUpdaterLightHaptic();
     _scrollToTopOnNextReload = YES;
     [UIView performWithoutAnimation:^{
@@ -2556,15 +2567,18 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
     }
     switch ((LCUpdaterInstalledSectionKind)
                 _sectionKinds[(NSUInteger)section].integerValue) {
-        case LCUpdaterInstalledSectionUpdates:
         case LCUpdaterInstalledSectionHero:
+            // Prototype: hero card stands alone, no
+            // section title above it.
+            return nil;
+        case LCUpdaterInstalledSectionUpdates:
             return LCLocalized(@"Updates Available");
         case LCUpdaterInstalledSectionAlsoWaiting:
             return LCLocalized(@"Also waiting");
         case LCUpdaterInstalledSectionUpToDate:
-            return LCLocalized(@"Up to Date");
+            return LCLocalized(@"Installed");
         case LCUpdaterInstalledSectionUnmatched:
-            return LCLocalized(@"No matching source");
+            return LCLocalized(@"Unmatched");
     }
     return nil;
 }
@@ -2589,9 +2603,31 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
 }
 - (UIView *)tableView:(UITableView *)tableView
     viewForHeaderInSection:(NSInteger)section {
-    return LCUpdaterSectionHeaderView(
-        [self tableView:tableView
-            titleForHeaderInSection:section]);
+    NSString *title = [self tableView:tableView
+        titleForHeaderInSection:section];
+    if (!title.length || section < 0 ||
+        section >= (NSInteger)_sections.count) {
+        return nil;
+    }
+    // Prototype section right side: row count (Installed
+    // adds its state, Unmatched its hint).
+    NSUInteger rows = _sections[(NSUInteger)section].count;
+    NSInteger kind = section < (NSInteger)_sectionKinds.count
+        ? _sectionKinds[(NSUInteger)section].integerValue : -1;
+    NSString *trailing;
+    if (kind == LCUpdaterInstalledSectionUpToDate) {
+        trailing = LCLocalizedFormat(@"%lu · %@",
+            (unsigned long)rows, LCLocalized(@"All current"));
+    } else if (kind == LCUpdaterInstalledSectionUnmatched) {
+        trailing = LCLocalizedFormat(@"%lu · %@",
+            (unsigned long)rows,
+            LCLocalized(@"Bind to track"));
+    } else {
+        trailing = [NSString stringWithFormat:@"%lu",
+            (unsigned long)rows];
+    }
+    return LCUpdaterSectionHeaderViewWithTrailing(
+        title, trailing);
 }
 - (CGFloat)tableView:(UITableView *)tableView
     heightForFooterInSection:(NSInteger)section {

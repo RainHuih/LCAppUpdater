@@ -5361,7 +5361,7 @@ UIView *LCUpdaterSectionHeaderView(NSString *title) {
     label.text = title;
     label.font = [UIFont systemFontOfSize:16 weight:UIFontWeightBold];
     label.textColor = LCUpdaterInkColor();
-    label.adjustsFontForContentSizeCategory = YES;
+    label.adjustsFontForContentSizeCategory = NO;
     label.accessibilityTraits = UIAccessibilityTraitHeader;
     [header addSubview:label];
     [NSLayoutConstraint activateConstraints:@[
@@ -5377,6 +5377,55 @@ UIView *LCUpdaterSectionHeaderView(NSString *title) {
         [label.bottomAnchor
             constraintEqualToAnchor:header.bottomAnchor
                            constant:-4],
+    ]];
+    return header;
+}
+
+/// Prototype .sec: title 16/700 left, count 12 gray right,
+/// both on the 16 margin line.
+UIView *LCUpdaterSectionHeaderViewWithTrailing(
+        NSString *title, NSString *trailing) {
+    if (!title.length) { return nil; }
+    if (!trailing.length) {
+        return LCUpdaterSectionHeaderView(title);
+    }
+    UIView *header = [[UIView alloc] init];
+    header.backgroundColor = [UIColor clearColor];
+    UILabel *label = [[UILabel alloc] init];
+    label.translatesAutoresizingMaskIntoConstraints = NO;
+    label.text = title;
+    label.font = [UIFont systemFontOfSize:16
+                                   weight:UIFontWeightBold];
+    label.textColor = LCUpdaterInkColor();
+    label.accessibilityTraits = UIAccessibilityTraitHeader;
+    UILabel *count = [[UILabel alloc] init];
+    count.translatesAutoresizingMaskIntoConstraints = NO;
+    count.text = trailing;
+    count.font = [UIFont systemFontOfSize:12
+                                   weight:UIFontWeightRegular];
+    count.textColor = [UIColor colorWithRed:0.541
+                                      green:0.541
+                                       blue:0.580 alpha:1];
+    [header addSubview:label];
+    [header addSubview:count];
+    [NSLayoutConstraint activateConstraints:@[
+        [label.leadingAnchor
+            constraintEqualToAnchor:header.leadingAnchor
+                           constant:16],
+        [label.topAnchor
+            constraintEqualToAnchor:header.topAnchor
+                           constant:16],
+        [label.bottomAnchor
+            constraintEqualToAnchor:header.bottomAnchor
+                           constant:-4],
+        [count.trailingAnchor
+            constraintEqualToAnchor:header.trailingAnchor
+                           constant:-16],
+        [count.firstBaselineAnchor
+            constraintEqualToAnchor:label.firstBaselineAnchor],
+        [label.trailingAnchor
+            constraintLessThanOrEqualToAnchor:count.leadingAnchor
+                                     constant:-8],
     ]];
     return header;
 }

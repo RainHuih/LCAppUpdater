@@ -80,6 +80,22 @@ int main(void) {
                         @"unknown layout falls back to grid");
     failures += LCCheck(LCUpdaterBrowseLayoutFromStoredValue(@(2)) == LCUpdaterBrowseLayoutGrid,
                         @"non-string layout falls back to grid");
+    // Updates page: own key, List default (inbox hero must
+    // not be swallowed by Discover's grid default); only an
+    // explicit grid4 selects grid.
+    failures += LCCheck(LCUpdaterInstalledLayoutFromStoredValue(nil) == LCUpdaterBrowseLayoutList,
+                        @"installed missing layout defaults to list");
+    failures += LCCheck(LCUpdaterInstalledLayoutFromStoredValue(@"list") == LCUpdaterBrowseLayoutList,
+                        @"installed list layout is accepted");
+    failures += LCCheck(LCUpdaterInstalledLayoutFromStoredValue(@"grid4") == LCUpdaterBrowseLayoutGrid,
+                        @"installed explicit grid4 selects grid");
+    failures += LCCheck(LCUpdaterInstalledLayoutFromStoredValue(@"grid3") == LCUpdaterBrowseLayoutList &&
+                        LCUpdaterInstalledLayoutFromStoredValue(@"unknown") == LCUpdaterBrowseLayoutList &&
+                        LCUpdaterInstalledLayoutFromStoredValue(@(2)) == LCUpdaterBrowseLayoutList,
+                        @"installed unknown layout falls back to list");
+    failures += LCCheck(![LCUpdaterInstalledLayoutDefaultsKey
+                            isEqualToString:LCUpdaterBrowseLayoutDefaultsKey],
+                        @"installed layout key is separate from browse");
     failures += LCCheck(LCUpdaterBrowseSortFromStoredValue(nil) == LCUpdaterBrowseSortRecent,
                         @"missing sort defaults to recently updated");
     failures += LCCheck(LCUpdaterBrowseSortFromStoredValue(@"default") == LCUpdaterBrowseSortDefault,

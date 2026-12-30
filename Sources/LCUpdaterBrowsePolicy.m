@@ -4,6 +4,7 @@
 #import "LCUpdaterBrowsePolicy.h"
 
 NSString * const LCUpdaterBrowseLayoutDefaultsKey = @"LCAppUpdaterBrowseLayoutV3";
+NSString * const LCUpdaterInstalledLayoutDefaultsKey = @"LCAppUpdaterInstalledLayoutV3";
 NSString * const LCUpdaterBrowseSortDefaultsKey = @"LCAppUpdaterBrowseSort";
 
 static NSString * const kLCUpdaterBrowseLayoutList = @"list";
@@ -235,6 +236,27 @@ LCUpdaterBrowseLayout LCUpdaterLoadBrowseLayout(id<LCUpdaterPreferenceStorage> s
 void LCUpdaterSaveBrowseLayout(id<LCUpdaterPreferenceStorage> storage, LCUpdaterBrowseLayout layout) {
     [storage setObject:LCUpdaterBrowseLayoutStoredValue(layout)
                 forKey:LCUpdaterBrowseLayoutDefaultsKey];
+}
+
+LCUpdaterBrowseLayout LCUpdaterInstalledLayoutFromStoredValue(id stored) {
+    if ([stored isKindOfClass:[NSString class]] &&
+        [(NSString *)stored
+            isEqualToString:kLCUpdaterBrowseLayoutGrid]) {
+        return LCUpdaterBrowseLayoutGrid;
+    }
+    return LCUpdaterBrowseLayoutList;
+}
+
+LCUpdaterBrowseLayout LCUpdaterLoadInstalledLayout(id<LCUpdaterPreferenceStorage> storage) {
+    id stored = [storage objectForKey:LCUpdaterInstalledLayoutDefaultsKey];
+    return LCUpdaterInstalledLayoutFromStoredValue(
+        LCUpdaterNormalizePreferenceIsValid(stored)
+            ? LCUpdaterTypedString(stored) : nil);
+}
+
+void LCUpdaterSaveInstalledLayout(id<LCUpdaterPreferenceStorage> storage, LCUpdaterBrowseLayout layout) {
+    [storage setObject:LCUpdaterBrowseLayoutStoredValue(layout)
+                forKey:LCUpdaterInstalledLayoutDefaultsKey];
 }
 
 LCUpdaterBrowseSort LCUpdaterLoadBrowseSort(id<LCUpdaterPreferenceStorage> storage) {

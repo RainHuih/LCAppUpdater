@@ -7,6 +7,7 @@
 NS_ASSUME_NONNULL_BEGIN
 
 FOUNDATION_EXPORT NSString * const LCUpdaterBrowseLayoutDefaultsKey;
+FOUNDATION_EXPORT NSString * const LCUpdaterInstalledLayoutDefaultsKey;
 FOUNDATION_EXPORT NSString * const LCUpdaterBrowseSortDefaultsKey;
 
 typedef NS_ENUM(NSInteger, LCUpdaterBrowseLayout) {
@@ -106,6 +107,17 @@ FOUNDATION_EXPORT LCUpdaterBrowseStateResolution *LCUpdaterResolveBrowseState(
 FOUNDATION_EXPORT LCUpdaterBrowseLayout LCUpdaterLoadBrowseLayout(
     id<LCUpdaterPreferenceStorage> _Nullable storage);
 FOUNDATION_EXPORT void LCUpdaterSaveBrowseLayout(
+    id<LCUpdaterPreferenceStorage> _Nullable storage, LCUpdaterBrowseLayout layout);
+/// Updates page layout: own key, defaults to List (the
+/// prototype inbox: hero + Also waiting + Installed).
+/// Sharing the Browse key let Discover's grid default
+/// swallow the hero card on Updates. Only an explicit
+/// stored "grid4" selects the grid here.
+FOUNDATION_EXPORT LCUpdaterBrowseLayout LCUpdaterInstalledLayoutFromStoredValue(
+    id _Nullable stored);
+FOUNDATION_EXPORT LCUpdaterBrowseLayout LCUpdaterLoadInstalledLayout(
+    id<LCUpdaterPreferenceStorage> _Nullable storage);
+FOUNDATION_EXPORT void LCUpdaterSaveInstalledLayout(
     id<LCUpdaterPreferenceStorage> _Nullable storage, LCUpdaterBrowseLayout layout);
 FOUNDATION_EXPORT LCUpdaterBrowseSort LCUpdaterLoadBrowseSort(
     id<LCUpdaterPreferenceStorage> _Nullable storage);

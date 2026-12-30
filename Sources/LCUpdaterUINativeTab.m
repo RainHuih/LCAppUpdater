@@ -1599,7 +1599,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
         switcherWidth =
             (CGFloat)LCUpdaterTabCapsuleWidth(count) - 8;
     }
-    CGFloat x = 4;
+    CGFloat x = 8;
     for (NSUInteger i = 0; i < (NSUInteger)selected; i++) {
         x += LCUpdaterTabCapsuleSegmentWidth(
             i, selected, count, switcherWidth);
@@ -1650,7 +1650,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
         switcherWidth =
             (CGFloat)LCUpdaterTabCapsuleWidth(count) - 8;
     }
-    CGFloat x = 4;
+    CGFloat x = 8;
     for (NSUInteger i = 0; i < count &&
          i < _tabCapsuleBadgeLabels.count; i++) {
         CGFloat width = LCUpdaterTabCapsuleSegmentWidth(
@@ -1677,26 +1677,16 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
                 sizeWithAttributes:@{NSFontAttributeName :
                     badge.font}].width + 8, 16);
             CGFloat bh = 16;
-            // Icon center: slot center unselected; selected
-            // composite is icon+label centered as a pair.
+            // Pure-icon capsule: icon at slot center.
+            // Prototype badge inside the span (top 4,
+            // right 8); clamp in material coords (switcher
+            // inset 8) so the corner radius never clips it.
             CGFloat iconCenterX = x + width / 2;
-            if ((NSInteger)i == selected &&
-                i < _tabCapsuleTitles.count) {
-                UIFont *font = [UIFont
-                    systemFontOfSize:13
-                              weight:UIFontWeightSemibold];
-                CGFloat textW = [_tabCapsuleTitles[i]
-                    sizeWithAttributes:@{
-                        NSFontAttributeName : font}].width;
-                iconCenterX -= (19 + 5 + textW) / 2 - 9.5;
-            }
-            // Prototype badge sits inside the span
-            // (top 4, right 8); clamp so the capsule's
-            // corner radius never clips it.
+            CGFloat materialWidth = switcherWidth + 16;
             CGFloat bx = MIN(iconCenterX + 4,
-                CGRectGetWidth(_pageSwitcher.bounds) - bw - 4);
+                materialWidth - bw - 8);
             CGRect frame = CGRectMake(
-                MAX(bx, 4), 4, bw, bh);
+                MAX(bx, 8), 4, bw, bh);
             if (badge.layer.cornerRadius != bh / 2) {
                 badge.layer.cornerRadius = bh / 2;
             }

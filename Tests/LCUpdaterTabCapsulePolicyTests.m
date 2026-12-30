@@ -169,6 +169,15 @@ int main(void) {
             LCNear(LCUpdaterTabCapsuleWidth(0),
                    LCUpdaterTabCapsuleWidth(1)),
             @"capsule geometry constants");
+        // Prototype dock arithmetic at four segments:
+        // padding 8+8, span 44, gap 2 -> 198 wide; switcher
+        // 182, segment 45.5, selected pill 44x36, badge
+        // clamped 8 inside the material edge.
+        failures += LCExpect(
+            LCNear(LCUpdaterTabCapsuleWidth(4) - 16, 182) &&
+            LCNear((LCUpdaterTabCapsuleWidth(4) - 16) / 4, 45.5) &&
+            LCNear(LCUpdaterTabCapsuleHeight - 8, 36),
+            @"capsule segment and pill geometry");
 
         // Scroll-hide: 24pt of same-direction scroll toggles.
         {
