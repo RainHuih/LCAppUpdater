@@ -114,6 +114,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterInstalledSectionKind) {
     LCUpdaterInstalledSectionUnmatched,
     LCUpdaterInstalledSectionHero,
     LCUpdaterInstalledSectionAlsoWaiting,
+    LCUpdaterInstalledSectionSelf,
 };
 
 /// Recent search queries (max 8), shared by Installed/Sources.
@@ -474,6 +475,10 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
     }
     _chromeLanguageToken = [self installedLanguageToken];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(snapshotArrived:) name:LCUpdaterSnapshotDidRefreshNotification object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(selfUpdateChanged:)
+                                                 name:LCUpdaterSelfUpdateDidChangeNotification
+                                               object:nil];
     [[NSNotificationCenter defaultCenter] addObserver:self
                                              selector:@selector(contentSizeCategoryDidChange:)
                                                  name:UIContentSizeCategoryDidChangeNotification
@@ -1619,10 +1624,66 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
         });
     });
 }
+
+/// Prototype Self section: table-only trailing section
+/// (never in _items, so grid/hash/search stay untouched),
+/// shown on the All inbox with no query.
+- (BOOL)showsSelfSection {
+    return _filter == LCUpdaterInstalledFilterAll &&
+        _searchBar.text.length == 0 &&
+        _snapshot.installedApps.count > 0;
+}
+- (BOOL)isSelfSection:(NSInteger)section {
+    return [self showsSelfSection] &&
+        section == (NSInteger)_sections.count &&
+        _items.count > 0;
+}
+- (void)selfUpdateChanged:(__unused NSNotification *)note {
+    if (!self.isViewLoaded) { return; }
+    [self refreshWarningHeader];
+    [_tableView reloadData];
+}
+/// Self row tap / round action: newer offer opens the
+/// shared plugin-update card (Settings path); otherwise
+/// a forced check with result toast.
+- (void)tapSelfRow {
+    LCUpdaterSelfUpdateInfo *info =
+        [LCUpdaterSelfUpdate sharedUpdater].latestInfo;
+    if (info.isNewer) {
+        LCUpdaterPresentPluginUpdate(self);
+        return;
+    }
+    __weak typeof(self) weakSelf = self;
+    [[LCUpdaterSelfUpdate sharedUpdater]
+        checkForUpdateForced:YES
+        completion:^(LCUpdaterSelfUpdateInfo *checked,
+                     NSError *error) {
+        typeof(self) strongSelf = weakSelf;
+        if (!strongSelf) { return; }
+        [strongSelf refreshWarningHeader];
+        [strongSelf->_tableView reloadData];
+        if (error) {
+            LCUpdaterShowToastOnControllerWithOperation(
+                strongSelf,
+                LCUpdaterLocalizedErrorMessage(error) ?:
+                    LCLocalized(@"Update Check Failed"),
+                LCUpdaterToastStyleWarning,
+                @"plugin-update-check");
+        } else if (checked.isNewer) {
+            LCUpdaterPresentPluginUpdate(strongSelf);
+        } else {
+            LCUpdaterShowToastOnControllerWithOperation(
+                strongSelf, LCLocalized(@"Up to date"),
+                LCUpdaterToastStyleSuccess,
+                @"plugin-update-check");
+        }
+    }];
+}
 - (void)refreshWarningHeader {
     [self scheduleSourceWarningToast];
-    // Prototype header: kicker = weekday + waiting state,
-    // meta = waiting / installed / unmatched counts.
+    // Prototype header: kicker = weekday + Checked ago
+    // (snapshot.refreshedAt, read-only), meta = app/tweak
+    // waiting split + unmatched + self state.
     NSDateFormatter *weekdayFormatter =
         [[NSDateFormatter alloc] init];
     weekdayFormatter.locale = LCUpdaterUILocale();
@@ -1630,17 +1691,49 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
         .weekdaySymbols[[NSCalendar.currentCalendar
             component:NSCalendarUnitWeekday
              fromDate:[NSDate date]] - 1];
-    LCUpdaterUpdatePageHeader(_pageHeader,
-        _counts[1]
+    NSString *kicker;
+    NSDate *checkedAt = _snapshot.refreshedAt;
+    if (checkedAt) {
+        NSTimeInterval ago =
+            MAX(0, -[checkedAt timeIntervalSinceNow]);
+        NSString *agoText;
+        if (ago < 60) {
+            agoText = LCLocalized(@"Checked just now");
+        } else if (ago < 3600) {
+            agoText = LCLocalizedFormat(@"Checked %lum ago",
+                (unsigned long)(ago / 60));
+        } else if (ago < 86400) {
+            agoText = LCLocalizedFormat(@"Checked %luh ago",
+                (unsigned long)(ago / 3600));
+        } else {
+            agoText = LCLocalizedFormat(@"Checked %lud ago",
+                (unsigned long)(ago / 86400));
+        }
+        kicker = [NSString stringWithFormat:@"%@ · %@",
+            weekday, agoText];
+    } else {
+        kicker = _counts[1]
             ? LCLocalizedFormat(@"%@ · %lu waiting", weekday,
                   (unsigned long)_counts[1])
             : LCLocalizedFormat(@"%@ · %@", weekday,
-                  LCLocalized(@"Up to date")),
+                  LCLocalized(@"Up to date"));
+    }
+    NSUInteger tweakWaiting =
+        [LCUpdaterTweakManager sharedManager]
+            .availableTweakUpdateCount;
+    BOOL selfNewer =
+        [LCUpdaterSelfUpdate sharedUpdater].latestInfo.isNewer;
+    LCUpdaterUpdatePageHeader(_pageHeader, kicker,
         LCLocalized(@"Updates"),
-        LCLocalizedFormat(@"%lu waiting · %lu installed · %lu unmatched",
+        LCLocalizedFormat(
+            @"%lu %@ · %lu %@ · %lu unmatched · %@",
             (unsigned long)_counts[1],
-            (unsigned long)(_counts[2] + _counts[1]),
-            (unsigned long)_counts[3]));
+            _counts[1] == 1 ? @"app" : @"apps",
+            (unsigned long)tweakWaiting,
+            tweakWaiting == 1 ? @"tweak" : @"tweaks",
+            (unsigned long)_counts[3],
+            selfNewer ? LCLocalized(@"self update")
+                      : LCLocalized(@"self current")));
     // Same-value skip (Browse parity): every apply tore
     // the header down and rebuilt it unchanged.
     NSString *signature = [NSString stringWithFormat:
@@ -2548,12 +2641,15 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
 #pragma mark - Table
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
     // One headerless section carries the empty state.
-    return _items.count > 0 ? (NSInteger)_sections.count : 1;
+    if (_items.count == 0) { return 1; }
+    return (NSInteger)_sections.count +
+        ([self showsSelfSection] ? 1 : 0);
 }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     if (_items.count == 0) {
         return 1;
     }
+    if ([self isSelfSection:section]) { return 1; }
     if (section < 0 || section >= (NSInteger)_sections.count) {
         return 0;
     }
@@ -2561,6 +2657,9 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
 }
 - (NSString *)tableView:(UITableView *)tableView
     titleForHeaderInSection:(NSInteger)section {
+    if ([self isSelfSection:section]) {
+        return LCLocalized(@"Self");
+    }
     if (_items.count == 0 || section < 0 ||
         section >= (NSInteger)_sectionKinds.count) {
         return nil;
@@ -2579,6 +2678,8 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
             return LCLocalized(@"Installed");
         case LCUpdaterInstalledSectionUnmatched:
             return LCLocalized(@"Unmatched");
+        case LCUpdaterInstalledSectionSelf:
+            return LCLocalized(@"Self");
     }
     return nil;
 }
@@ -2611,6 +2712,13 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
     }
     // Prototype section right side: row count (Installed
     // adds its state, Unmatched its hint).
+    if ([self isSelfSection:section]) {
+        BOOL newer = [LCUpdaterSelfUpdate sharedUpdater]
+            .latestInfo.isNewer;
+        return LCUpdaterSectionHeaderViewWithTrailing(title,
+            newer ? LCLocalized(@"Update available")
+                  : LCLocalized(@"Current"));
+    }
     NSUInteger rows = _sections[(NSUInteger)section].count;
     NSInteger kind = section < (NSInteger)_sectionKinds.count
         ? _sectionKinds[(NSUInteger)section].integerValue : -1;
@@ -2777,6 +2885,50 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
     return model;
 }
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    if ([self isSelfSection:indexPath.section]) {
+        LCUpdaterAppCell *selfCell = [tableView
+            dequeueReusableCellWithIdentifier:@"app"
+                                 forIndexPath:indexPath];
+        selfCell.backgroundColor = LCUpdaterPaperColor();
+        selfCell.accessoryType =
+            UITableViewCellAccessoryNone;
+        [selfCell applyInstalledListStyle:YES];
+        [selfCell applyIconURL:nil];
+        LCUpdaterSelfUpdateInfo *info =
+            [LCUpdaterSelfUpdate sharedUpdater].latestInfo;
+        NSInteger channel = LCUpdaterSelfUpdateChannel();
+        NSString *channelText = channel == 2
+            ? LCLocalized(@"Dev channel")
+            : channel == 1 ? LCLocalized(@"Beta channel")
+                           : LCLocalized(@"Stable channel");
+        NSString *meta = info.isNewer
+            ? LCLocalizedFormat(@"%@ → %@ · %@",
+                  LCUpdaterVersion, info.version ?: @"",
+                  channelText)
+            : [NSString stringWithFormat:@"%@ · %@",
+                  LCUpdaterVersion, channelText];
+        [selfCell configureTitle:@"LCAppUpdater"
+                  metaAttributed:[[NSAttributedString alloc]
+                      initWithString:meta]
+                     actionTitle:info.isNewer
+                         ? LCLocalized(@"Update")
+                         : LCLocalized(@"Manage")
+                     actionStyle:info.isNewer
+                         ? LCPillStylePrimary
+                         : LCPillStyleSecondary];
+        [selfCell setBetaBadgeVisible:info.isPrerelease];
+        __weak typeof(self) weakSelf = self;
+        selfCell.actionHandler = ^{ [weakSelf tapSelfRow]; };
+        [selfCell setActionAccessibilityLabel:info.isNewer
+            ? LCLocalizedFormat(@"Update to %@",
+                  info.version ?: @"")
+            : LCLocalized(@"Check Updates")];
+        selfCell.accessibilityLabel =
+            [NSString stringWithFormat:@"LCAppUpdater, %@",
+                meta];
+        selfCell.accessibilityHint = nil;
+        return selfCell;
+    }
     id item = [self itemAtTableIndexPath:indexPath];
     if (!item) {
         LCUpdaterEmptyCell *empty = [tableView dequeueReusableCellWithIdentifier:@"empty" forIndexPath:indexPath];
@@ -2871,6 +3023,10 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
 }
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    if ([self isSelfSection:indexPath.section]) {
+        [self tapSelfRow];
+        return;
+    }
     id item = [self itemAtTableIndexPath:indexPath];
     if (item) {
         [self openVersionsForItem:item];
