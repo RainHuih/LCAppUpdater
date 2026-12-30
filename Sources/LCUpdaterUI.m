@@ -2502,7 +2502,8 @@ void LCUpdaterInstallSearch(UIViewController *host, BOOL embedded,
         bar.delegate = (id<UISearchBarDelegate>)host;
         bar.placeholder =
             LCLocalized(@"Search apps, bundle IDs, or sources");
-        bar.searchBarStyle = UISearchBarStyleMinimal;
+        LCUpdaterStyleSearchBar(bar);
+        [bar.heightAnchor constraintEqualToConstant:40].active = YES;
         @try {
             [bar setValue:LCLocalized(@"Cancel")
                    forKey:@"cancelButtonText"];
@@ -2530,7 +2531,7 @@ void LCUpdaterInstallSearch(UIViewController *host, BOOL embedded,
     }
     search.searchBar.placeholder =
         LCLocalized(@"Search apps, bundle IDs, or sources");
-    search.searchBar.searchBarStyle = UISearchBarStyleMinimal;
+    LCUpdaterStyleSearchBar(search.searchBar);
     host.navigationItem.searchController = search;
     if (outSearch) { *outSearch = search; }
     if (outBar) { *outBar = search.searchBar; }
@@ -5323,6 +5324,43 @@ UIColor *LCUpdaterInkColor(void) {
 UIColor *LCUpdaterAccentColor(void) {
     return [UIColor colorWithRed:0.486 green:0.361
                             blue:1.0 alpha:1];
+}
+
+UIView *LCUpdaterSectionHeaderView(NSString *title) {
+    if (!title.length) { return nil; }
+    UIView *header = [[UIView alloc] init];
+    header.backgroundColor = [UIColor clearColor];
+    UILabel *label = [[UILabel alloc] init];
+    label.translatesAutoresizingMaskIntoConstraints = NO;
+    label.text = title;
+    label.font = LCScaledFont(15, UIFontWeightBold);
+    label.textColor = LCUpdaterInkColor();
+    label.adjustsFontForContentSizeCategory = YES;
+    label.accessibilityTraits = UIAccessibilityTraitHeader;
+    [header addSubview:label];
+    [NSLayoutConstraint activateConstraints:@[
+        [label.leadingAnchor
+            constraintEqualToAnchor:header.leadingAnchor
+                           constant:18],
+        [label.trailingAnchor
+            constraintLessThanOrEqualToAnchor:
+                header.trailingAnchor constant:-18],
+        [label.bottomAnchor
+            constraintEqualToAnchor:header.bottomAnchor
+                           constant:-8],
+    ]];
+    return header;
+}
+
+void LCUpdaterStyleSearchBar(UISearchBar *bar) {
+    bar.searchBarStyle = UISearchBarStyleMinimal;
+    UITextField *field = bar.searchTextField;
+    field.backgroundColor = LCUpdaterSurfaceColor();
+    field.layer.cornerRadius = 16;
+    field.layer.cornerCurve = kCACornerCurveContinuous;
+    field.clipsToBounds = YES;
+    field.font = LCScaledFont(14.5, UIFontWeightRegular);
+    field.adjustsFontForContentSizeCategory = YES;
 }
 
 /// Single source for action-pill colors. Alpha tints over the

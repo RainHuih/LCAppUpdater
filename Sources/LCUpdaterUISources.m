@@ -1501,7 +1501,7 @@ static NSUInteger LCUpdaterDisplayedAppsHash(
     } @catch (__unused NSException *exception) {
     }
     _search.searchBar.placeholder = LCLocalized(@"Search apps, bundle IDs, or sources");
-    _search.searchBar.searchBarStyle = UISearchBarStyleMinimal;
+    LCUpdaterStyleSearchBar(_search.searchBar);
     self.navigationItem.searchController = _search;
     self.navigationItem.hidesSearchBarWhenScrolling = NO;
     self.definesPresentationContext = YES;

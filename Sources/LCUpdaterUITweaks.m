@@ -2414,7 +2414,8 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
         _searchBar = [[UISearchBar alloc] init];
         _searchBar.delegate = self;
         _searchBar.placeholder = LCLocalized(@"Search tweaks");
-        _searchBar.searchBarStyle = UISearchBarStyleMinimal;
+        LCUpdaterStyleSearchBar(_searchBar);
+        [_searchBar.heightAnchor constraintEqualToConstant:40].active = YES;
         _searchBar.translatesAutoresizingMaskIntoConstraints = NO;
         UIButton *plus = LCUpdaterMakeGroupedPlusButton(LCLocalized(@"Add"));
         _searchPlusButton = plus;
@@ -3557,8 +3558,15 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
 }
 - (UIView *)tableView:(UITableView *)tableView
     viewForHeaderInSection:(NSInteger)section {
-    (void)tableView; (void)section;
-    return nil;
+    // v3 unified section header (15/700 ink); untitled
+    // sections keep nil so delegate heights stay tight.
+    if (![self respondsToSelector:
+            @selector(tableView:titleForHeaderInSection:)]) {
+        return nil;
+    }
+    return LCUpdaterSectionHeaderView(
+        [self tableView:tableView
+            titleForHeaderInSection:section]);
 }
 - (UIView *)tableView:(UITableView *)tableView
     viewForFooterInSection:(NSInteger)section {

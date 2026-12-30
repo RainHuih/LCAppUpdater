@@ -58,8 +58,18 @@
         _sourceLabel.lineBreakMode = NSLineBreakByTruncatingTail;
         _sourceLabel.adjustsFontForContentSizeCategory = YES;
         _sourceLabel.translatesAutoresizingMaskIntoConstraints = NO;
-        _actionButton = LCMakePillButton(LCLocalized(@"Update"),
-                                        LCPillStylePrimary);
+        // v3 round main action 34 (icon only; the title
+        // rides accessibilityLabel, set in setActionTitle).
+        _actionButton = [LCUpdaterActionButton
+            buttonWithType:UIButtonTypeCustom];
+        _actionButton.translatesAutoresizingMaskIntoConstraints = NO;
+        _actionButton.layer.cornerRadius = 17;
+        _actionButton.layer.cornerCurve = kCACornerCurveContinuous;
+        _actionButton.clipsToBounds = YES;
+        [_actionButton.widthAnchor
+            constraintEqualToConstant:34].active = YES;
+        [_actionButton.heightAnchor
+            constraintEqualToConstant:34].active = YES;
         [_actionButton addTarget:self action:@selector(handleAction) forControlEvents:UIControlEventTouchUpInside];
         // VoiceOver: the button is a separate element from the row itself.
         // Row tap opens version history; button tap installs/updates.
@@ -220,11 +230,65 @@
         [_actionPillTitle isEqualToString:title]) {
         return;
     }
+    NSString *previousTitle = _actionPillTitle;
     _actionPillStyleApplied = YES;
     _actionPillStyle = style;
     _actionPillTitle = [title copy];
-    LCStylePillButton(self.actionButton, title, style);
-    self.actionButton.layer.cornerRadius = kActionPillRadius; // 68x30 row pill
+    // Round 34 icon button: symbol from the action verb,
+    // colors from the pill semantics (purple update,
+    // purple-tint install, orange reinstall, gray manage).
+    NSString *symbol = @"chevron.right";
+    if ([title isEqualToString:LCLocalized(@"Update")]) {
+        symbol = @"arrow.down";
+    } else if ([title isEqualToString:LCLocalized(@"Install")]) {
+        symbol = @"plus";
+    } else if ([title isEqualToString:
+                   LCLocalized(@"Reinstall")]) {
+        symbol = @"arrow.clockwise";
+    } else if ([title isEqualToString:LCLocalized(@"Manage")]) {
+        symbol = @"ellipsis";
+    }
+    UIImageSymbolConfiguration *config =
+        [UIImageSymbolConfiguration
+            configurationWithPointSize:15
+                                weight:UIImageSymbolWeightSemibold];
+    [self.actionButton
+        setImage:[UIImage systemImageNamed:symbol
+                         withConfiguration:config]
+        forState:UIControlStateNormal];
+    [self.actionButton setTitle:nil
+                       forState:UIControlStateNormal];
+    UIColor *background = nil;
+    UIColor *foreground = nil;
+    switch (style) {
+        case LCPillStylePrimary:
+            background = LCUpdaterAccentColor();
+            foreground = [UIColor whiteColor];
+            break;
+        case LCPillStyleSecondary:
+            background = [LCUpdaterAccentColor()
+                colorWithAlphaComponent:0.12];
+            foreground = LCUpdaterAccentColor();
+            break;
+        case LCPillStyleReinstall:
+            background = [[UIColor systemOrangeColor]
+                colorWithAlphaComponent:0.14];
+            foreground = [UIColor systemOrangeColor];
+            break;
+        case LCPillStyleNeutral:
+        default:
+            background = [UIColor tertiarySystemFillColor];
+            foreground = [UIColor labelColor];
+            break;
+    }
+    self.actionButton.backgroundColor = background;
+    self.actionButton.tintColor = foreground;
+    self.actionButton.layer.cornerRadius = 17;
+    if (!self.actionButton.accessibilityLabel.length ||
+        [self.actionButton.accessibilityLabel
+            isEqualToString:previousTitle]) {
+        self.actionButton.accessibilityLabel = title;
+    }
 }
 NSAttributedString *LCUpdaterAppCellMetaAttributed(
     NSString *from, NSString *to, BOOL emphasizeNew,
@@ -370,7 +434,9 @@ NSAttributedString *LCUpdaterAppCellMetaAttributed(
         }
     }
     [self setMetaText:nil];
-    if (self.actionButton.accessibilityLabel) {
+    // Round icon button: keep the verb as its name unless
+    // a caller set a richer label afterwards.
+    if (!hasAction && self.actionButton.accessibilityLabel) {
         self.actionButton.accessibilityLabel = nil;
     }
     NSString *actionHint = hasAction
@@ -394,12 +460,13 @@ NSAttributedString *LCUpdaterAppCellMetaAttributed(
     }
     _installedListStyle = installed;
     _installedListStyleApplied = YES;
-    CGFloat icon = installed ? 48 : 44;
+    // v3 main-page density: icon 43 r12, name 14.5/650
+    // in both list styles.
+    CGFloat icon = 43;
     _iconWidth.constant = icon;
     _iconHeight.constant = icon;
-    _iconView.layer.cornerRadius = installed ? 11 : 10;
-    _titleLabel.font = LCScaledFont(16, installed
-        ? UIFontWeightRegular : UIFontWeightSemibold);
+    _iconView.layer.cornerRadius = 12;
+    _titleLabel.font = LCScaledFont(14.5, UIFontWeightSemibold);
     // Separator aligned with text column (16 + icon + 12).
     self.separatorInset =
         UIEdgeInsetsMake(0, kCellMargin + icon + kIconTextGap, 0, 0);

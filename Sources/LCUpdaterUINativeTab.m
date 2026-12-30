@@ -409,9 +409,15 @@ static UIColor *LCUpdaterTabCapsuleSelectedPillColor(void) {
     return [UIColor colorWithDynamicProvider:
         ^UIColor *(UITraitCollection *traits) {
             (void)traits;
-            // v3: selected pill is white in both modes,
-            // selected icon carries ink.
-            return [UIColor colorWithWhite:1 alpha:0.95];
+            // v3 correction (Hui): selected pill is ink
+            // with a white icon on the white frosted
+            // capsule; dark mode inverts (white pill,
+            // ink icon) on deep gray glass.
+            return traits.userInterfaceStyle ==
+                    UIUserInterfaceStyleDark
+                ? [UIColor colorWithWhite:1 alpha:0.95]
+                : [UIColor colorWithRed:0.078 green:0.078
+                                   blue:0.102 alpha:1];
         }];
 }
 /// Segmented-control track removal. backgroundColor clear
@@ -534,8 +540,11 @@ static UIImage *LCUpdaterTabCapsuleIconImage(
     // Unselected icons carry full label color: secondary
     // washed out over colorful content under the glass.
     UIColor *tint = selected
-        ? [UIColor colorWithRed:0.078 green:0.078
-                           blue:0.102 alpha:1]
+        ? (traits.userInterfaceStyle ==
+                   UIUserInterfaceStyleDark
+               ? [UIColor colorWithRed:0.078 green:0.078
+                                  blue:0.102 alpha:1]
+               : [UIColor whiteColor])
         : [[UIColor labelColor]
               resolvedColorWithTraitCollection:traits];
     return [image imageWithTintColor:tint
@@ -4112,10 +4121,10 @@ static void *LCUpdaterPluginTabsKVOContext =
                         ^UIColor *(UITraitCollection *traits) {
                             return traits.userInterfaceStyle ==
                                     UIUserInterfaceStyleDark
-                                ? [UIColor colorWithWhite:0.08
-                                                    alpha:0.42]
+                                ? [UIColor colorWithWhite:0.16
+                                                    alpha:0.72]
                                 : [UIColor colorWithWhite:1.0
-                                                    alpha:0.48];
+                                                    alpha:0.72];
                         }];
                 ((void (*)(id, SEL, id))objc_msgSend)(
                     effect, @selector(setTintColor:), tint);
@@ -4135,6 +4144,16 @@ static void *LCUpdaterPluginTabsKVOContext =
             LCUpdaterTabCapsuleBorderColor().CGColor;
     }
     material.translatesAutoresizingMaskIntoConstraints = NO;
+    // White frosted base (deep gray in dark) under the
+    // blur/glass so the capsule reads white, not clear.
+    material.backgroundColor = [UIColor
+        colorWithDynamicProvider:
+            ^UIColor *(UITraitCollection *traits) {
+                return traits.userInterfaceStyle ==
+                        UIUserInterfaceStyleDark
+                    ? [UIColor colorWithWhite:0.16 alpha:0.55]
+                    : [UIColor colorWithWhite:1.0 alpha:0.55];
+            }];
     material.layer.cornerRadius =
         (CGFloat)LCUpdaterTabCapsuleHeight / 2;
     material.layer.cornerCurve = kCACornerCurveContinuous;

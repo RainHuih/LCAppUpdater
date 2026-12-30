@@ -74,6 +74,12 @@ UIColor *LCUpdaterPaperColor(void);
 UIColor *LCUpdaterSurfaceColor(void);
 UIColor *LCUpdaterInkColor(void);
 UIColor *LCUpdaterAccentColor(void);
+/// v3 unified section header: 15/700 ink at page margin,
+/// group gap handled by delegate height (36 titled).
+UIView * _Nullable LCUpdaterSectionHeaderView(NSString * _Nullable title);
+/// v3 search field: h40 r16 surface fill (embedded bars
+/// get the height; nav search keeps system height).
+void LCUpdaterStyleSearchBar(UISearchBar *bar);
 extern const CGFloat kCellMargin;
 extern const CGFloat kCellPaddingY;
 extern const CGFloat kTextButtonGap;

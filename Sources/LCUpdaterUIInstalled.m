@@ -2490,14 +2490,107 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
 // the headerless empty state matches Browse (12).
 - (CGFloat)tableView:(UITableView *)tableView
     heightForHeaderInSection:(NSInteger)section {
-    return [self tableView:tableView
-        titleForHeaderInSection:section].length
-        ? LCScaledValue(36) : 12;
+    if (![self tableView:tableView
+            titleForHeaderInSection:section].length) {
+        return 12;
+    }
+    // Updates inbox kicker line above the section title.
+    BOOL updates = section >= 0 &&
+        section < (NSInteger)_sectionKinds.count &&
+        _sectionKinds[(NSUInteger)section].integerValue ==
+            LCUpdaterInstalledSectionUpdates;
+    return LCScaledValue(updates ? 54 : 36);
 }
 - (UIView *)tableView:(UITableView *)tableView
     viewForHeaderInSection:(NSInteger)section {
-    (void)tableView; (void)section;
-    return nil;
+    // v3 unified section header (15/700 ink); untitled
+    // sections keep nil so delegate heights stay tight.
+    if (![self respondsToSelector:
+            @selector(tableView:titleForHeaderInSection:)]) {
+        return nil;
+    }
+    NSString *title = [self tableView:tableView
+        titleForHeaderInSection:section];
+    BOOL updates = section >= 0 &&
+        section < (NSInteger)_sectionKinds.count &&
+        _sectionKinds[(NSUInteger)section].integerValue ==
+            LCUpdaterInstalledSectionUpdates;
+    if (!updates || !title.length) {
+        return LCUpdaterSectionHeaderView(title);
+    }
+    // Kicker: last source check time + waiting count,
+    // above the 15/700 section title (v3 inbox header).
+    NSDate *checked = nil;
+    for (LCSourceStatus *status in
+             _snapshot.jsonStatuses ?: @[]) {
+        if (status.lastRefresh &&
+            (!checked ||
+             [status.lastRefresh compare:checked] ==
+                 NSOrderedDescending)) {
+            checked = status.lastRefresh;
+        }
+    }
+    for (LCSourceStatus *status in
+             _snapshot.gitHubStatuses ?: @[]) {
+        if (status.lastRefresh &&
+            (!checked ||
+             [status.lastRefresh compare:checked] ==
+                 NSOrderedDescending)) {
+            checked = status.lastRefresh;
+        }
+    }
+    NSMutableString *kicker = [NSMutableString string];
+    if (checked) {
+        NSDateFormatter *formatter =
+            [[NSDateFormatter alloc] init];
+        formatter.dateStyle = NSDateFormatterNoStyle;
+        formatter.timeStyle = NSDateFormatterShortStyle;
+        [kicker appendFormat:@"%@ %@",
+            LCLocalized(@"Checked"),
+            [formatter stringFromDate:checked]];
+    }
+    NSUInteger waiting = _counts[1];
+    if (waiting) {
+        if (kicker.length) { [kicker appendString:@" · "]; }
+        [kicker appendFormat:LCLocalized(@"%lu waiting"),
+            (unsigned long)waiting];
+    }
+    UIView *header = [[UIView alloc] init];
+    header.backgroundColor = [UIColor clearColor];
+    UILabel *kickerLabel = [[UILabel alloc] init];
+    kickerLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    kickerLabel.text = kicker;
+    kickerLabel.font = LCScaledFont(12, UIFontWeightMedium);
+    kickerLabel.textColor = [UIColor secondaryLabelColor];
+    kickerLabel.adjustsFontForContentSizeCategory = YES;
+    UILabel *titleLabel = [[UILabel alloc] init];
+    titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    titleLabel.text = title;
+    titleLabel.font = LCScaledFont(15, UIFontWeightBold);
+    titleLabel.textColor = LCUpdaterInkColor();
+    titleLabel.adjustsFontForContentSizeCategory = YES;
+    titleLabel.accessibilityTraits =
+        UIAccessibilityTraitHeader;
+    [header addSubview:kickerLabel];
+    [header addSubview:titleLabel];
+    [NSLayoutConstraint activateConstraints:@[
+        [kickerLabel.leadingAnchor
+            constraintEqualToAnchor:header.leadingAnchor
+                           constant:18],
+        [kickerLabel.topAnchor
+            constraintEqualToAnchor:header.topAnchor
+                           constant:8],
+        [titleLabel.leadingAnchor
+            constraintEqualToAnchor:header.leadingAnchor
+                           constant:18],
+        [titleLabel.topAnchor
+            constraintEqualToAnchor:kickerLabel.bottomAnchor
+                           constant:2],
+        [titleLabel.bottomAnchor
+            constraintEqualToAnchor:header.bottomAnchor
+                           constant:-8],
+    ]];
+    return header;
 }
 - (CGFloat)tableView:(UITableView *)tableView
     heightForFooterInSection:(NSInteger)section {

@@ -1871,8 +1871,15 @@ static NSString *LCDownloadsDisplaySignature(
 // (Settings gap mechanism, Hui 2026-12-26).
 - (UIView *)tableView:(UITableView *)tableView
     viewForHeaderInSection:(NSInteger)section {
-    (void)tableView; (void)section;
-    return nil;
+    // v3 unified section header (15/700 ink); untitled
+    // sections keep nil so delegate heights stay tight.
+    if (![self respondsToSelector:
+            @selector(tableView:titleForHeaderInSection:)]) {
+        return nil;
+    }
+    return LCUpdaterSectionHeaderView(
+        [self tableView:tableView
+            titleForHeaderInSection:section]);
 }
 - (UIView *)tableView:(UITableView *)tableView
     viewForFooterInSection:(NSInteger)section {

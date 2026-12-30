@@ -2293,8 +2293,13 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
 // mechanism Browse/Installed already guard against.
 // Titled sections still render their titleForHeader.
 - (UIView *)tableView:(UITableView *)tableView viewForHeaderInSection:(NSInteger)section {
-    (void)tableView; (void)section;
-    return nil;
+    if (![self respondsToSelector:
+            @selector(tableView:titleForHeaderInSection:)]) {
+        return nil;
+    }
+    return LCUpdaterSectionHeaderView(
+        [self tableView:tableView
+            titleForHeaderInSection:section]);
 }
 - (UIView *)tableView:(UITableView *)tableView viewForFooterInSection:(NSInteger)section {
     (void)tableView; (void)section;
