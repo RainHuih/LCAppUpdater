@@ -447,11 +447,9 @@ static void LCUpdaterSetLabelColor(UILabel *label, UIColor *color) {
     _lastPillCategory = category;
     LCUpdaterStyleRoundActionButton(self.actionButton,
                                     title, style);
-    if (!self.actionButton.accessibilityLabel.length ||
-        [self.actionButton.accessibilityLabel
-            isEqualToString:_lastPillTitle]) {
-        self.actionButton.accessibilityLabel = title;
-    }
+    // Icon-only: verb is the name; callers may overwrite
+    // with a richer label after configure.
+    self.actionButton.accessibilityLabel = title;
 }
 - (void)applyIconTileSymbol:(NSString *)symbol
                       color:(UIColor *)color
