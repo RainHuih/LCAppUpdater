@@ -68,18 +68,18 @@ int main(void) {
     int failures = 0;
 
     // Stored-value parsing and round-trips.
-    failures += LCCheck(LCUpdaterBrowseLayoutFromStoredValue(nil) == LCUpdaterBrowseLayoutList,
-                        @"missing layout defaults to list");
+    failures += LCCheck(LCUpdaterBrowseLayoutFromStoredValue(nil) == LCUpdaterBrowseLayoutGrid,
+                        @"missing layout defaults to grid");
     failures += LCCheck(LCUpdaterBrowseLayoutFromStoredValue(@"grid3") == LCUpdaterBrowseLayoutGrid,
                         @"grid3 layout is accepted");
     failures += LCCheck(LCUpdaterBrowseLayoutFromStoredValue(@"grid4") == LCUpdaterBrowseLayoutGrid,
                         @"grid4 layout is accepted");
-    failures += LCCheck(LCUpdaterBrowseLayoutFromStoredValue(@"cards") == LCUpdaterBrowseLayoutList,
-                        @"legacy cards layout migrates to list");
-    failures += LCCheck(LCUpdaterBrowseLayoutFromStoredValue(@"unknown") == LCUpdaterBrowseLayoutList,
-                        @"unknown layout falls back to list");
-    failures += LCCheck(LCUpdaterBrowseLayoutFromStoredValue(@(2)) == LCUpdaterBrowseLayoutList,
-                        @"non-string layout falls back to list");
+    failures += LCCheck(LCUpdaterBrowseLayoutFromStoredValue(@"cards") == LCUpdaterBrowseLayoutGrid,
+                        @"legacy cards layout migrates to grid");
+    failures += LCCheck(LCUpdaterBrowseLayoutFromStoredValue(@"unknown") == LCUpdaterBrowseLayoutGrid,
+                        @"unknown layout falls back to grid");
+    failures += LCCheck(LCUpdaterBrowseLayoutFromStoredValue(@(2)) == LCUpdaterBrowseLayoutGrid,
+                        @"non-string layout falls back to grid");
     failures += LCCheck(LCUpdaterBrowseSortFromStoredValue(nil) == LCUpdaterBrowseSortRecent,
                         @"missing sort defaults to recently updated");
     failures += LCCheck(LCUpdaterBrowseSortFromStoredValue(@"default") == LCUpdaterBrowseSortDefault,
@@ -135,9 +135,9 @@ int main(void) {
                         @"stored values use canonical strings");
     [storage removeObjectForKey:LCUpdaterBrowseLayoutDefaultsKey];
     [storage removeObjectForKey:LCUpdaterBrowseSortDefaultsKey];
-    failures += LCCheck(LCUpdaterLoadBrowseLayout(storage) == LCUpdaterBrowseLayoutList &&
+    failures += LCCheck(LCUpdaterLoadBrowseLayout(storage) == LCUpdaterBrowseLayoutGrid &&
                         LCUpdaterLoadBrowseSort(storage) == LCUpdaterBrowseSortRecent,
-                        @"removed preference keys fall back to list and recently updated");
+                        @"removed preference keys fall back to grid and recently updated");
     // Loading never writes the sort back: an absent key (never
     // chose, or a backup/sync restore carrying no sort) stays
     // absent instead of becoming an explicit choice.
@@ -156,24 +156,24 @@ int main(void) {
                         @"invalid sort loads as recent without overwriting storage");
     storage.values[LCUpdaterBrowseLayoutDefaultsKey] = @(1);
     storage.values[LCUpdaterBrowseSortDefaultsKey] = @NO;
-    failures += LCCheck(LCUpdaterLoadBrowseLayout(storage) == LCUpdaterBrowseLayoutList &&
+    failures += LCCheck(LCUpdaterLoadBrowseLayout(storage) == LCUpdaterBrowseLayoutGrid &&
                         LCUpdaterLoadBrowseSort(storage) == LCUpdaterBrowseSortRecent,
                         @"wrong-type and false stored preferences fall back safely");
     storage.values[LCUpdaterBrowseLayoutDefaultsKey] = @"not-a-layout";
     storage.values[LCUpdaterBrowseSortDefaultsKey] = [NSNull null];
-    failures += LCCheck(LCUpdaterLoadBrowseLayout(storage) == LCUpdaterBrowseLayoutList &&
+    failures += LCCheck(LCUpdaterLoadBrowseLayout(storage) == LCUpdaterBrowseLayoutGrid &&
                         LCUpdaterLoadBrowseSort(storage) == LCUpdaterBrowseSortRecent,
                         @"unknown and null stored preferences fall back safely");
     storage.values[LCUpdaterBrowseLayoutDefaultsKey] = @"cards";
-    failures += LCCheck(LCUpdaterLoadBrowseLayout(storage) == LCUpdaterBrowseLayoutList,
-                        @"saved cards preference loads as list");
+    failures += LCCheck(LCUpdaterLoadBrowseLayout(storage) == LCUpdaterBrowseLayoutGrid,
+                        @"saved cards preference loads as grid");
     failures += LCCheck([storage.values[LCUpdaterBrowseLayoutDefaultsKey]
-                            isEqualToString:@"list"],
-                        @"saved cards preference migrates to stored list");
-    failures += LCCheck(LCUpdaterLoadBrowseLayout(nil) == LCUpdaterBrowseLayoutList &&
+                            isEqualToString:@"grid4"],
+                        @"saved cards preference migrates to stored grid");
+    failures += LCCheck(LCUpdaterLoadBrowseLayout(nil) == LCUpdaterBrowseLayoutGrid &&
                         LCUpdaterLoadBrowseSort(nil) == LCUpdaterBrowseSortRecent,
                         @"nil storage falls back without touching host defaults");
-    failures += LCCheck([LCUpdaterBrowseLayoutDefaultsKey isEqualToString:@"LCAppUpdaterBrowseLayout"] &&
+    failures += LCCheck([LCUpdaterBrowseLayoutDefaultsKey isEqualToString:@"LCAppUpdaterBrowseLayoutV3"] &&
                         [LCUpdaterBrowseSortDefaultsKey isEqualToString:@"LCAppUpdaterBrowseSort"],
                         @"storage keys are stable for config backup");
 

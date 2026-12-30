@@ -77,6 +77,24 @@ UIColor *LCUpdaterAccentColor(void);
 /// v3 unified section header: 15/700 ink at page margin,
 /// group gap handled by delegate height (36 titled).
 UIView * _Nullable LCUpdaterSectionHeaderView(NSString * _Nullable title);
+/// Prototype hairline #ECEAE4 (dark: white 12%).
+UIColor *LCUpdaterSeparatorColor(void);
+/// Prototype list container: plain style (set at init),
+/// paper background, hairline separators inset 16/16,
+/// no section top padding. Call from viewDidLoad.
+void LCUpdaterApplyPrototypeTableStyle(UITableView *tableView);
+/// Prototype page header: kicker 12/700 ls1.4 purple,
+/// title 28/800, meta 12 secondary; margins 16, top 20.
+/// Update texts via LCUpdaterUpdatePageHeader.
+UIView *LCUpdaterPageHeaderView(NSString * _Nullable kicker,
+                                NSString * _Nullable title,
+                                NSString * _Nullable meta);
+void LCUpdaterInstallSecondaryPageHeader(
+    UIViewController *controller);
+void LCUpdaterUpdatePageHeader(UIView *header,
+                               NSString * _Nullable kicker,
+                               NSString * _Nullable title,
+                               NSString * _Nullable meta);
 /// v3 search field: h40 r16 surface fill (embedded bars
 /// get the height; nav search keeps system height).
 void LCUpdaterStyleSearchBar(UISearchBar *bar);
@@ -293,9 +311,9 @@ UIButton *LCMakeCTAButton(NSString *title);
 /// inset follows the table's layout margins.
 static inline void LCApplyCardSectionInset(UITableView *tableView) {
     tableView.insetsLayoutMarginsFromSafeArea = NO;
-    tableView.layoutMargins = UIEdgeInsetsMake(0, 20, 0, 20);
+    tableView.layoutMargins = UIEdgeInsetsMake(0, 16, 0, 16);
     tableView.directionalLayoutMargins =
-        NSDirectionalEdgeInsetsMake(0, 20, 0, 20);
+        NSDirectionalEdgeInsetsMake(0, 16, 0, 16);
 }
 UIFont *LCScaledFont(CGFloat size, UIFontWeight weight);
 UIFont *LCScaledMono(CGFloat size, UIFontWeight weight);
@@ -1362,6 +1380,7 @@ void LCUpdaterInstallAppListTopStack(
     UISearchBar *searchBar, UIButton *menuButton,
     UIView *sortLayoutControl, UIButton * _Nullable addButton,
     UIView *headerContainer, UIView * _Nullable extraRow,
+    UIView * _Nullable pageHeader,
     CGFloat controlsRowSpacing,
     UIStackView * _Nullable * _Nullable outTopStack,
     LCUpdaterTopBarCollapser * _Nullable * _Nullable outCollapser);

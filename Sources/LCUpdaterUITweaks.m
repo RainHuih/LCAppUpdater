@@ -373,7 +373,7 @@ static void LCUpdaterSetLabelColor(UILabel *label, UIColor *color) {
     self = [super initWithStyle:style reuseIdentifier:reuseIdentifier];
     if (self) {
         self.selectionStyle = UITableViewCellSelectionStyleDefault;
-        self.backgroundColor = LCUpdaterSurfaceColor();
+        self.backgroundColor = LCUpdaterPaperColor();
         _titleLabel = [[UILabel alloc] init];
         _titleLabel.font = LCScaledFont(16, UIFontWeightSemibold);
         _titleLabel.textColor = [UIColor labelColor];
@@ -1380,7 +1380,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
                    installed:(BOOL)installed
           installedUnbound:(BOOL)installedUnbound
                    onInstall:(void (^)(UIViewController *presenter))onInstall {
-    self = [super initWithStyle:UITableViewStyleInsetGrouped];
+    self = [super initWithStyle:UITableViewStylePlain];
     if (self) {
         _repo = [repo copy];
         _fallbackDescription = [description copy];
@@ -1396,6 +1396,10 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
+    if ([self isKindOfClass:[UITableViewController class]]) {
+        LCUpdaterApplyPrototypeTableStyle(
+            ((UITableViewController *)self).tableView);
+    }
     self.navigationItem.largeTitleDisplayMode =
         UINavigationItemLargeTitleDisplayModeNever;
     self.view.backgroundColor =
@@ -1417,6 +1421,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
 /// return appearance; only a change rebuilds the header.
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    LCUpdaterInstallSecondaryPageHeader(self);
     if (!_installedRefreshArmed) {
         // First appearance: the host just computed it.
         _installedRefreshArmed = YES;
@@ -1506,9 +1511,8 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
         CGRectMake(0, 0, MAX(width, 1), 1)];
     UIView *card = [[UIView alloc] init];
     card.translatesAutoresizingMaskIntoConstraints = NO;
-    card.backgroundColor =
-        LCUpdaterSurfaceColor();
-    card.layer.cornerRadius = 16;
+    card.backgroundColor = [UIColor clearColor];
+    card.layer.cornerRadius = 0;
     card.layer.cornerCurve = kCACornerCurveContinuous;
     NSString *name = [_repo lastPathComponent];
     UIView *tile = [[UIView alloc] init];
@@ -2234,7 +2238,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     BOOL _cachedRowHeightBold;
 }
 - (instancetype)initWithFolder:(NSString *)relativeFolderPath {
-    self = [super initWithStyle:UITableViewStyleInsetGrouped];
+    self = [super initWithStyle:UITableViewStylePlain];
     if (self) {
         _folder = [relativeFolderPath copy];
         _tweaks = @[];
@@ -2277,7 +2281,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     container.opaque = YES;
     UITableView *table = [[UITableView alloc]
         initWithFrame:CGRectZero
-                style:UITableViewStyleInsetGrouped];
+                style:UITableViewStylePlain];
     table.backgroundColor = LCUpdaterPaperColor();
     table.opaque = YES;
     table.translatesAutoresizingMaskIntoConstraints = NO;
@@ -2387,6 +2391,10 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
+    if ([self isKindOfClass:[UITableViewController class]]) {
+        LCUpdaterApplyPrototypeTableStyle(
+            ((UITableViewController *)self).tableView);
+    }
     self.title = _folder.length ? [_folder lastPathComponent]
         : (LCUpdaterIsNativeEmbedded(self)
             ? nil : LCLocalized(@"Tweaks"));
@@ -2451,8 +2459,12 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
         // 2026-12-26). The collapser's solid backdrop replaces
         // the old opaque header background.
         [searchRow.heightAnchor constraintEqualToConstant:52].active = YES;
+        UIView *pageHeader = LCUpdaterPageHeaderView(
+            LCLocalized(@"Tweaks"), LCLocalized(@"Tweaks"),
+            LCLocalized(@"Global"));
+        pageHeader.translatesAutoresizingMaskIntoConstraints = NO;
         UIStackView *topStack = [[UIStackView alloc]
-            initWithArrangedSubviews:@[searchRow]];
+            initWithArrangedSubviews:@[pageHeader, searchRow]];
         topStack.axis = UILayoutConstraintAxisVertical;
         topStack.spacing = 4;
         topStack.translatesAutoresizingMaskIntoConstraints = NO;
@@ -2577,6 +2589,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
 }
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    LCUpdaterInstallSecondaryPageHeader(self);
     if (!_folder.length) {
         LCUpdaterSyncRootNavigationBar(self, YES, animated);
     }
@@ -3592,13 +3605,13 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
 - (CGFloat)tableView:(UITableView *)tableView heightForHeaderInSection:(NSInteger)section {
     // Native root search header: give the first section title
     // its own band so it cannot overlap the search row.
-    if (_searchBar && section == 0) { return LCScaledValue(36); }
+    if (_searchBar && section == 0) { return 40; }
     // Untitled (folder view): no default header padding.
     if (![self tableView:tableView
             titleForHeaderInSection:section].length) {
         return 8;
     }
-    return UITableViewAutomaticDimension;
+    return 40;
 }
 - (UIView *)tableView:(UITableView *)tableView
     viewForHeaderInSection:(NSInteger)section {
@@ -3724,6 +3737,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
                                        tableView:(UITableView *)tableView {
     NSInteger row = indexPath.row;
     LCUpdaterTweakCell *cell = [tableView dequeueReusableCellWithIdentifier:@"recommended" forIndexPath:indexPath];
+    cell.backgroundColor = LCUpdaterPaperColor();
     NSArray<NSDictionary<NSString *, NSString *> *> *entries =
         _recommendedEntries ?: LCUpdaterRecommendedTweaks();
     cell.enableSwitch.hidden = YES;
@@ -3814,6 +3828,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
         // tile, fonts and insets (Hui 2026-12-27: folder
         // row was shorter with mismatched card padding).
         LCUpdaterTweakCell *cell = [tableView dequeueReusableCellWithIdentifier:@"folder" forIndexPath:indexPath];
+        cell.backgroundColor = LCUpdaterPaperColor();
         LCUpdaterTweakItem *folder = _visibleFolders[indexPath.row];
         cell.alpha = 1.0;
         [cell applyIconTileSymbol:@"folder.fill"
@@ -3838,6 +3853,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     }
     if (_visibleTweaks.count == 0) {
         LCUpdaterEmptyCell *cell = [tableView dequeueReusableCellWithIdentifier:@"empty" forIndexPath:indexPath];
+        cell.backgroundColor = LCUpdaterPaperColor();
         if ([cell.contentView viewWithTag:0x4C43]) {
             LCUpdaterHideCellIconTile(cell);
         }
@@ -3853,6 +3869,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
         return cell;
     }
     LCUpdaterTweakCell *cell = [tableView dequeueReusableCellWithIdentifier:@"tweak" forIndexPath:indexPath];
+    cell.backgroundColor = LCUpdaterPaperColor();
     BOOL conflictRow = [self isConflictSection:indexPath.section];
     LCUpdaterTweakItem *item = conflictRow
         ? [self conflictItems][indexPath.row]
@@ -7416,8 +7433,8 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     UIView *wrap = [[UIView alloc] initWithFrame:CGRectMake(0, 0, MAX(width, 1), 1)];
     UIView *card = [[UIView alloc] init];
     card.translatesAutoresizingMaskIntoConstraints = NO;
-    card.backgroundColor = LCUpdaterSurfaceColor();
-    card.layer.cornerRadius = 16;
+    card.backgroundColor = [UIColor clearColor];
+    card.layer.cornerRadius = 0;
     card.layer.cornerCurve = kCACornerCurveContinuous;
 
     // Same header tile as the app summary card and the
@@ -7448,7 +7465,7 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
 
     UILabel *title = [[UILabel alloc] init];
     title.translatesAutoresizingMaskIntoConstraints = NO;
-    title.font = LCScaledFont(19, UIFontWeightSemibold);
+    title.font = [UIFont systemFontOfSize:28 weight:UIFontWeightHeavy];
     title.textColor = [UIColor labelColor];
     title.numberOfLines = 2;
     title.adjustsFontForContentSizeCategory = YES;
@@ -7500,25 +7517,26 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     text.spacing = 4;
     text.translatesAutoresizingMaskIntoConstraints = NO;
 
+    icon.hidden = YES;
     [card addSubview:icon];
     [card addSubview:text];
     [wrap addSubview:card];
     [NSLayoutConstraint activateConstraints:@[
-        [icon.widthAnchor constraintEqualToConstant:kAppIconSize],
-        [icon.heightAnchor constraintEqualToConstant:kAppIconSize],
+        [icon.widthAnchor constraintEqualToConstant:0],
+        [icon.heightAnchor constraintEqualToConstant:0],
         [glyph.widthAnchor constraintEqualToConstant:24],
         [glyph.heightAnchor constraintEqualToConstant:24],
         [glyph.centerXAnchor constraintEqualToAnchor:icon.centerXAnchor],
         [glyph.centerYAnchor constraintEqualToAnchor:icon.centerYAnchor],
-        [icon.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:kCellMargin],
+        [icon.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:0],
         [icon.centerYAnchor constraintEqualToAnchor:card.centerYAnchor],
         [icon.topAnchor constraintGreaterThanOrEqualToAnchor:card.topAnchor constant:kCellPaddingY],
-        [text.leadingAnchor constraintEqualToAnchor:icon.trailingAnchor constant:kIconTextGap],
-        [text.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-kCellMargin],
+        [text.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:0],
+        [text.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:0],
         [text.topAnchor constraintEqualToAnchor:card.topAnchor constant:kCellPaddingY],
         [text.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-kCellPaddingY],
-        [card.leadingAnchor constraintEqualToAnchor:wrap.leadingAnchor constant:20],
-        [card.trailingAnchor constraintEqualToAnchor:wrap.trailingAnchor constant:-20],
+        [card.leadingAnchor constraintEqualToAnchor:wrap.leadingAnchor constant:16],
+        [card.trailingAnchor constraintEqualToAnchor:wrap.trailingAnchor constant:-16],
         [card.topAnchor constraintEqualToAnchor:wrap.topAnchor constant:8],
         [card.bottomAnchor constraintEqualToAnchor:wrap.bottomAnchor constant:-4]
     ]];
@@ -7549,7 +7567,7 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
 
 - (void)dealloc { _onChange = nil; [[NSNotificationCenter defaultCenter] removeObserver:self]; }
 - (instancetype)initWithItem:(LCUpdaterTweakItem *)item onChange:(void (^)(void))onChange {
-    self = [super initWithStyle:UITableViewStyleInsetGrouped];
+    self = [super initWithStyle:UITableViewStylePlain];
     if (self) {
         _item = item;
         _onChange = [onChange copy];
@@ -7562,6 +7580,10 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
 
 - (void)viewDidLoad {
     [super viewDidLoad];
+    if ([self isKindOfClass:[UITableViewController class]]) {
+        LCUpdaterApplyPrototypeTableStyle(
+            ((UITableViewController *)self).tableView);
+    }
     self.title = LCLocalized(@"Manage");
     self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
     self.view.backgroundColor = LCUpdaterPaperColor();
@@ -7577,6 +7599,7 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    LCUpdaterInstallSecondaryPageHeader(self);
     // Dedupe viewDidLoad + first viewWillAppear (same turn,
     // two full scans + reloads). Explicit refreshFromDisk
     // calls (operations, onSaved) always run (coalesced
@@ -7990,9 +8013,11 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
 }
 - (UITableViewCell *)updateCellForRow:(LCUpdaterTweakManageUpdateRow)row tableView:(UITableView *)tableView {
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"tweak-manage-update"];
+    cell.backgroundColor = LCUpdaterPaperColor();
     if (!cell) {
         cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
                                       reuseIdentifier:@"tweak-manage-update"];
+        cell.backgroundColor = LCUpdaterPaperColor();
     }
     // Reuse reset: checkmark/disclosure/spinner/switch
     // and selectionStyle from the previous row must not
@@ -8089,9 +8114,11 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
 
 - (UITableViewCell *)sourceCellForRow:(LCUpdaterTweakManageSourceRow)row tableView:(UITableView *)tableView {
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"tweak-manage-source"];
+    cell.backgroundColor = LCUpdaterPaperColor();
     if (!cell) {
         cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
                                       reuseIdentifier:@"tweak-manage-source"];
+        cell.backgroundColor = LCUpdaterPaperColor();
     }
     // Reuse reset: checkmark/disclosure/spinner/switch
     // and selectionStyle from the previous row must not
@@ -8142,9 +8169,11 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
 }
 - (UITableViewCell *)gitHubCellForTableView:(UITableView *)tableView {
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"tweak-manage-github"];
+    cell.backgroundColor = LCUpdaterPaperColor();
     if (!cell) {
         cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
                                       reuseIdentifier:@"tweak-manage-github"];
+        cell.backgroundColor = LCUpdaterPaperColor();
     }
     cell.accessoryView = nil;
     cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
@@ -8163,9 +8192,11 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
 }
 - (UITableViewCell *)moreCellForTableView:(UITableView *)tableView {
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"tweak-manage-more"];
+    cell.backgroundColor = LCUpdaterPaperColor();
     if (!cell) {
         cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
                                       reuseIdentifier:@"tweak-manage-more"];
+        cell.backgroundColor = LCUpdaterPaperColor();
     }
     cell.accessoryView = nil;
     cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
@@ -8181,9 +8212,11 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
 
 - (UITableViewCell *)infoCellForRow:(LCUpdaterTweakManageInfoRow)row tableView:(UITableView *)tableView {
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"tweak-manage-info"];
+    cell.backgroundColor = LCUpdaterPaperColor();
     if (!cell) {
         cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
                                       reuseIdentifier:@"tweak-manage-info"];
+        cell.backgroundColor = LCUpdaterPaperColor();
     }
     // Reuse reset: checkmark/disclosure/spinner/switch
     // and selectionStyle from the previous row must not
@@ -8265,9 +8298,11 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
 
 - (UITableViewCell *)actionCellForRow:(LCUpdaterTweakManageActionRow)row tableView:(UITableView *)tableView {
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"tweak-manage-action"];
+    cell.backgroundColor = LCUpdaterPaperColor();
     if (!cell) {
         cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
                                       reuseIdentifier:@"tweak-manage-action"];
+        cell.backgroundColor = LCUpdaterPaperColor();
     }
     // Reuse reset: checkmark/disclosure/spinner/switch
     // and selectionStyle from the previous row must not
@@ -9481,6 +9516,10 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
 /// detents are not invalidated until after first appear.
 - (void)viewDidLoad {
     [super viewDidLoad];
+    if ([self isKindOfClass:[UITableViewController class]]) {
+        LCUpdaterApplyPrototypeTableStyle(
+            ((UITableViewController *)self).tableView);
+    }
     self.title = _item.displayName;
     self.view.backgroundColor = LCUpdaterPaperColor();
     UILabel *title = [[UILabel alloc] init];

@@ -797,6 +797,10 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
+    if ([self isKindOfClass:[UITableViewController class]]) {
+        LCUpdaterApplyPrototypeTableStyle(
+            ((UITableViewController *)self).tableView);
+    }
     self.view.backgroundColor = LCUpdaterPaperColor();
     self.view.opaque = YES;
     [self installSelectedPage];
@@ -1048,6 +1052,10 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
 @implementation LCUpdaterNativeTabViewController
 - (void)viewDidLoad {
     [super viewDidLoad];
+    if ([self isKindOfClass:[UITableViewController class]]) {
+        LCUpdaterApplyPrototypeTableStyle(
+            ((UITableViewController *)self).tableView);
+    }
     LCUpdaterInstallHitchWatchdog();
     _tabCapsuleSyncedIndex = -1;
     _tabCapsulePillIndex = -1;
@@ -1280,6 +1288,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
 }
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    LCUpdaterInstallSecondaryPageHeader(self);
     if (!_pluginTabs && _onFirstAppear) {
         void (^block)(LCUpdaterNativeTabViewController *) = _onFirstAppear;
         _onFirstAppear = nil;
@@ -1597,8 +1606,11 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
     }
     CGFloat width = LCUpdaterTabCapsuleSegmentWidth(
         (NSUInteger)selected, selected, count, switcherWidth);
+    // Prototype selected span is 44x36 centered in its
+    // slot, not the full segment width.
+    CGFloat pillWidth = MIN(width, 44);
     CGRect frame = CGRectMake(
-        x, 4, width,
+        x + (width - pillWidth) / 2, 4, pillWidth,
         (CGFloat)LCUpdaterTabCapsuleHeight - 8);
     _tabCapsulePillView.hidden = NO;
     BOOL indexChanged = _tabCapsulePillIndex != selected;
@@ -1678,8 +1690,13 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
                         NSFontAttributeName : font}].width;
                 iconCenterX -= (19 + 5 + textW) / 2 - 9.5;
             }
+            // Prototype badge sits inside the span
+            // (top 4, right 8); clamp so the capsule's
+            // corner radius never clips it.
+            CGFloat bx = MIN(iconCenterX + 4,
+                CGRectGetWidth(_pageSwitcher.bounds) - bw - 4);
             CGRect frame = CGRectMake(
-                iconCenterX + 4, 1, bw, bh);
+                MAX(bx, 4), 4, bw, bh);
             if (badge.layer.cornerRadius != bh / 2) {
                 badge.layer.cornerRadius = bh / 2;
             }
@@ -4164,7 +4181,7 @@ static void *LCUpdaterPluginTabsKVOContext =
     UIView *pill = [[UIView alloc] init];
     pill.backgroundColor =
         LCUpdaterTabCapsuleSelectedPillColor();
-    pill.layer.cornerRadius = 18;
+    pill.layer.cornerRadius = 20;
     pill.layer.cornerCurve = kCACornerCurveContinuous;
     pill.userInteractionEnabled = NO;
     pill.accessibilityElementsHidden = YES;
@@ -4179,8 +4196,8 @@ static void *LCUpdaterPluginTabsKVOContext =
         UILabel *badge = [[UILabel alloc] init];
         badge.backgroundColor = [UIColor systemRedColor];
         badge.textColor = [UIColor whiteColor];
-        badge.font = [UIFont systemFontOfSize:11
-                                       weight:UIFontWeightSemibold];
+        badge.font = [UIFont systemFontOfSize:10
+                                       weight:UIFontWeightBold];
         badge.textAlignment = NSTextAlignmentCenter;
         badge.clipsToBounds = YES;
         badge.userInteractionEnabled = NO;
@@ -4269,11 +4286,11 @@ static void *LCUpdaterPluginTabsKVOContext =
         [switcher.leadingAnchor
             constraintEqualToAnchor:
                 material.contentView.leadingAnchor
-                           constant:4],
+                           constant:8],
         [switcher.trailingAnchor
             constraintEqualToAnchor:
                 material.contentView.trailingAnchor
-                           constant:-4],
+                           constant:-8],
         [switcher.bottomAnchor
             constraintEqualToAnchor:
                 material.contentView.bottomAnchor
@@ -7559,7 +7576,7 @@ static void *LCUpdaterPluginTabsKVOContext =
 - (UIViewController *)makeSettingsViewController {
     LCUpdaterTokenViewController *settings =
         [[LCUpdaterTokenViewController alloc]
-            initWithStyle:UITableViewStyleInsetGrouped];
+            initWithStyle:UITableViewStylePlain];
     settings.title = LCLocalized(@"Settings");
     return settings;
 }
@@ -7686,7 +7703,7 @@ static void *LCUpdaterPluginTabsKVOContext =
     LCUpdaterInstalledViewController *installed = [[LCUpdaterInstalledViewController alloc] init];
     LCUpdaterBrowseViewController *browse = [[LCUpdaterBrowseViewController alloc] init];
     LCUpdaterTweaksViewController *tweaks = [[LCUpdaterTweaksViewController alloc] initWithFolder:nil];
-    LCUpdaterTokenViewController *settings = [[LCUpdaterTokenViewController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+    LCUpdaterTokenViewController *settings = [[LCUpdaterTokenViewController alloc] initWithStyle:UITableViewStylePlain];
     UIImage *img1 = [UIImage systemImageNamed:@"apps.iphone"];
     UIImage *img2 = [UIImage systemImageNamed:@"tray.full"];
     UIImage *img3 = [UIImage systemImageNamed:@"puzzlepiece"];

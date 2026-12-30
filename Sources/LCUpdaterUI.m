@@ -622,6 +622,10 @@ NSString *LCUpdaterFittingCacheKey(
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
+    if ([self isKindOfClass:[UITableViewController class]]) {
+        LCUpdaterApplyPrototypeTableStyle(
+            ((UITableViewController *)self).tableView);
+    }
     self.view.backgroundColor = LCUpdaterPaperColor();
     NSMutableArray<UIView *> *rows = [NSMutableArray array];
     if (self.title.length) {
@@ -2414,9 +2418,10 @@ void LCUpdaterSetCellIconTile(UITableViewCell *cell,
     tile.hidden = NO;
     tile.image = LCUpdaterIconTileImage(symbol, tint ?: LCUpdaterAccentColor());
     UIEdgeInsets margins = cell.contentView.layoutMargins;
-    margins.left = 18 + 28 + 12;
+    margins.left = 16 + 28 + 10;
     cell.contentView.layoutMargins = margins;
-    cell.separatorInset = UIEdgeInsetsMake(0, 18 + 28 + 12, 0, 0);
+    cell.separatorInset = UIEdgeInsetsMake(0, 16, 0, 16);
+    cell.backgroundColor = LCUpdaterPaperColor();
 }
 
 void LCUpdaterHideCellIconTile(UITableViewCell *cell) {
@@ -2470,7 +2475,8 @@ void LCUpdaterStyleSettingsCell(UITableViewCell *cell) {
     LCUpdaterHideCellIconTile(cell);
     // Separator aligns with the text column (margin + 29pt
     // icon tile + 12pt gap), iOS Settings style.
-    cell.separatorInset = UIEdgeInsetsMake(0, kCellMargin + 28 + 12, 0, 0);
+    cell.separatorInset = UIEdgeInsetsMake(0, 16, 0, 16);
+    cell.backgroundColor = LCUpdaterPaperColor();
 }
 
 void LCUpdaterHideScrollEdgeEffects(UIScrollView *scrollView) {
@@ -2840,10 +2846,16 @@ void LCUpdaterInstallAppListTopStack(
         UISearchBar *searchBar, UIButton *menuButton,
         UIView *sortLayoutControl, UIButton *addButton,
         UIView *headerContainer, UIView *extraRow,
+        UIView *pageHeader,
         CGFloat controlsRowSpacing,
         UIStackView **outTopStack,
         LCUpdaterTopBarCollapser **outCollapser) {
     NSMutableArray<UIView *> *topRows = [NSMutableArray array];
+    // Prototype order: kicker/title/meta header first,
+    // search below it (never search-first).
+    if (nativeEmbedded && pageHeader) {
+        [topRows addObject:pageHeader];
+    }
     UIStackView *searchRow = nil;
     // Prototype final: no filter chips / control capsule beside
     // search. Filter, sort and layout stay reachable from the
@@ -2910,7 +2922,7 @@ void LCUpdaterInstallAppListSurfaces(
         UICollectionView **outCollectionView,
         UIRefreshControl **outTableRefresh,
         UIRefreshControl **outCollectionRefresh) {
-    UITableView *tableView = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStyleInsetGrouped];
+    UITableView *tableView = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStylePlain];
     tableView.translatesAutoresizingMaskIntoConstraints = NO;
     tableView.dataSource = (id<UITableViewDataSource>)host;
     tableView.delegate = (id<UITableViewDelegate>)host;
@@ -2934,8 +2946,8 @@ void LCUpdaterInstallAppListSurfaces(
 
     UICollectionViewFlowLayout *flow = [[UICollectionViewFlowLayout alloc] init];
     flow.sectionInset = UIEdgeInsetsMake(12, 16, 16, 16);
-    flow.minimumLineSpacing = 10;
-    flow.minimumInteritemSpacing = 10;
+    flow.minimumLineSpacing = 16;
+    flow.minimumInteritemSpacing = 12;
     flow.headerReferenceSize = CGSizeZero;
     flow.footerReferenceSize = CGSizeZero;
     UICollectionView *collectionView = [[UICollectionView alloc] initWithFrame:CGRectZero collectionViewLayout:flow];
@@ -3920,21 +3932,22 @@ UIView *LCUpdaterFlexibleSpacer(void) {
 }
 
 UIButton *LCUpdaterMakeGroupedPlusButton(NSString *label) {
+    // Custom type, not System: a System button's tint and
+    // plain configuration background do not render the ink
+    // disc (white block, invisible plus on device).
     UIButton *button =
-        [LCUpdaterExpandedHitButton buttonWithType:UIButtonTypeSystem];
+        [LCUpdaterExpandedHitButton buttonWithType:UIButtonTypeCustom];
     button.translatesAutoresizingMaskIntoConstraints = NO;
-    UIButtonConfiguration *config =
-        [UIButtonConfiguration plainButtonConfiguration];
-    // Prototype final: ink round button 36, white plus.
-    config.background.backgroundColor = LCUpdaterInkColor();
-    config.background.cornerRadius = 18;
-    config.baseForegroundColor = [UIColor whiteColor];
-    config.image = [UIImage systemImageNamed:@"plus"
+    button.backgroundColor = LCUpdaterInkColor();
+    button.layer.cornerRadius = 18;
+    button.layer.cornerCurve = kCACornerCurveContinuous;
+    button.clipsToBounds = YES;
+    button.tintColor = [UIColor whiteColor];
+    [button setImage:[UIImage systemImageNamed:@"plus"
         withConfiguration:[UIImageSymbolConfiguration
             configurationWithPointSize:15
-                                weight:UIImageSymbolWeightSemibold]];
-    config.contentInsets = NSDirectionalEdgeInsetsMake(0, 0, 0, 0);
-    button.configuration = config;
+                                weight:UIImageSymbolWeightSemibold]]
+            forState:UIControlStateNormal];
     button.accessibilityLabel = label;
     [button.widthAnchor constraintEqualToConstant:36].active = YES;
     [button.heightAnchor constraintEqualToConstant:36].active = YES;
@@ -4413,9 +4426,13 @@ static UIFont *LCScaledFontCached(CGFloat size, UIFontWeight weight,
             ? [UIFont monospacedDigitSystemFontOfSize:size
                                                weight:weight]
             : [UIFont systemFontOfSize:size weight:weight];
+        // Cap at 1.15x: unbounded Body metrics inflated
+        // rows/controls ~1.5x at large Dynamic Type sizes
+        // (prototype density is the design size).
         UIFont *scaled = [[UIFontMetrics
             metricsForTextStyle:UIFontTextStyleBody]
-            scaledFontForFont:font];
+            scaledFontForFont:font
+            maximumPointSize:size * 1.15];
         cache[key] = scaled;
         return scaled;
     }
@@ -4431,7 +4448,7 @@ UIFont *LCScaledMono(CGFloat size, UIFontWeight weight) {
 CGFloat LCScaledValue(CGFloat value) {
     CGFloat scaled = [[UIFontMetrics metricsForTextStyle:UIFontTextStyleBody]
         scaledValueForValue:value];
-    return MIN(MAX(scaled, value * 0.75), value * 2.0);
+    return MIN(MAX(scaled, value), value * 1.15);
 }
 
 NSAttributedString *LCVersionTransitionText(NSString *from, NSString *to, BOOL emphasizeNew) {
@@ -5342,7 +5359,7 @@ UIView *LCUpdaterSectionHeaderView(NSString *title) {
     UILabel *label = [[UILabel alloc] init];
     label.translatesAutoresizingMaskIntoConstraints = NO;
     label.text = title;
-    label.font = LCScaledFont(16, UIFontWeightBold);
+    label.font = [UIFont systemFontOfSize:16 weight:UIFontWeightBold];
     label.textColor = LCUpdaterInkColor();
     label.adjustsFontForContentSizeCategory = YES;
     label.accessibilityTraits = UIAccessibilityTraitHeader;
@@ -5354,11 +5371,138 @@ UIView *LCUpdaterSectionHeaderView(NSString *title) {
         [label.trailingAnchor
             constraintLessThanOrEqualToAnchor:
                 header.trailingAnchor constant:-16],
+        [label.topAnchor
+            constraintEqualToAnchor:header.topAnchor
+                           constant:16],
         [label.bottomAnchor
             constraintEqualToAnchor:header.bottomAnchor
-                           constant:-8],
+                           constant:-4],
     ]];
     return header;
+}
+
+
+UIColor *LCUpdaterSeparatorColor(void) {
+    return [UIColor colorWithDynamicProvider:
+        ^UIColor *(UITraitCollection *traits) {
+            return traits.userInterfaceStyle ==
+                    UIUserInterfaceStyleDark
+                ? [UIColor colorWithWhite:1 alpha:0.12]
+                : [UIColor colorWithRed:0.925 green:0.918
+                                   blue:0.894 alpha:1];
+        }];
+}
+void LCUpdaterApplyPrototypeTableStyle(UITableView *tableView) {
+    if (!tableView) { return; }
+    tableView.backgroundColor = LCUpdaterPaperColor();
+    tableView.separatorColor = LCUpdaterSeparatorColor();
+    tableView.separatorInset = UIEdgeInsetsMake(0, 16, 0, 16);
+    tableView.sectionHeaderTopPadding = 0;
+    tableView.insetsLayoutMarginsFromSafeArea = NO;
+    tableView.layoutMargins = UIEdgeInsetsMake(0, 16, 0, 16);
+    tableView.directionalLayoutMargins =
+        NSDirectionalEdgeInsetsMake(0, 16, 0, 16);
+}
+static UILabel *LCUpdaterPageHeaderLabel(UIView *header,
+                                         NSInteger tag) {
+    return (UILabel *)[header viewWithTag:tag];
+}
+void LCUpdaterUpdatePageHeader(UIView *header,
+                               NSString *kicker,
+                               NSString *title,
+                               NSString *meta) {
+    UILabel *k = LCUpdaterPageHeaderLabel(header, 101);
+    UILabel *t = LCUpdaterPageHeaderLabel(header, 102);
+    UILabel *m = LCUpdaterPageHeaderLabel(header, 103);
+    k.attributedText = kicker.length
+        ? [[NSAttributedString alloc]
+              initWithString:kicker.uppercaseString
+                  attributes:@{NSKernAttributeName: @1.4}]
+        : nil;
+    k.hidden = kicker.length == 0;
+    t.text = title;
+    t.hidden = title.length == 0;
+    m.text = meta;
+    m.hidden = meta.length == 0;
+}
+UIView *LCUpdaterPageHeaderView(NSString *kicker,
+                                NSString *title,
+                                NSString *meta) {
+    UIView *header = [[UIView alloc] init];
+    header.backgroundColor = [UIColor clearColor];
+    UILabel *k = [[UILabel alloc] init];
+    k.tag = 101;
+    k.font = [UIFont systemFontOfSize:12
+                               weight:UIFontWeightBold];
+    k.textColor = LCUpdaterAccentColor();
+    k.numberOfLines = 1;
+    k.lineBreakMode = NSLineBreakByTruncatingTail;
+    UILabel *t = [[UILabel alloc] init];
+    t.tag = 102;
+    t.font = [UIFont systemFontOfSize:28
+                               weight:UIFontWeightHeavy];
+    t.textColor = LCUpdaterInkColor();
+    t.numberOfLines = 1;
+    t.lineBreakMode = NSLineBreakByTruncatingTail;
+    t.accessibilityTraits = UIAccessibilityTraitHeader;
+    UILabel *m = [[UILabel alloc] init];
+    m.tag = 103;
+    m.font = [UIFont systemFontOfSize:12
+                               weight:UIFontWeightRegular];
+    m.textColor = [UIColor colorWithRed:0.541 green:0.541
+                                   blue:0.580 alpha:1];
+    m.numberOfLines = 1;
+    m.lineBreakMode = NSLineBreakByTruncatingTail;
+    UIStackView *stack = [[UIStackView alloc]
+        initWithArrangedSubviews:@[k, t, m]];
+    stack.axis = UILayoutConstraintAxisVertical;
+    stack.alignment = UIStackViewAlignmentLeading;
+    stack.spacing = 2;
+    [stack setCustomSpacing:4 afterView:k];
+    stack.translatesAutoresizingMaskIntoConstraints = NO;
+    [header addSubview:stack];
+    [NSLayoutConstraint activateConstraints:@[
+        [stack.leadingAnchor
+            constraintEqualToAnchor:header.leadingAnchor
+                           constant:16],
+        [stack.trailingAnchor
+            constraintEqualToAnchor:header.trailingAnchor
+                           constant:-16],
+        [stack.topAnchor
+            constraintEqualToAnchor:header.topAnchor
+                           constant:12],
+        [stack.bottomAnchor
+            constraintEqualToAnchor:header.bottomAnchor
+                           constant:-4],
+    ]];
+    LCUpdaterUpdatePageHeader(header, kicker, title, meta);
+    return header;
+}
+
+
+void LCUpdaterInstallSecondaryPageHeader(
+    UIViewController *controller) {
+    if (![controller isKindOfClass:
+            [UITableViewController class]]) {
+        return;
+    }
+    UITableViewController *tableController =
+        (UITableViewController *)controller;
+    NSArray<UIViewController *> *stack =
+        controller.navigationController.viewControllers;
+    if (stack.count < 2 ||
+        stack.lastObject != controller ||
+        tableController.tableView.tableHeaderView ||
+        !controller.title.length) {
+        return;
+    }
+    NSString *parent =
+        stack[stack.count - 2].title;
+    NSString *kicker = parent.length
+        ? [@"‹ " stringByAppendingString:parent] : nil;
+    UIView *header = LCUpdaterPageHeaderView(
+        kicker, controller.title, nil);
+    LCSizeTableHeader(tableController.tableView, header);
 }
 
 void LCUpdaterStyleSearchBar(UISearchBar *bar) {
@@ -6486,6 +6630,10 @@ void LCDismissAndInstall(UIViewController *from, NSURL *url,
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
+    if ([self isKindOfClass:[UITableViewController class]]) {
+        LCUpdaterApplyPrototypeTableStyle(
+            ((UITableViewController *)self).tableView);
+    }
     self.view.backgroundColor = LCUpdaterPaperColor();
     self.modalInPresentation = YES;
     UIActivityIndicatorView *spinner = [[UIActivityIndicatorView alloc]
@@ -6956,6 +7104,10 @@ void LCUpdaterConfirmEnableDespiteConflicts(
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
+    if ([self isKindOfClass:[UITableViewController class]]) {
+        LCUpdaterApplyPrototypeTableStyle(
+            ((UITableViewController *)self).tableView);
+    }
     self.view.backgroundColor = LCUpdaterPaperColor();
     self.modalInPresentation = YES;
 
@@ -7254,6 +7406,7 @@ void LCUpdaterConfirmEnableDespiteConflicts(
 }
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    LCUpdaterInstallSecondaryPageHeader(self);
     [self refreshProgress];
     [self startRefreshTimer];
 }
@@ -10379,7 +10532,7 @@ static void LCUpdaterPushTranslationSettings(UIViewController *host) {
     }
     LCUpdaterTranslationSettingsViewController *settings =
         [[LCUpdaterTranslationSettingsViewController alloc]
-            initWithStyle:UITableViewStyleInsetGrouped];
+            initWithStyle:UITableViewStylePlain];
     [nav pushViewController:settings animated:YES];
 }
 
@@ -15158,8 +15311,8 @@ UIView *LCMakeAppSummaryHeader(CGFloat width,
     UIView *wrap = [[UIView alloc] initWithFrame:CGRectMake(0, 0, MAX(width, 1), 1)];
     UIView *card = [[UIView alloc] init];
     card.translatesAutoresizingMaskIntoConstraints = NO;
-    card.backgroundColor = LCUpdaterSurfaceColor();
-    card.layer.cornerRadius = 16;
+    card.backgroundColor = [UIColor clearColor];
+    card.layer.cornerRadius = 0;
     card.layer.cornerCurve = kCACornerCurveContinuous;
     UIImageView *icon = LCMakeAppIconView();
     LCApplyIcon(icon, installed.icon);
@@ -15184,9 +15337,10 @@ UIView *LCMakeAppSummaryHeader(CGFloat width,
     }
     UILabel *title = [[UILabel alloc] init];
     title.translatesAutoresizingMaskIntoConstraints = NO;
-    title.font = LCScaledFont(19, UIFontWeightSemibold);
+    title.font = [UIFont systemFontOfSize:28 weight:UIFontWeightHeavy];
     title.textColor = [UIColor labelColor];
-    title.numberOfLines = 0;
+    title.numberOfLines = 1;
+    title.lineBreakMode = NSLineBreakByTruncatingTail;
     [title setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisVertical];
     title.adjustsFontForContentSizeCategory = YES;
     title.text = name.length ? name : (installed.displayName ?: LCLocalized(@"App"));
@@ -15376,6 +15530,7 @@ UIView *LCMakeAppSummaryHeader(CGFloat width,
     text.axis = UILayoutConstraintAxisVertical;
     text.spacing = 4;
     text.translatesAutoresizingMaskIntoConstraints = NO;
+    icon.hidden = YES;
     [card addSubview:icon];
     [card addSubview:text];
     if (primaryButton) {
@@ -15386,12 +15541,12 @@ UIView *LCMakeAppSummaryHeader(CGFloat width,
     }
     [wrap addSubview:card];
     NSMutableArray<NSLayoutConstraint *> *constraints = [NSMutableArray arrayWithArray:@[
-        [icon.widthAnchor constraintEqualToConstant:kAppIconSize],
-        [icon.heightAnchor constraintEqualToConstant:kAppIconSize],
-        [icon.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:kCellMargin],
+        [icon.widthAnchor constraintEqualToConstant:0],
+        [icon.heightAnchor constraintEqualToConstant:0],
+        [icon.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:0],
         [icon.topAnchor constraintEqualToAnchor:card.topAnchor constant:kCellPaddingY],
-        [text.leadingAnchor constraintEqualToAnchor:icon.trailingAnchor constant:kIconTextGap],
-        [text.topAnchor constraintEqualToAnchor:card.topAnchor constant:kCellPaddingY],
+        [text.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:0],
+        [text.topAnchor constraintEqualToAnchor:card.topAnchor constant:12],
         [text.bottomAnchor constraintLessThanOrEqualToAnchor:card.bottomAnchor constant:-kCellPaddingY],
         [icon.bottomAnchor constraintLessThanOrEqualToAnchor:card.bottomAnchor constant:-kCellPaddingY],
         [card.leadingAnchor constraintEqualToAnchor:wrap.leadingAnchor constant:16],

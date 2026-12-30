@@ -3,7 +3,7 @@
 
 #import "LCUpdaterBrowsePolicy.h"
 
-NSString * const LCUpdaterBrowseLayoutDefaultsKey = @"LCAppUpdaterBrowseLayout";
+NSString * const LCUpdaterBrowseLayoutDefaultsKey = @"LCAppUpdaterBrowseLayoutV3";
 NSString * const LCUpdaterBrowseSortDefaultsKey = @"LCAppUpdaterBrowseSort";
 
 static NSString * const kLCUpdaterBrowseLayoutList = @"list";
@@ -63,15 +63,17 @@ static BOOL LCUpdaterNormalizePreferenceIsValid(id stored) {
 }
 
 LCUpdaterBrowseLayout LCUpdaterBrowseLayoutFromStoredValue(id stored) {
-    if (![stored isKindOfClass:[NSString class]]) {
+    // v3 prototype: Discover defaults to the 4-column grid.
+    // Only an explicit stored "list" (chosen after the V3
+    // key migration) selects the list; missing/unknown
+    // values, including pre-v3 stored choices under the
+    // old key, resolve to Grid.
+    if ([stored isKindOfClass:[NSString class]] &&
+        [(NSString *)stored
+            isEqualToString:kLCUpdaterBrowseLayoutList]) {
         return LCUpdaterBrowseLayoutList;
     }
-    NSString *value = (NSString *)stored;
-    if ([value isEqualToString:kLCUpdaterBrowseLayoutGrid] ||
-        [value isEqualToString:kLCUpdaterBrowseLayoutGrid3Legacy]) {
-        return LCUpdaterBrowseLayoutGrid;
-    }
-    return LCUpdaterBrowseLayoutList;
+    return LCUpdaterBrowseLayoutGrid;
 }
 
 LCUpdaterBrowseSort LCUpdaterBrowseSortFromStoredValue(id stored) {

@@ -212,6 +212,10 @@ static LCUpdaterBrowseCellVM *LCUpdaterBuildBrowseCellVM(
     // matters), developer, size. Source name is appended by
     // the cell when showSourceName.
     NSMutableArray<NSString *> *metaParts = [NSMutableArray array];
+    // Size right after the version so it is never truncated
+    // away; source name stays last (cell appends it).
+    NSString *sizeText = LCFormatSize(target.size ?: target.displaySize);
+    if (sizeText.length) { [metaParts addObject:sizeText]; }
     if (!actionTitle.length) {
         NSString *status =
             LCUpdaterResolutionHeaderStatus(resolution, installed);
@@ -224,9 +228,6 @@ static LCUpdaterBrowseCellVM *LCUpdaterBuildBrowseCellVM(
     if (!LCUpdaterDeveloperRepeatsName(developer, app.name)) {
         [metaParts addObject:developer];
     }
-    NSString *sizeText = LCFormatSize(target.size ?: target.displaySize);
-    if (sizeText.length) { [metaParts addObject:sizeText]; }
-
     LCUpdaterBrowseCellVM *vm = [[LCUpdaterBrowseCellVM alloc] init];
     vm.app = app;
     vm.match = match;
@@ -719,6 +720,7 @@ static NSUInteger LCUpdaterBrowseKeysHash(
     UISearchBar *_searchBar;
     UISearchBar *_embeddedSearchBar;
     UIView *_headerContainer;
+    UIView *_pageHeader;
     NSString *_lastWarningHeaderSignature;
     NSString *_lastWarningToastText;
     NSDate *_lastWarningToastAt;
@@ -826,6 +828,10 @@ static NSUInteger LCUpdaterBrowseKeysHash(
 
 - (void)viewDidLoad {
     [super viewDidLoad];
+    if ([self isKindOfClass:[UITableViewController class]]) {
+        LCUpdaterApplyPrototypeTableStyle(
+            ((UITableViewController *)self).tableView);
+    }
     // Catalog page title. Source-management strings below
     // (Add Source, Import Sources, "Sources are empty", ...)
     // stay source concepts; only this page is Browse.
@@ -876,6 +882,10 @@ static NSUInteger LCUpdaterBrowseKeysHash(
 
     _headerContainer = [[UIView alloc] init];
     _headerContainer.translatesAutoresizingMaskIntoConstraints = NO;
+    _pageHeader = LCUpdaterPageHeaderView(
+        LCLocalized(@"Discover"), LCLocalized(@"Discover"),
+        LCLocalized(@"Browse"));
+    _pageHeader.translatesAutoresizingMaskIntoConstraints = NO;
 
     _errorLabel = [[UILabel alloc] init];
     _errorLabel.font = LCScaledFont(12, UIFontWeightRegular);
@@ -1001,7 +1011,7 @@ static NSUInteger LCUpdaterBrowseKeysHash(
     LCUpdaterTopBarCollapser *topCollapser = nil;
     LCUpdaterInstallAppListTopStack(self, nativeEmbedded, _searchBar,
         _sourceMenuButton, _sortLayoutControl, addButton,
-        _headerContainer, _errorContainer, 4,
+        _headerContainer, _errorContainer, _pageHeader, 4,
         &topStack, &topCollapser);
     _topCollapser = topCollapser;
     UITableView *tableView = nil;
@@ -1075,6 +1085,7 @@ static NSUInteger LCUpdaterBrowseKeysHash(
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    LCUpdaterInstallSecondaryPageHeader(self);
     LCUpdaterSyncRootNavigationBar(self, YES, animated);
     [_topCollapser expandAnimated:NO];
     // Pick up layout/sort restored from a config backup while this page
@@ -1215,7 +1226,7 @@ static NSUInteger LCUpdaterBrowseKeysHash(
         (UICollectionViewFlowLayout *)_collectionView.collectionViewLayout;
     CGFloat available = width - 32;
     NSUInteger columns = LCUpdaterBrowseColumnCount(LCUpdaterBrowseLayoutGrid);
-    CGFloat spacing = 10 * (CGFloat)(columns - 1);
+    CGFloat spacing = 12 * (CGFloat)(columns - 1);
     CGFloat itemWidth = floor((available - spacing) / (CGFloat)columns);
     flow.itemSize = CGSizeMake(MAX(itemWidth, 1),
         LCUpdaterGridCellHeight(MAX(itemWidth, 1)));
@@ -1597,6 +1608,13 @@ static NSUInteger LCUpdaterBrowseKeysHash(
     });
 }
 - (void)refreshWarningHeader {
+    LCUpdaterUpdatePageHeader(_pageHeader,
+        LCLocalizedFormat(@"%lu apps · %lu sources",
+            (unsigned long)_entries.count,
+            (unsigned long)(_snapshot.jsonStatuses.count +
+                            _snapshot.gitHubStatuses.count)),
+        LCLocalized(@"Discover"),
+        LCLocalized(@"Browse"));
     [self scheduleSourceWarningToast];
     CGFloat width = MAX(self.view.bounds.size.width, 1.0);
     // Same-value skip: every apply tore the header down
@@ -4031,6 +4049,7 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     if (_entries.count == 0) {
         LCUpdaterEmptyCell *empty = [tableView dequeueReusableCellWithIdentifier:@"empty" forIndexPath:indexPath];
+        empty.backgroundColor = LCUpdaterPaperColor();
         empty.actionHandler = nil;
         empty.actionButton.enabled = YES;
         empty.actionButton.accessibilityLabel = nil;
@@ -4135,6 +4154,7 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     NSTimeInterval cellStart =
         [NSDate timeIntervalSinceReferenceDate];
     LCUpdaterAppCell *cell = [tableView dequeueReusableCellWithIdentifier:@"app" forIndexPath:indexPath];
+    cell.backgroundColor = LCUpdaterPaperColor();
     if (indexPath.row >= (NSInteger)_entries.count) {
         // Stale-count dequeue: never leave the previous
         // app's handler/title/meta on a recycled cell
@@ -4273,7 +4293,7 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     NSArray<LCInstalledApp *> *_installed;
 }
 - (instancetype)initWithRepo:(LCGitHubRepo *)repo installed:(NSArray<LCInstalledApp *> *)installed {
-    self = [super initWithStyle:UITableViewStyleInsetGrouped];
+    self = [super initWithStyle:UITableViewStylePlain];
     if (self) {
         _repo = repo;
         _installed = [installed copy] ?: @[];
@@ -4282,6 +4302,10 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
+    if ([self isKindOfClass:[UITableViewController class]]) {
+        LCUpdaterApplyPrototypeTableStyle(
+            ((UITableViewController *)self).tableView);
+    }
     self.title = LCLocalized(@"Link App");
     self.tableView.backgroundColor = LCUpdaterPaperColor();
     self.view.backgroundColor = LCUpdaterPaperColor();
@@ -4300,8 +4324,10 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
 }
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"b"];
+    cell.backgroundColor = LCUpdaterPaperColor();
     if (!cell) {
         cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"b"];
+        cell.backgroundColor = LCUpdaterPaperColor();
         cell.detailTextLabel.numberOfLines = 2;
     }
     if (indexPath.section == 0) {
@@ -4441,6 +4467,10 @@ LCUpdaterDetectSourcesInText(NSString *text) {
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
+    if ([self isKindOfClass:[UITableViewController class]]) {
+        LCUpdaterApplyPrototypeTableStyle(
+            ((UITableViewController *)self).tableView);
+    }
     self.title = LCLocalized(@"Add Source");
     self.view.backgroundColor = LCUpdaterPaperColor();
     self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]
@@ -4580,6 +4610,7 @@ LCUpdaterDetectSourcesInText(NSString *text) {
 }
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    LCUpdaterInstallSecondaryPageHeader(self);
     [_recommendedView refreshState];
     // Re-presented after a dismissal dropped a late
     // preview install: catch the preview up to the text.

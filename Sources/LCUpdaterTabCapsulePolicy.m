@@ -9,11 +9,11 @@ const double LCUpdaterTabCapsuleGap = 12.0;
 
 double LCUpdaterTabCapsuleWidth(NSUInteger segmentCount) {
     double count = segmentCount > 0 ? (double)segmentCount : 1;
-    // v3: pure-icon segments, 44pt slot each plus 12pt
-    // total side padding: 188 at four segments, 144 at
-    // three. Total height 44, floats 12 above the host
-    // tab bar, never covering it.
-    return 12.0 + 44.0 * count;
+    // Prototype dock: padding 4/8, gap 2, span 44x36:
+    // width = 16 + 44n + 2(n-1) = 198 at four, 152 at
+    // three. Height 44, floats 12 above the host tab
+    // bar, never covering it.
+    return 14.0 + 46.0 * count;
 }
 
 double LCUpdaterTabCapsuleBottomOffset(double hostBarOverlap,

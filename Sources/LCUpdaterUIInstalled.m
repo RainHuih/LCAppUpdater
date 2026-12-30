@@ -278,6 +278,7 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
     NSArray<NSNumber *> *_sectionKinds;
     NSUInteger _counts[4];
     UIView *_headerContainer;
+    UIView *_pageHeader;
     NSString *_lastWarningToastText;
     NSDate *_lastWarningToastAt;
     NSUInteger _warningToastGeneration;
@@ -360,6 +361,10 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
+    if ([self isKindOfClass:[UITableViewController class]]) {
+        LCUpdaterApplyPrototypeTableStyle(
+            ((UITableViewController *)self).tableView);
+    }
     self.title = LCUpdaterIsNativeEmbedded(self)
         ? nil : LCLocalized(@"Installed");
     self.view.backgroundColor = LCUpdaterPaperColor();
@@ -394,6 +399,9 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
     _sectionKinds = @[];
     _headerContainer = [[UIView alloc] init];
     _headerContainer.translatesAutoresizingMaskIntoConstraints = NO;
+    _pageHeader = LCUpdaterPageHeaderView(
+        LCLocalized(@"Updates"), LCLocalized(@"Updates"), nil);
+    _pageHeader.translatesAutoresizingMaskIntoConstraints = NO;
     // Status-filter dropdown + sort/layout control live on the
     // search row (Hui 2026-12-25, same as Browse); counts are
     // in the dropdown menu. Modal mode keeps a controls-only row.
@@ -412,7 +420,7 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
     LCUpdaterTopBarCollapser *topCollapser = nil;
     LCUpdaterInstallAppListTopStack(self, nativeEmbedded, _searchBar,
         _filterMenuButton, _sortLayoutControl, addButton,
-        _headerContainer, nil, 8,
+        _headerContainer, nil, _pageHeader, 8,
         &topStack, &topCollapser);
     _topCollapser = topCollapser;
     UITableView *tableView = nil;
@@ -550,6 +558,7 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
 }
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    LCUpdaterInstallSecondaryPageHeader(self);
     _rowModelStampDirty = YES;
     LCUpdaterSyncRootNavigationBar(self, YES, animated);
     [_topCollapser expandAnimated:NO];
@@ -720,7 +729,7 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
     CGFloat available = width - 32;
     NSUInteger columns =
         LCUpdaterBrowseColumnCount(LCUpdaterBrowseLayoutGrid);
-    CGFloat spacing = 10 * (CGFloat)(columns - 1);
+    CGFloat spacing = 12 * (CGFloat)(columns - 1);
     CGFloat itemWidth =
         floor((available - spacing) / (CGFloat)columns);
     CGSize size = CGSizeMake(MAX(itemWidth, 1),
@@ -1268,7 +1277,7 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
                 .integerValue ==
             LCUpdaterInstalledSectionHero) {
         // Card 132 + 8/8 margins; Dynamic Type grows it.
-        return LCScaledValue(148);
+        return LCScaledValue(144);
     }
     return [self installedRowHeight];
 }
@@ -1612,6 +1621,15 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
 }
 - (void)refreshWarningHeader {
     [self scheduleSourceWarningToast];
+    LCUpdaterUpdatePageHeader(_pageHeader,
+        _counts[1]
+            ? LCLocalizedFormat(@"%lu waiting",
+                  (unsigned long)_counts[1])
+            : LCLocalized(@"Up to date"),
+        LCLocalized(@"Updates"),
+        LCLocalizedFormat(@"%lu installed · %lu unmatched",
+            (unsigned long)_counts[0],
+            (unsigned long)_counts[3]));
     // Same-value skip (Browse parity): every apply tore
     // the header down and rebuilt it unchanged.
     NSString *signature = [NSString stringWithFormat:
@@ -2566,99 +2584,14 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
         ? _sectionKinds[(NSUInteger)section].integerValue : -1;
     BOOL updates = kind == LCUpdaterInstalledSectionUpdates ||
         kind == LCUpdaterInstalledSectionHero;
-    return LCScaledValue(updates ? 56 : 36);
+    (void)updates;
+    return 40;
 }
 - (UIView *)tableView:(UITableView *)tableView
     viewForHeaderInSection:(NSInteger)section {
-    // v3 unified section header (15/700 ink); untitled
-    // sections keep nil so delegate heights stay tight.
-    if (![self respondsToSelector:
-            @selector(tableView:titleForHeaderInSection:)]) {
-        return nil;
-    }
-    NSString *title = [self tableView:tableView
-        titleForHeaderInSection:section];
-    NSInteger kind = section >= 0 &&
-            section < (NSInteger)_sectionKinds.count
-        ? _sectionKinds[(NSUInteger)section].integerValue : -1;
-    BOOL updates = kind == LCUpdaterInstalledSectionUpdates ||
-        kind == LCUpdaterInstalledSectionHero;
-    if (!updates || !title.length) {
-        return LCUpdaterSectionHeaderView(title);
-    }
-    // Kicker: last source check time + waiting count,
-    // above the 15/700 section title (v3 inbox header).
-    NSDate *checked = nil;
-    for (LCSourceStatus *status in
-             _snapshot.jsonStatuses ?: @[]) {
-        if (status.lastRefresh &&
-            (!checked ||
-             [status.lastRefresh compare:checked] ==
-                 NSOrderedDescending)) {
-            checked = status.lastRefresh;
-        }
-    }
-    for (LCSourceStatus *status in
-             _snapshot.gitHubStatuses ?: @[]) {
-        if (status.lastRefresh &&
-            (!checked ||
-             [status.lastRefresh compare:checked] ==
-                 NSOrderedDescending)) {
-            checked = status.lastRefresh;
-        }
-    }
-    NSMutableString *kicker = [NSMutableString string];
-    if (checked) {
-        NSDateFormatter *formatter =
-            [[NSDateFormatter alloc] init];
-        formatter.dateStyle = NSDateFormatterNoStyle;
-        formatter.timeStyle = NSDateFormatterShortStyle;
-        [kicker appendFormat:@"%@ %@",
-            LCLocalized(@"Checked"),
-            [formatter stringFromDate:checked]];
-    }
-    NSUInteger waiting = _counts[1];
-    if (waiting) {
-        if (kicker.length) { [kicker appendString:@" · "]; }
-        [kicker appendFormat:LCLocalized(@"%lu waiting"),
-            (unsigned long)waiting];
-    }
-    UIView *header = [[UIView alloc] init];
-    header.backgroundColor = [UIColor clearColor];
-    UILabel *kickerLabel = [[UILabel alloc] init];
-    kickerLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    kickerLabel.text = kicker;
-    kickerLabel.font = LCScaledFont(12, UIFontWeightMedium);
-    kickerLabel.textColor = [UIColor secondaryLabelColor];
-    kickerLabel.adjustsFontForContentSizeCategory = YES;
-    UILabel *titleLabel = [[UILabel alloc] init];
-    titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    titleLabel.text = title;
-    titleLabel.font = LCScaledFont(16, UIFontWeightBold);
-    titleLabel.textColor = LCUpdaterInkColor();
-    titleLabel.adjustsFontForContentSizeCategory = YES;
-    titleLabel.accessibilityTraits =
-        UIAccessibilityTraitHeader;
-    [header addSubview:kickerLabel];
-    [header addSubview:titleLabel];
-    [NSLayoutConstraint activateConstraints:@[
-        [kickerLabel.leadingAnchor
-            constraintEqualToAnchor:header.leadingAnchor
-                           constant:16],
-        [kickerLabel.topAnchor
-            constraintEqualToAnchor:header.topAnchor
-                           constant:8],
-        [titleLabel.leadingAnchor
-            constraintEqualToAnchor:header.leadingAnchor
-                           constant:16],
-        [titleLabel.topAnchor
-            constraintEqualToAnchor:kickerLabel.bottomAnchor
-                           constant:4],
-        [titleLabel.bottomAnchor
-            constraintEqualToAnchor:header.bottomAnchor
-                           constant:-8],
-    ]];
-    return header;
+    return LCUpdaterSectionHeaderView(
+        [self tableView:tableView
+            titleForHeaderInSection:section]);
 }
 - (CGFloat)tableView:(UITableView *)tableView
     heightForFooterInSection:(NSInteger)section {
@@ -2735,10 +2668,12 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
     NSString *sizeText = LCFormatSize(targetVersion.size
                                           ?: targetVersion.displaySize);
     NSMutableArray<NSString *> *sourceParts = [NSMutableArray array];
+    // Version + size complete, source name last and
+    // truncatable (prototype subtitle order).
+    if (sizeText.length) { [sourceParts addObject:sizeText]; }
     if (identity.wideDisplayName.length) {
         [sourceParts addObject:identity.wideDisplayName];
     }
-    if (sizeText.length) { [sourceParts addObject:sizeText]; }
     // No real launch/open action exists for LC-hosted apps,
     // so the gray pill is Manage; Update only when actually
     // downloadable.
@@ -2809,6 +2744,7 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
     id item = [self itemAtTableIndexPath:indexPath];
     if (!item) {
         LCUpdaterEmptyCell *empty = [tableView dequeueReusableCellWithIdentifier:@"empty" forIndexPath:indexPath];
+        empty.backgroundColor = LCUpdaterPaperColor();
         if (!_snapshot) {
             [empty configureSymbol:@"arrow.clockwise" title:LCLocalized(@"Reading Installed Apps") detail:nil actionTitle:nil];
         } else if (_snapshot.installedApps.count == 0) {
@@ -2859,6 +2795,7 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
         return hero;
     }
     LCUpdaterAppCell *cell = [tableView dequeueReusableCellWithIdentifier:@"app" forIndexPath:indexPath];
+    cell.backgroundColor = LCUpdaterPaperColor();
     // App Store purchased-apps style: no chevron, pill is the
     // affordance (Update blue filled, otherwise gray Manage).
     cell.accessoryType = UITableViewCellAccessoryNone;
@@ -3321,7 +3258,7 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
 
 - (instancetype)initWithApp:(LCInstalledApp *)app match:(LCAppUpdateMatch *)match {
     _manageTimingStart = [NSDate timeIntervalSinceReferenceDate];
-    self = [super initWithStyle:UITableViewStyleInsetGrouped];
+    self = [super initWithStyle:UITableViewStylePlain];
     if (self) {
         _app = app;
         _match = match;
@@ -3347,6 +3284,10 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
+    if ([self isKindOfClass:[UITableViewController class]]) {
+        LCUpdaterApplyPrototypeTableStyle(
+            ((UITableViewController *)self).tableView);
+    }
     [self logManageTiming:@"viewDidLoad-super"];
     self.title = LCLocalized(@"Manage");
     self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
@@ -3374,6 +3315,7 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    LCUpdaterInstallSecondaryPageHeader(self);
     // Title was set once in viewDidLoad; a language change
     // while covered (restore/sync) left it stale. The
     // apply signature already carries the language, so
@@ -4313,9 +4255,11 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
     if (row == LCUpdaterManageActionFollow ||
         row == LCUpdaterManageActionUnfollow) {
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"manage-follow"];
+        cell.backgroundColor = LCUpdaterPaperColor();
         if (!cell) {
             cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
                                           reuseIdentifier:@"manage-follow"];
+            cell.backgroundColor = LCUpdaterPaperColor();
         }
         BOOL unfollow = row == LCUpdaterManageActionUnfollow;
         LCUpdaterStyleManageCell(cell,
@@ -4334,9 +4278,11 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
     if (row == LCUpdaterManageActionIgnore ||
         row == LCUpdaterManageActionRestoreIgnored) {
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"manage-ignore"];
+        cell.backgroundColor = LCUpdaterPaperColor();
         if (!cell) {
             cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
                                           reuseIdentifier:@"manage-ignore"];
+            cell.backgroundColor = LCUpdaterPaperColor();
         }
         BOOL restore = row == LCUpdaterManageActionRestoreIgnored;
         LCUpdaterStyleManageCell(cell,
@@ -4355,9 +4301,11 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
         return cell;
     }
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"manage-action"];
+    cell.backgroundColor = LCUpdaterPaperColor();
     if (!cell) {
         cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
                                       reuseIdentifier:@"manage-action"];
+        cell.backgroundColor = LCUpdaterPaperColor();
     }
     if (row == LCUpdaterManageActionRollback) {
         // Same presentation as tweak Manage's backup row; the
@@ -4434,9 +4382,11 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
                                         row:(LCUpdaterManageSourceRow)row {
     if (row == LCUpdaterManageSourceStatus) {
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"manage-source-status"];
+        cell.backgroundColor = LCUpdaterPaperColor();
         if (!cell) {
             cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
                                           reuseIdentifier:@"manage-source-status"];
+            cell.backgroundColor = LCUpdaterPaperColor();
         }
         LCUpdaterStyleManageCell(cell, @"link", [UIColor secondaryLabelColor], [UIColor labelColor]);
         cell.textLabel.text = LCLocalized(@"Current Update Source");
@@ -4453,9 +4403,11 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
         return cell;
     }
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"manage-source-action"];
+    cell.backgroundColor = LCUpdaterPaperColor();
     if (!cell) {
         cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
                                       reuseIdentifier:@"manage-source-action"];
+        cell.backgroundColor = LCUpdaterPaperColor();
     }
     BOOL destructive = row == LCUpdaterManageSourceUnbind;
     BOOL searchRow = row == LCUpdaterManageSourceSearchGitHub;
@@ -4522,9 +4474,11 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
                 // Show More/Less under the collapsed
                 // description (Versions parity).
                 UITableViewCell *toggle = [tableView dequeueReusableCellWithIdentifier:@"manage-description-expand"];
+                toggle.backgroundColor = LCUpdaterPaperColor();
                 if (!toggle) {
                     toggle = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault
                                                     reuseIdentifier:@"manage-description-expand"];
+                    toggle.backgroundColor = LCUpdaterPaperColor();
                 }
                 toggle.selectionStyle = UITableViewCellSelectionStyleDefault;
                 toggle.textLabel.numberOfLines = 1;
@@ -4540,9 +4494,11 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
             }
             if (indexPath.row > 0) {
                 UITableViewCell *toggle = [tableView dequeueReusableCellWithIdentifier:@"manage-description-translate"];
+                toggle.backgroundColor = LCUpdaterPaperColor();
                 if (!toggle) {
                     toggle = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault
                                                     reuseIdentifier:@"manage-description-translate"];
+                    toggle.backgroundColor = LCUpdaterPaperColor();
                 }
                 toggle.selectionStyle = UITableViewCellSelectionStyleDefault;
                 toggle.textLabel.numberOfLines = 1;
@@ -4556,9 +4512,11 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
                 return toggle;
             }
             UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"manage-description"];
+            cell.backgroundColor = LCUpdaterPaperColor();
             if (!cell) {
                 cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault
                                               reuseIdentifier:@"manage-description"];
+                cell.backgroundColor = LCUpdaterPaperColor();
             }
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
             cell.textLabel.numberOfLines =
@@ -4614,9 +4572,11 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
         }
         case LCUpdaterManageSectionInfo: {
             UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"manage-copy"];
+            cell.backgroundColor = LCUpdaterPaperColor();
             if (!cell) {
                 cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
                                               reuseIdentifier:@"manage-copy"];
+                cell.backgroundColor = LCUpdaterPaperColor();
             }
             LCUpdaterStyleManageCell(cell, @"doc.on.doc", LCUpdaterAccentColor(), LCUpdaterAccentColor());
             cell.textLabel.text = LCLocalized(@"Copy bundle ID");
@@ -4626,9 +4586,11 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
         }
         case LCUpdaterManageSectionDanger: {
             UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"manage-danger"];
+            cell.backgroundColor = LCUpdaterPaperColor();
             if (!cell) {
                 cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault
                                               reuseIdentifier:@"manage-danger"];
+                cell.backgroundColor = LCUpdaterPaperColor();
             }
             LCUpdaterStyleManageCell(cell, @"trash", [UIColor systemRedColor], [UIColor systemRedColor]);
             cell.textLabel.text = LCLocalized(@"Uninstall");
@@ -5396,6 +5358,10 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
+    if ([self isKindOfClass:[UITableViewController class]]) {
+        LCUpdaterApplyPrototypeTableStyle(
+            ((UITableViewController *)self).tableView);
+    }
     self.title = [self bundleListTitle];
     self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
     self.view.backgroundColor = LCUpdaterPaperColor();
@@ -5415,6 +5381,7 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
 }
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    LCUpdaterInstallSecondaryPageHeader(self);
     [self reloadEntries];
 }
 - (void)viewDidAppear:(BOOL)animated {
