@@ -700,7 +700,7 @@ int main(void) {
               Contains(uiTweaks, @"scrollRectToVisible:") &&
               Contains(uiTweaks, @"UIControlEventEditingDidBegin"),
               "D-M3 editor scrolls with keyboard");
-        // M4: both tweak header cards at the 20pt section inset.
+        // M4: both tweak header cards at the 16pt section inset.
         NSString *recommendedCard = Slice(uiTweaks,
             @"@implementation LCUpdaterRecommendedDetailViewController",
             @"@implementation LCUpdaterTweaksViewController");
@@ -708,14 +708,14 @@ int main(void) {
             @"static UIView *LCMakeTweakSummaryHeader(",
             @"@implementation LCUpdaterTweakManageViewController");
         CHECK(Contains(recommendedCard,
-                  @"constraintEqualToAnchor:wrap.leadingAnchor constant:20]") &&
+                  @"constraintEqualToAnchor:wrap.leadingAnchor constant:16]") &&
               Contains(recommendedCard,
-                  @"constraintEqualToAnchor:wrap.trailingAnchor constant:-20]") &&
+                  @"constraintEqualToAnchor:wrap.trailingAnchor constant:-16]") &&
               Contains(manageCard,
-                  @"constraintEqualToAnchor:wrap.leadingAnchor constant:20]") &&
+                  @"constraintEqualToAnchor:wrap.leadingAnchor constant:16]") &&
               Contains(manageCard,
-                  @"constraintEqualToAnchor:wrap.trailingAnchor constant:-20]"),
-              "D-M4 header cards align at 20pt");
+                  @"constraintEqualToAnchor:wrap.trailingAnchor constant:-16]"),
+              "D-M4 header cards align at 16pt");
         // M10: first-scan spinner placeholder, removed on publish.
         CHECK(Contains(uiTweaks, @"updateFirstLoadPlaceholder") &&
               Contains(uiTweaks, @"self.tableView.backgroundView = placeholder;"),
@@ -727,7 +727,7 @@ int main(void) {
         CHECK(Contains(scan, @"dispatch_get_global_queue") &&
               Contains(scan, @"scanFolderItems:"),
               "D-M11 picker scan off-main");
-        // m10: five subpages take the 20pt section inset
+        // m10: five subpages take the 16pt section inset
         // (Choice/AboutTokens/Translation in Settings,
         // SourceDetail in Sources, Storage).
         CHECK(Contains(Slice(uiSettings,
@@ -755,7 +755,7 @@ int main(void) {
                   @"@end"),
                   @"LCApplyCardSectionInset(self.tableView);") &&
               Contains(uiStorage, @"LCApplyCardSectionInset(self.tableView);"),
-              "D-m10 subpages use 20pt section inset");
+              "D-m10 subpages use 16pt section inset");
         // m11: Manage + Sources banner refresh on DT signature.
         CHECK(Contains(uiTweaks, @"LCTableHeaderNeedsRefresh(") &&
               Contains(uiSources, @"LCTableHeaderNeedsRefresh("),

@@ -1503,8 +1503,8 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
 }
 /// Summary header card mirroring LCMakeAppSummaryHeader:
 /// 48pt tile, title 19, tagline/meta 12, circular 32pt
-/// action at the top right, card inset 20 (aligned with
-/// the 20pt section inset below it, route-D M4) / top 8.
+/// action at the top right, card inset 16 (aligned with
+/// the 16pt section inset below it, route-D M4) / top 8.
 - (void)reloadHeader {
     CGFloat width = self.tableView.bounds.size.width;
     UIView *wrap = [[UIView alloc] initWithFrame:
@@ -1624,8 +1624,8 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
             _showsInstallAction ? 32 : 0],
         [action.heightAnchor constraintEqualToConstant:
             _showsInstallAction ? 32 : 0],
-        [card.leadingAnchor constraintEqualToAnchor:wrap.leadingAnchor constant:20],
-        [card.trailingAnchor constraintEqualToAnchor:wrap.trailingAnchor constant:-20],
+        [card.leadingAnchor constraintEqualToAnchor:wrap.leadingAnchor constant:16],
+        [card.trailingAnchor constraintEqualToAnchor:wrap.trailingAnchor constant:-16],
         [card.topAnchor constraintEqualToAnchor:wrap.topAnchor constant:8],
         [card.bottomAnchor constraintEqualToAnchor:wrap.bottomAnchor constant:-4],
     ]];

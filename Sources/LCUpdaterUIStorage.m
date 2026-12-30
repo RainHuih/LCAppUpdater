@@ -2124,8 +2124,8 @@ UIView *LCUpdaterMakeSelfUpdateBanner(UIViewController *host, CGFloat width) {
         [version.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-kCellPaddingY],
         [update.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-kCellMargin],
         [update.centerYAnchor constraintEqualToAnchor:card.centerYAnchor],
-        [card.leadingAnchor constraintEqualToAnchor:wrap.leadingAnchor constant:20],
-        [card.trailingAnchor constraintEqualToAnchor:wrap.trailingAnchor constant:-20],
+        [card.leadingAnchor constraintEqualToAnchor:wrap.leadingAnchor constant:16],
+        [card.trailingAnchor constraintEqualToAnchor:wrap.trailingAnchor constant:-16],
         [card.topAnchor constraintEqualToAnchor:wrap.topAnchor constant:8],
         [card.bottomAnchor constraintEqualToAnchor:wrap.bottomAnchor constant:-8]
     ]];

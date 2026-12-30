@@ -7357,7 +7357,7 @@ void LCUpdaterConfirmEnableDespiteConflicts(
     // (single Close, or Background+Pause+Cancel sharing the
     // capped row with Background flexing); the Required-1
     // preferred width fills the stack on narrow screens, where
-    // the 20pt stack margins keep >= 16. Row height is
+    // the 16pt stack margins keep >= 16. Row height is
     // >= LCScaledValue(48) set above.
     stack.alignment = UIStackViewAlignmentCenter;
     stack.translatesAutoresizingMaskIntoConstraints = NO;
@@ -7473,8 +7473,8 @@ void LCUpdaterConfirmEnableDespiteConflicts(
         // view let the sheet detent grow far past the content
         // (huge empty card, Hui 2026-12-25). 20 top + stack +
         // 16 bottom; hard cap keeps it a compact card even at
-        // large Dynamic Type. Fitting width stays width-40
-        // (20pt stack margins); the 340 button-row cap lives
+        // large Dynamic Type. Fitting width stays width-32
+        // (16pt stack margins); the 340 button-row cap lives
         // inside the stack and does not change its height
         // (row height >= LCScaledValue(48), wrapping titles grow it).
         // Height-only key: title/version/detail/percent are

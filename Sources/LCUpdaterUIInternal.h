@@ -305,10 +305,9 @@ static NSString * const LCUpdaterStorageTotalBytesDefaultsKey =
 UIButton *LCMakePillButton(NSString *title, LCPillStyle style);
 UIButton *LCMakeSizedPill(NSString *title, LCPillStyle style, CGFloat width, CGFloat height, CGFloat radius);
 UIButton *LCMakeCTAButton(NSString *title);
-/// Header cards sit at a 20pt inset; insetGrouped sections default
-/// to 16 and look wider than the card above them. Narrow the
-/// sections to the card (Hui: align narrow, not wide) — section
-/// inset follows the table's layout margins.
+/// Header cards and insetGrouped sections share the 16pt
+/// inset (4-multiple scale); section inset follows the
+/// table's layout margins.
 static inline void LCApplyCardSectionInset(UITableView *tableView) {
     tableView.insetsLayoutMarginsFromSafeArea = NO;
     tableView.layoutMargins = UIEdgeInsetsMake(0, 16, 0, 16);
