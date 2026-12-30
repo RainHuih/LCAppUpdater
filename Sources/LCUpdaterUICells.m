@@ -1366,16 +1366,6 @@ static UIColor *LCSourceLetterTileColor(NSString *name) {
     [self sendActionsForControlEvents:UIControlEventTouchUpInside];
     return YES;
 }
-- (void)applyLockedPrototypeDensity {
-    _nameLabel.font = [UIFont systemFontOfSize:12
-                                        weight:UIFontWeightSemibold];
-    _nameLabel.adjustsFontForContentSizeCategory = NO;
-    _metaLabel.font = [UIFont systemFontOfSize:11
-                                        weight:UIFontWeightRegular];
-    _metaLabel.adjustsFontForContentSizeCategory = NO;
-    _badgeMetaText = nil;
-    _badgeMetaAttributed = nil;
-}
 - (void)prepareForReuse {
     self.detailsHandler = nil;
     self.accessibilityLabel = nil;
@@ -1594,6 +1584,16 @@ CGFloat LCUpdaterGridCellHeightLocked(CGFloat cellWidth) {
 }
 - (UIView *)detailsControl {
     return _detailsControl;
+}
+- (void)applyLockedPrototypeDensity {
+    _nameLabel.font = [UIFont systemFontOfSize:12
+                                        weight:UIFontWeightSemibold];
+    _nameLabel.adjustsFontForContentSizeCategory = NO;
+    _metaLabel.font = [UIFont systemFontOfSize:11
+                                        weight:UIFontWeightRegular];
+    _metaLabel.adjustsFontForContentSizeCategory = NO;
+    _badgeMetaText = nil;
+    _badgeMetaAttributed = nil;
 }
 - (void)prepareForReuse {
     [super prepareForReuse];

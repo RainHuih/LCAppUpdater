@@ -389,9 +389,13 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
     // The shared style sets LCScaledFont(16) +
     // adjustsFontForContentSizeCategory, which double-
     // scales and let the system field reach ~51pt.
-    for (UISearchBar *bar in @[_searchBar ?: (id)[NSNull null],
-                               _embeddedSearchBar ?: (id)[NSNull null]]) {
-        if ((id)bar == [NSNull null]) { continue; }
+    NSMutableSet<UISearchBar *> *lockedBars =
+        [NSMutableSet set];
+    if (_searchBar) { [lockedBars addObject:_searchBar]; }
+    if (_embeddedSearchBar) {
+        [lockedBars addObject:_embeddedSearchBar];
+    }
+    for (UISearchBar *bar in lockedBars) {
         bar.maximumContentSizeCategory =
             UIContentSizeCategoryLarge;
         UITextField *field = bar.searchTextField;
