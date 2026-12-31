@@ -473,6 +473,13 @@ static BOOL LCNotesExceedsLines(NSString *text,
     self.actionButton.transform = CGAffineTransformIdentity;
     self.actionButton.alpha = 1.0;
     self.actionButton.accessibilityLabel = nil;
+    // Current green-check styling bypasses setActionTitle
+    // cache: invalidate so a reused Latest/old row gets
+    // its arrow.down restyle, not the leftover check.
+    _actionStateValid = NO;
+    [self.actionButton setImage:nil
+                       forState:UIControlStateNormal];
+    self.actionButton.backgroundColor = nil;
 }
 @end
 
@@ -5871,7 +5878,7 @@ typedef struct {
         cell.actionButton.accessibilityLabel = LCLocalizedFormat(@"%@, %@ from %@",
             actionTitle, version.displayVersion, sourceIdentity.accessibleLabel ?: @"");
         cell.actionButton.accessibilityHint = LCUpdaterInstallAccessibilityHint();
-    } else {
+    } else if (!current) {
         cell.actionButton.accessibilityLabel = nil;
     }
     __weak typeof(self) weakSelf = self;
