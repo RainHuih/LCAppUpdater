@@ -1044,6 +1044,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
 - (void)updateTabCapsuleVisibilityAnimated:(BOOL)animated;
 - (void)applyTabCapsuleSegmentContent;
 - (void)layoutTabCapsuleBadgesAnimated:(BOOL)animated;
+- (void)calibrateTabCapsuleIconCenters;
 - (void)resetTabCapsuleScrollState;
 @end
 
@@ -1266,6 +1267,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
         [self applyTabCapsuleSegmentWidths];
         [self layoutTabCapsulePillAnimated:NO];
         [self layoutTabCapsuleBadgesAnimated:NO];
+        [self calibrateTabCapsuleIconCenters];
     }
 }
 - (void)traitCollectionDidChange:
@@ -1746,6 +1748,112 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
         }
     }
 }
+/// Runtime icon-center calibration. Constants say segment
+/// centers land on the prototype (26 + 48i in capsule
+/// coords), but on device the icons sat 1-2pt right
+/// (Hui 2026-12-31) -- UISegmentedControl's internal
+/// layout (segment frames / image placement inside the
+/// segment) is not the nominal geometry. Measure the
+/// actual icon image frames in capsule coords and pull
+/// each segment's content back onto the prototype center
+/// with contentPositionAdjustment. Guarded: only writes
+/// on a real delta, capped, so layout passes cannot
+/// oscillate. Falls back to the measured -1.5 group
+/// shift if the private segment hierarchy is not
+/// recognizable, and logs the frames either way.
+- (void)calibrateTabCapsuleIconCenters {
+    if (!_pageSwitcher || !_tabCapsuleView ||
+        CGRectGetWidth(_tabCapsuleView.bounds) < 1) {
+        return;
+    }
+    NSUInteger count =
+        (NSUInteger)MAX(_pageSwitcher.numberOfSegments, 0);
+    if (count == 0) {
+        return;
+    }
+    [_pageSwitcher layoutIfNeeded];
+    NSMutableArray<UIView *> *segments =
+        [NSMutableArray array];
+    for (UIView *sub in _pageSwitcher.subviews) {
+        CGRect f = sub.frame;
+        if (!sub.hidden && CGRectGetHeight(f) >= 20 &&
+            CGRectGetWidth(f) >= 20 &&
+            CGRectGetWidth(f) <= 80) {
+            [segments addObject:sub];
+        }
+    }
+    [segments sortUsingComparator:
+        ^NSComparisonResult(UIView *a, UIView *b) {
+            CGFloat ax = CGRectGetMinX(a.frame);
+            CGFloat bx = CGRectGetMinX(b.frame);
+            return ax < bx ? NSOrderedAscending
+                   : ax > bx ? NSOrderedDescending
+                             : NSOrderedSame;
+        }];
+    BOOL recognized = segments.count == count;
+    NSMutableString *report = [NSMutableString stringWithFormat:
+        @"CapsuleCal capsule=%@ switcher=%@ recognized=%d",
+        NSStringFromCGRect(_tabCapsuleView.frame),
+        NSStringFromCGRect(_pageSwitcher.frame),
+        recognized];
+    BOOL changed = NO;
+    for (NSUInteger i = 0; i < count; i++) {
+        CGFloat desired = 26 + 48 * (CGFloat)i;
+        CGFloat delta = 1.5; // measured group shift fallback
+        if (recognized) {
+            UIView *segment = segments[i];
+            UIImageView *icon = nil;
+            NSMutableArray<UIView *> *stack =
+                [NSMutableArray arrayWithObject:segment];
+            while (stack.count && !icon) {
+                UIView *v = stack.lastObject;
+                [stack removeLastObject];
+                if ([v isKindOfClass:[UIImageView class]] &&
+                    ((UIImageView *)v).image &&
+                    CGRectGetWidth(v.bounds) < 40) {
+                    icon = (UIImageView *)v;
+                    break;
+                }
+                [stack addObjectsFromArray:v.subviews];
+            }
+            CGRect segInCapsule = [_tabCapsuleView
+                convertRect:segment.bounds fromView:segment];
+            CGFloat center = CGRectGetMidX(segInCapsule);
+            if (icon) {
+                CGRect iconInCapsule = [_tabCapsuleView
+                    convertRect:icon.bounds fromView:icon];
+                center = CGRectGetMidX(iconInCapsule);
+            }
+            delta = center - desired;
+            [report appendFormat:
+                @" [%lu seg=%@ center=%.2f desired=%.0f]",
+                (unsigned long)i,
+                NSStringFromCGRect(segInCapsule), center,
+                desired];
+        }
+        UIOffset cur = [_pageSwitcher
+            contentPositionAdjustmentForSegmentAtIndex:
+                (NSInteger)i
+                                            barMetrics:
+                                                UIBarMetricsDefault];
+        // Unrecognized hierarchy: apply the measured
+        // fallback once, never accumulate it per sync.
+        if (!recognized && fabs(cur.horizontal) > 0.25) {
+            delta = 0;
+        }
+        if (fabs(delta) > 0.25 && fabs(delta) < 6) {
+            [_pageSwitcher
+                setContentPositionAdjustment:
+                    UIOffsetMake(cur.horizontal - delta, 0)
+                      forSegmentAtIndex:(NSInteger)i
+                             barMetrics:UIBarMetricsDefault];
+            changed = YES;
+        }
+    }
+    if (changed) {
+        LCLogInfo(@"%@", report);
+    }
+}
 - (void)applyTabCapsuleSegmentContent {
     if (!_pageSwitcher) {
         return;
@@ -1821,6 +1929,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
     [self layoutTabCapsulePillAnimated:NO];
     [self layoutTabCapsuleBadgesAnimated:NO];
     [self->_pageSwitcher layoutIfNeeded];
+    [self calibrateTabCapsuleIconCenters];
     };
     if (selectionChanged &&
         !UIAccessibilityIsReduceMotionEnabled()) {
@@ -4178,6 +4287,15 @@ static void *LCUpdaterPluginTabsKVOContext =
     // switcher (the control's selected painting is a
     // square-cornered rectangle on iOS 26). Dynamic color
     // follows appearance flips without re-rendering.
+    // Pill/switcher/badges hang off the capsule, NOT
+    // material.contentView: on iOS 26 glass the content
+    // view's frame is not guaranteed to equal the
+    // material bounds, and any offset there shifted
+    // pill + icons together right while the capsule
+    // stayed centered (Hui 2026-12-31, centers
+    // 27/75/124/172 vs prototype 26/74/122/170, pill
+    // right inset small). Capsule coords are the
+    // prototype coords.
     UIView *pill = [[UIView alloc] init];
     pill.backgroundColor =
         LCUpdaterTabCapsuleSelectedPillColor();
@@ -4187,8 +4305,8 @@ static void *LCUpdaterPluginTabsKVOContext =
     switcher.layer.shadowOpacity = 0;
     pill.userInteractionEnabled = NO;
     pill.accessibilityElementsHidden = YES;
-    [material.contentView addSubview:pill];
-    [material.contentView addSubview:switcher];
+    [capsule addSubview:pill];
+    [capsule addSubview:switcher];
     // Per-segment badges above the switcher (host tab bar
     // style: red pill, white count). Non-interactive; the
     // count rides the segment image's accessibility label.
@@ -4205,7 +4323,7 @@ static void *LCUpdaterPluginTabsKVOContext =
         badge.userInteractionEnabled = NO;
         badge.accessibilityElementsHidden = YES;
         badge.hidden = YES;
-        [material.contentView addSubview:badge];
+        [capsule addSubview:badge];
         [badgeLabels addObject:badge];
     }
     container.tabCapsuleBadgeLabels = badgeLabels;
@@ -4283,7 +4401,7 @@ static void *LCUpdaterPluginTabsKVOContext =
         [material.bottomAnchor
             constraintEqualToAnchor:capsule.bottomAnchor],
         [switcher.topAnchor
-            constraintEqualToAnchor:material.contentView.topAnchor
+            constraintEqualToAnchor:capsule.topAnchor
                            constant:4],
         // Switcher inset 2 each side: 48pt segments
         // (slot 44 + gap 4) land slot centers on the
@@ -4291,15 +4409,15 @@ static void *LCUpdaterPluginTabsKVOContext =
         // inset 4 from each capsule edge.
         [switcher.leadingAnchor
             constraintEqualToAnchor:
-                material.contentView.leadingAnchor
+                capsule.leadingAnchor
                            constant:2],
         [switcher.trailingAnchor
             constraintEqualToAnchor:
-                material.contentView.trailingAnchor
+                capsule.trailingAnchor
                            constant:-2],
         [switcher.bottomAnchor
             constraintEqualToAnchor:
-                material.contentView.bottomAnchor
+                capsule.bottomAnchor
                            constant:-4],
     ]];
     [tabs didMoveToParentViewController:container];
