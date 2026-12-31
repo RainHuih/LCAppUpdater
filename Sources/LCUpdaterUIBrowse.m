@@ -4901,7 +4901,27 @@ static NSString *LCUpdaterBrowseShortAgo(NSDate *date) {
     searchRow.axis = UILayoutConstraintAxisHorizontal;
     searchRow.alignment = UIStackViewAlignmentCenter;
     searchRow.spacing = 8;
+    // Same search-row geometry as Updates/Browse/Tweaks
+    // (LCUpdaterInstallAppListTopStack): UISearchBar
+    // Minimal insets its field 8 inside the bar, so the
+    // row margin is 8 for a visible field leading of 16
+    // (pinning the row at 16 put the field at 24 on
+    // device, Hui 2026-12-31). Row height pinned 40 +
+    // clips: the bar's intrinsic ~50 otherwise wins in
+    // the table-header fitting pass (field read 50).
+    searchRow.directionalLayoutMargins =
+        NSDirectionalEdgeInsetsMake(0, 8, 0, 16);
+    searchRow.layoutMarginsRelativeArrangement = YES;
+    searchRow.clipsToBounds = YES;
     searchRow.translatesAutoresizingMaskIntoConstraints = NO;
+    [_searchBar setContentCompressionResistancePriority:
+        UILayoutPriorityDefaultLow
+        forAxis:UILayoutConstraintAxisHorizontal];
+    [_searchBar setContentHuggingPriority:
+        UILayoutPriorityDefaultLow
+        forAxis:UILayoutConstraintAxisHorizontal];
+    [searchRow.heightAnchor
+        constraintEqualToConstant:40].active = YES;
     UIView *header = [[UIView alloc] init];
     [header addSubview:_pageHeader];
     [header addSubview:searchRow];
@@ -4913,17 +4933,18 @@ static NSString *LCUpdaterBrowseShortAgo(NSDate *date) {
         [_pageHeader.topAnchor
             constraintEqualToAnchor:header.topAnchor],
         [searchRow.leadingAnchor
-            constraintEqualToAnchor:header.leadingAnchor
-                           constant:16],
+            constraintEqualToAnchor:header.leadingAnchor],
         [searchRow.trailingAnchor
-            constraintEqualToAnchor:header.trailingAnchor
-                           constant:-16],
+            constraintEqualToAnchor:header.trailingAnchor],
+        // Meta bottom inset 4 + 8 = prototype 12 above
+        // the search row; 12 below it to the All Apps row
+        // (section 0 header is CGFLOAT_MIN).
         [searchRow.topAnchor
             constraintEqualToAnchor:_pageHeader.bottomAnchor
                            constant:8],
         [searchRow.bottomAnchor
             constraintEqualToAnchor:header.bottomAnchor
-                           constant:-4],
+                           constant:-12],
         [_searchBar.heightAnchor
             constraintEqualToConstant:40],
         [addButton.widthAnchor
@@ -5211,11 +5232,20 @@ static NSString *LCUpdaterBrowseShortAgo(NSDate *date) {
 }
 - (CGFloat)tableView:(UITableView *)tableView
     heightForHeaderInSection:(NSInteger)section {
+    // Sources header 40 = 16 above + 16pt label + 4
+    // below (prototype .sec margin 16/4).
     return section == 0 ? CGFLOAT_MIN : 40;
 }
 - (CGFloat)tableView:(UITableView *)tableView
     heightForFooterInSection:(NSInteger)section {
     return CGFLOAT_MIN;
+}
+- (CGFloat)tableView:(UITableView *)tableView
+    heightForRowAtIndexPath:(NSIndexPath *)indexPath {
+    // Explicit 60 (All Apps + source rows): rowHeight
+    // alone read 62 on device; delegate height is
+    // authoritative over estimated/automatic drift.
+    return kLCDensityLargeRow;
 }
 - (void)configureRowCell:(UITableViewCell *)cell
                     name:(NSString *)name
