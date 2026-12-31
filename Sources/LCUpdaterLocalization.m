@@ -50,7 +50,7 @@ BOOL LCUpdaterUsesEnglish(void) {
 // Localization table (en key / zh-CN value pairs, NUL
 // delimited UTF-8), zlib-compressed: the @{} literal form
 // cost ~100 KB of ustring/CFString/dict-init for the same
-// 1214 entries; this blob is 28224 bytes.
+// 1219 entries; this blob is 28272 bytes.
 static const uint8_t LCUpdaterChineseStringsBlob[] = {
     120,218,205,189,89,115,28,215,177,46,90,207,250,21,245,98,
     155,140,77,65,158,142,227,132,20,177,41,138,148,108,94,83,
@@ -1815,14 +1815,17 @@ static const uint8_t LCUpdaterChineseStringsBlob[] = {
     108,62,188,213,169,72,169,44,182,140,197,123,177,184,192,44,
     163,100,244,78,173,50,66,247,78,239,168,18,240,168,49,51,
     237,238,186,31,230,91,119,167,34,174,61,53,137,102,165,106,
-    91,66,20,112,111,168,5,59,252,241,255,2,245,123,124,80,
+    91,66,20,112,111,168,5,59,252,161,158,53,169,186,208,144,
+    112,214,95,137,224,155,74,83,33,105,36,127,23,33,230,93,
+    252,59,49,193,49,123,231,14,214,219,177,106,83,15,228,124,
+    189,68,144,162,141,49,23,32,121,163,255,23,87,59,176,106,
 };
 
 static NSDictionary<NSString *, NSString *> *LCUpdaterChineseStrings(void) {
     static NSDictionary<NSString *, NSString *> *strings;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        NSMutableData *raw = [NSMutableData dataWithLength:85188];
+        NSMutableData *raw = [NSMutableData dataWithLength:85300];
         uLongf rawLength = raw.length;
         int rc = uncompress(raw.mutableBytes, &rawLength,
             LCUpdaterChineseStringsBlob,

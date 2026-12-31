@@ -31,6 +31,7 @@ static BOOL LCDescriptionExceedsCollapsedLines(
 #pragma mark - Version history cell
 
 @interface LCUpdaterVersionCell : UITableViewCell
+@property (nonatomic, strong) UIImageView *tileView;
 @property (nonatomic, strong) UILabel *versionLabel;
 @property (nonatomic, strong) UILabel *badgeLabel;
 @property (nonatomic, strong) UILabel *betaBadgeLabel;
@@ -48,6 +49,9 @@ static BOOL LCDescriptionExceedsCollapsedLines(
 /// pill restyle (font/colors/title sets) on reconfigure.
 - (void)setActionTitle:(nullable NSString *)title
                  style:(LCPillStyle)style;
+/// Prototype version row brick: 44 r12 light tint fill +
+/// tint glyph, centered by the tile renderer.
+- (void)setTileSymbol:(NSString *)symbol tint:(UIColor *)tint;
 @end
 
 @implementation LCUpdaterVersionCell {
@@ -68,6 +72,14 @@ static BOOL LCDescriptionExceedsCollapsedLines(
     if (self) {
         self.selectionStyle = UITableViewCellSelectionStyleNone;
         self.backgroundColor = LCUpdaterPaperColor();
+        _tileView = [[UIImageView alloc] init];
+        _tileView.translatesAutoresizingMaskIntoConstraints = NO;
+        _tileView.contentMode = UIViewContentModeScaleAspectFit;
+        _tileView.clipsToBounds = YES;
+        _tileView.layer.cornerRadius = 12;
+        _tileView.layer.cornerCurve = kCACornerCurveContinuous;
+        _tileView.isAccessibilityElement = NO;
+        [self.contentView addSubview:_tileView];
         _versionLabel = [[UILabel alloc] init];
         _versionLabel.font = LCScaledFont(16, UIFontWeightSemibold);
         _versionLabel.textColor = LCUpdaterInkColor();
@@ -106,7 +118,8 @@ static BOOL LCDescriptionExceedsCollapsedLines(
         _metaLabel = [[UILabel alloc] init];
         _metaLabel.font = LCScaledFont(12, UIFontWeightRegular);
         _metaLabel.textColor = LCUpdaterSecondaryTextColor();
-        _metaLabel.numberOfLines = 2;
+        _metaLabel.numberOfLines = 1;
+        _metaLabel.lineBreakMode = NSLineBreakByTruncatingTail;
         _metaLabel.adjustsFontForContentSizeCategory = YES;
         _metaLabel.translatesAutoresizingMaskIntoConstraints = NO;
         _notesLabel = [[UILabel alloc] init];
@@ -159,15 +172,21 @@ static BOOL LCDescriptionExceedsCollapsedLines(
         [self.contentView addSubview:body];
         [self.contentView addSubview:_actionButton];
         [NSLayoutConstraint activateConstraints:@[
-            [header.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor constant:kCellMargin],
+            [_tileView.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor constant:kCellMargin],
+            [_tileView.topAnchor constraintEqualToAnchor:self.contentView.topAnchor constant:kCellPaddingY],
+            [_tileView.widthAnchor constraintEqualToConstant:kLCDensityLargeIcon],
+            [_tileView.heightAnchor constraintEqualToConstant:kLCDensityLargeIcon],
+            [_tileView.bottomAnchor constraintLessThanOrEqualToAnchor:self.contentView.bottomAnchor constant:-kCellPaddingY],
+            [self.contentView.heightAnchor constraintGreaterThanOrEqualToConstant:kLCDensityLargeRow],
+            [header.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor constant:72],
             [header.topAnchor constraintEqualToAnchor:self.contentView.topAnchor constant:kCellPaddingY],
             [header.trailingAnchor constraintEqualToAnchor:_actionButton.leadingAnchor constant:-kTextButtonGap],
-            [header.heightAnchor constraintGreaterThanOrEqualToConstant:kActionPillHeight],
+            [header.heightAnchor constraintGreaterThanOrEqualToConstant:20],
             [_actionButton.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-kCellMargin],
             [_actionButton.centerYAnchor constraintEqualToAnchor:header.centerYAnchor],
-            [body.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor constant:kCellMargin],
+            [body.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor constant:72],
             [body.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-kCellMargin],
-            [body.topAnchor constraintEqualToAnchor:header.bottomAnchor constant:8],
+            [body.topAnchor constraintEqualToAnchor:header.bottomAnchor constant:4],
             [body.bottomAnchor constraintEqualToAnchor:self.contentView.bottomAnchor constant:-kCellPaddingY],
             [_metaLabel.widthAnchor constraintEqualToAnchor:body.widthAnchor],
             [_notesLabel.widthAnchor constraintEqualToAnchor:body.widthAnchor]
@@ -303,8 +322,12 @@ static BOOL LCDescriptionExceedsCollapsedLines(
     LCUpdaterStyleRoundActionButton(_actionButton, title, style);
     _actionButton.accessibilityLabel = title;
 }
+- (void)setTileSymbol:(NSString *)symbol tint:(UIColor *)tint {
+    _tileView.image = LCUpdaterIconTileImage(symbol, tint);
+}
 - (void)prepareForReuse {
     [super prepareForReuse];
+    self.tileView.image = nil;
     self.betaBadgeLabel.hidden = YES;
     self.actionHandler = nil;
     self.expandHandler = nil;
@@ -317,6 +340,40 @@ static BOOL LCDescriptionExceedsCollapsedLines(
 }
 @end
 
+
+/// Detail hero card (prototype p10): gradient r24,
+/// purple base from frame one (cold-start rule).
+@interface LCUpdaterDetailHeroView : UIView
+@property (nonatomic, strong) CAGradientLayer *gradient;
+@end
+@implementation LCUpdaterDetailHeroView
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.backgroundColor = LCUpdaterAccentSolidColor();
+        self.layer.cornerRadius = 24;
+        self.layer.cornerCurve = kCACornerCurveContinuous;
+        self.layer.masksToBounds = YES;
+        _gradient = [CAGradientLayer layer];
+        _gradient.actions = @{@"bounds": [NSNull null],
+                              @"position": [NSNull null],
+                              @"contents": [NSNull null]};
+        _gradient.colors = @[
+            (id)LCUpdaterAccentSolidColor().CGColor,
+            (id)LCUpdaterTilePurpleColor().CGColor,
+            (id)LCUpdaterHeroGradientEndColor().CGColor];
+        _gradient.locations = @[@0, @0.55, @1];
+        _gradient.startPoint = CGPointMake(0, 0);
+        _gradient.endPoint = CGPointMake(1, 1);
+        [self.layer insertSublayer:_gradient atIndex:0];
+    }
+    return self;
+}
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    _gradient.frame = self.bounds;
+}
+@end
 
 #pragma mark - Versions
 
@@ -2991,6 +3048,485 @@ typedef struct {
     _cachedVersionsHash = (NSUInteger)hash;
     return _cachedVersionsHash;
 }
+/// App detail header, prototype p10 exact anatomy:
+/// icon 44 left line 16, kicker "< App" 12/700 accent,
+/// title 28, meta 12 (installed -> target - source, or
+/// v - size - source), then the gradient hero when an
+/// Update/Install primary exists (vX available /
+/// size - date / white down-Update pill + ghost
+/// Versions). Manage gear 36 neutral top-right is the
+/// retained Manage entry (prototype p5); Reinstall /
+/// Unlock keep the round primary beside it. Tagline
+/// (app subtitle) retained under meta.
+- (UIView *)detailHeaderViewWithManageHandler:(void (^ _Nullable)(void))manageHandler
+                                 primaryTitle:(NSString * _Nullable)primaryTitle
+                            primaryResolution:(LCUpdaterTargetResolution * _Nullable)primaryResolution
+                               primaryHandler:(void (^ _Nullable)(void))primaryHandler
+                                 fileSizeLine:(NSString * _Nullable)fileSizeLine {
+    CGFloat width = MAX(self.tableView.bounds.size.width, 1);
+    UIView *wrap = [[UIView alloc] initWithFrame:
+        CGRectMake(0, 0, width, 1)];
+    UIImageView *icon = LCMakeAppIconView();
+    icon.translatesAutoresizingMaskIntoConstraints = NO;
+    icon.layer.cornerRadius = 12;
+    icon.layer.cornerCurve = kCACornerCurveContinuous;
+    icon.clipsToBounds = YES;
+    LCApplyIcon(icon, _installed.icon);
+    if (!_installed.icon && _iconURL.absoluteString.length) {
+        UIImage *cached = [[LCUpdaterIconLoader sharedLoader]
+            cachedIconForURL:_iconURL];
+        if (cached) {
+            LCApplyIcon(icon, cached);
+        } else {
+            __weak UIImageView *weakIcon = icon;
+            [[LCUpdaterIconLoader sharedLoader]
+                loadIconURL:_iconURL
+                 completion:^(UIImage *image) {
+                     if (image) {
+                         LCApplyIcon(weakIcon, image);
+                     }
+                 }];
+        }
+    }
+    UILabel *kicker = [[UILabel alloc] init];
+    kicker.translatesAutoresizingMaskIntoConstraints = NO;
+    kicker.font = [UIFont systemFontOfSize:12
+        weight:UIFontWeightBold];
+    kicker.textColor = LCUpdaterAccentColor();
+    kicker.attributedText = [[NSAttributedString alloc]
+        initWithString:[NSString stringWithFormat:@"\u2039 %@",
+            LCLocalized(@"App")]
+            attributes:@{NSKernAttributeName: @1.4}];
+    UILabel *title = [[UILabel alloc] init];
+    title.translatesAutoresizingMaskIntoConstraints = NO;
+    title.font = [UIFont systemFontOfSize:28
+        weight:UIFontWeightHeavy];
+    title.textColor = LCUpdaterInkColor();
+    title.numberOfLines = 1;
+    title.lineBreakMode = NSLineBreakByTruncatingTail;
+    title.text = _pageTitle.length ? _pageTitle
+        : (_installed.displayName ?: LCLocalized(@"App"));
+    LCSourceVersion *target = [self latestDownloadableVersion];
+    LCSourceVersion *metaVersion = target ?: _versions.firstObject;
+    LCUpdaterSourceDisplayIdentity *metaIdentity =
+        LCUpdaterDisplayIdentityForResolutionSource(
+            _resolution.targetSource, _displayMap) ?:
+        LCUpdaterDisplayIdentityForResolutionSource(
+            _resolution.metadataSource, _displayMap);
+    NSString *sourceText = LCUpdaterWideSourceLabel(metaIdentity);
+    NSString *sizeText = fileSizeLine;
+    NSRange colon = [sizeText rangeOfString:@": "];
+    if (colon.location == NSNotFound) {
+        colon = [sizeText rangeOfString:@"\uff1a"];
+    }
+    if (colon.location != NSNotFound) {
+        sizeText = [sizeText substringFromIndex:
+            colon.location + colon.length];
+    }
+    sizeText = [sizeText stringByTrimmingCharactersInSet:
+        [NSCharacterSet whitespaceCharacterSet]];
+    BOOL heroState = primaryHandler &&
+        (primaryResolution.state == LCUpdaterTargetStateUpdate ||
+         primaryResolution.state == LCUpdaterTargetStateInstall);
+    NSMutableArray<NSString *> *metaParts = [NSMutableArray array];
+    if (_installed.version.length &&
+        metaVersion.displayVersion.length &&
+        heroState) {
+        [metaParts addObject:[NSString stringWithFormat:
+            @"%@ \u2192 %@", _installed.version,
+            metaVersion.displayVersion]];
+    } else if (metaVersion.displayVersion.length) {
+        NSString *v = metaVersion.displayVersion;
+        [metaParts addObject:[v hasPrefix:@"v"] ? v
+            : [@"v" stringByAppendingString:v]];
+        if (sizeText.length) {
+            [metaParts addObject:sizeText];
+        }
+    } else if (_installed.version.length) {
+        [metaParts addObject:_installed.version];
+    }
+    if (sourceText.length) {
+        [metaParts addObject:sourceText];
+    }
+    UILabel *meta = [[UILabel alloc] init];
+    meta.translatesAutoresizingMaskIntoConstraints = NO;
+    meta.font = LCScaledFont(12, UIFontWeightRegular);
+    meta.textColor = LCUpdaterSecondaryTextColor();
+    meta.numberOfLines = 1;
+    meta.lineBreakMode = NSLineBreakByTruncatingTail;
+    meta.adjustsFontForContentSizeCategory = YES;
+    meta.text = [metaParts componentsJoinedByString:@" \u00b7 "];
+    meta.hidden = meta.text.length == 0;
+    if (metaIdentity.accessibleLabel.length &&
+        ![metaIdentity.accessibleLabel
+            isEqualToString:sourceText]) {
+        NSMutableArray<NSString *> *parts =
+            [metaParts mutableCopy];
+        if (sourceText.length) {
+            [parts removeObject:sourceText];
+            [parts addObject:metaIdentity.accessibleLabel];
+        }
+        meta.accessibilityLabel =
+            [parts componentsJoinedByString:@", "];
+    }
+    UILabel *tagline = [[UILabel alloc] init];
+    tagline.translatesAutoresizingMaskIntoConstraints = NO;
+    tagline.font = LCScaledFont(12, UIFontWeightRegular);
+    tagline.textColor = LCUpdaterSecondaryTextColor();
+    tagline.numberOfLines = 3;
+    tagline.lineBreakMode = NSLineBreakByTruncatingTail;
+    tagline.adjustsFontForContentSizeCategory = YES;
+    tagline.text = _descriptionTranslator.displaySubtitle;
+    tagline.hidden = tagline.text.length == 0;
+    UILabel *status = [[UILabel alloc] init];
+    status.translatesAutoresizingMaskIntoConstraints = NO;
+    status.font = LCScaledFont(12, UIFontWeightSemibold);
+    status.textColor = LCUpdaterAccentColor();
+    status.numberOfLines = 1;
+    status.lineBreakMode = NSLineBreakByTruncatingTail;
+    status.adjustsFontForContentSizeCategory = YES;
+    BOOL showStatus = !heroState &&
+        _resolution.state == LCUpdaterTargetStateUpdate;
+    status.text = showStatus
+        ? LCUpdaterResolutionHeaderStatus(_resolution, _installed)
+        : nil;
+    status.hidden = !showStatus || status.text.length == 0;
+    UIStackView *text = [[UIStackView alloc]
+        initWithArrangedSubviews:@[kicker, title, meta,
+                                   tagline, status]];
+    text.axis = UILayoutConstraintAxisVertical;
+    text.spacing = 4;
+    text.translatesAutoresizingMaskIntoConstraints = NO;
+    [wrap addSubview:icon];
+    [wrap addSubview:text];
+    NSMutableArray<NSLayoutConstraint *> *constraints =
+        [NSMutableArray arrayWithArray:@[
+            [icon.leadingAnchor
+                constraintEqualToAnchor:wrap.leadingAnchor
+                               constant:16],
+            [icon.topAnchor
+                constraintEqualToAnchor:wrap.topAnchor
+                               constant:12],
+            [icon.widthAnchor
+                constraintEqualToConstant:kLCDensityLargeIcon],
+            [icon.heightAnchor
+                constraintEqualToConstant:kLCDensityLargeIcon],
+            [text.leadingAnchor
+                constraintEqualToAnchor:wrap.leadingAnchor
+                               constant:72],
+            [text.topAnchor
+                constraintEqualToAnchor:wrap.topAnchor
+                               constant:12],
+        ]];
+    // Top-right round actions: Manage gear outermost;
+    // round primary only when there is no hero.
+    UIView *rowLeading = nil;
+    if (manageHandler) {
+        UIButton *manage = [LCUpdaterExpandedHitButton
+            buttonWithType:UIButtonTypeCustom];
+        manage.translatesAutoresizingMaskIntoConstraints = NO;
+        UIButtonConfiguration *config =
+            [UIButtonConfiguration plainButtonConfiguration];
+        config.background.backgroundColor =
+            LCUpdaterNeutralFillColor();
+        config.background.cornerRadius = 18;
+        config.baseForegroundColor =
+            LCUpdaterSecondaryTextColor();
+        config.contentInsets = NSDirectionalEdgeInsetsZero;
+        config.image = [UIImage
+            systemImageNamed:@"gearshape"
+            withConfiguration:[UIImageSymbolConfiguration
+                configurationWithPointSize:15
+                    weight:UIImageSymbolWeightSemibold]];
+        manage.configuration = config;
+        manage.accessibilityLabel = LCLocalized(@"Manage");
+        manage.accessibilityHint = LCLocalized(
+            @"Open source linking, archives, and app options");
+        [manage addAction:[UIAction
+            actionWithHandler:^(__unused UIAction *action) {
+                manageHandler();
+            }] forControlEvents:UIControlEventTouchUpInside];
+        [wrap addSubview:manage];
+        [constraints addObjectsFromArray:@[
+            [manage.trailingAnchor
+                constraintEqualToAnchor:wrap.trailingAnchor
+                               constant:-16],
+            [manage.topAnchor
+                constraintEqualToAnchor:wrap.topAnchor
+                               constant:12],
+            [manage.widthAnchor
+                constraintEqualToConstant:kLCDensityLargeRound],
+            [manage.heightAnchor
+                constraintEqualToConstant:kLCDensityLargeRound],
+        ]];
+        rowLeading = manage;
+    }
+    if (primaryHandler && primaryTitle.length && !heroState) {
+        UIButton *primary = [LCUpdaterExpandedHitButton
+            buttonWithType:UIButtonTypeCustom];
+        primary.translatesAutoresizingMaskIntoConstraints = NO;
+        LCUpdaterTargetResolution *actionResolution =
+            primaryResolution ?: _resolution;
+        BOOL unlockAction = !primaryResolution;
+        BOOL reinstall =
+            actionResolution.state == LCUpdaterTargetStateCurrent;
+        UIButtonConfiguration *config =
+            [UIButtonConfiguration filledButtonConfiguration];
+        config.background.backgroundColor = reinstall
+            ? LCUpdaterWarningBadgeFillColor()
+            : LCUpdaterAccentFillColor();
+        config.background.cornerRadius = 18;
+        config.baseForegroundColor = reinstall
+            ? LCUpdaterWarningBadgeTextColor()
+            : LCUpdaterAccentColor();
+        config.contentInsets = NSDirectionalEdgeInsetsZero;
+        config.image = [UIImage
+            systemImageNamed:unlockAction
+                ? @"lock.open.fill" : @"arrow.down"
+            withConfiguration:[UIImageSymbolConfiguration
+                configurationWithPointSize:15
+                    weight:UIImageSymbolWeightSemibold]];
+        primary.configuration = config;
+        primary.accessibilityLabel =
+            LCUpdaterInstallAccessibilityLabel(
+                actionResolution, title.text,
+                LCUpdaterResolutionVersionString(
+                    actionResolution, nil),
+                LCUpdaterDisplayIdentityForVersion(
+                    target, _displayMap)) ?: primaryTitle;
+        primary.accessibilityHint =
+            LCUpdaterInstallAccessibilityHint();
+        [primary addAction:[UIAction
+            actionWithHandler:^(__unused UIAction *action) {
+                primaryHandler();
+            }] forControlEvents:UIControlEventTouchUpInside];
+        [wrap addSubview:primary];
+        [constraints addObjectsFromArray:@[
+            [primary.topAnchor
+                constraintEqualToAnchor:wrap.topAnchor
+                               constant:12],
+            [primary.widthAnchor
+                constraintEqualToConstant:kLCDensityLargeRound],
+            [primary.heightAnchor
+                constraintEqualToConstant:kLCDensityLargeRound],
+            rowLeading
+                ? [primary.trailingAnchor
+                    constraintEqualToAnchor:rowLeading.leadingAnchor
+                                   constant:-8]
+                : [primary.trailingAnchor
+                    constraintEqualToAnchor:wrap.trailingAnchor
+                                   constant:-16],
+        ]];
+        rowLeading = primary;
+    }
+    [constraints addObject:rowLeading
+        ? [text.trailingAnchor
+            constraintEqualToAnchor:rowLeading.leadingAnchor
+                           constant:-8]
+        : [text.trailingAnchor
+            constraintEqualToAnchor:wrap.trailingAnchor
+                           constant:-16]];
+    UIView *bottomAnchorView = text;
+    if (heroState) {
+        LCUpdaterDetailHeroView *hero =
+            [[LCUpdaterDetailHeroView alloc] init];
+        hero.translatesAutoresizingMaskIntoConstraints = NO;
+        UILabel *heroTitle = [[UILabel alloc] init];
+        heroTitle.translatesAutoresizingMaskIntoConstraints = NO;
+        heroTitle.font = [UIFont systemFontOfSize:16
+            weight:UIFontWeightBold];
+        heroTitle.textColor = [UIColor whiteColor];
+        heroTitle.numberOfLines = 1;
+        heroTitle.lineBreakMode = NSLineBreakByTruncatingTail;
+        heroTitle.text = LCLocalizedFormat(@"%@ available",
+            metaVersion.displayVersion ?: @"");
+        NSMutableArray<NSString *> *heroParts =
+            [NSMutableArray array];
+        if (sizeText.length) {
+            [heroParts addObject:sizeText];
+        }
+        NSString *date = LCFormatDate(metaVersion.releaseDate);
+        if (date.length) {
+            [heroParts addObject:date];
+        }
+        UILabel *heroMeta = [[UILabel alloc] init];
+        heroMeta.translatesAutoresizingMaskIntoConstraints = NO;
+        heroMeta.font = [UIFont systemFontOfSize:12
+            weight:UIFontWeightRegular];
+        heroMeta.textColor = [[UIColor whiteColor]
+            colorWithAlphaComponent:0.85];
+        heroMeta.numberOfLines = 1;
+        heroMeta.lineBreakMode = NSLineBreakByTruncatingTail;
+        heroMeta.text = [heroParts
+            componentsJoinedByString:@" \u00b7 "];
+        heroMeta.hidden = heroMeta.text.length == 0;
+        UIButton *heroPrimary = [UIButton
+            buttonWithType:UIButtonTypeCustom];
+        heroPrimary.translatesAutoresizingMaskIntoConstraints = NO;
+        UIButtonConfiguration *primaryConfig =
+            [UIButtonConfiguration plainButtonConfiguration];
+        primaryConfig.background.backgroundColor =
+            [UIColor whiteColor];
+        primaryConfig.background.cornerRadius = 18;
+        primaryConfig.baseForegroundColor =
+            LCUpdaterAccentSolidColor();
+        primaryConfig.image = [UIImage
+            systemImageNamed:@"arrow.down"
+            withConfiguration:[UIImageSymbolConfiguration
+                configurationWithPointSize:14
+                    weight:UIImageSymbolWeightBold]];
+        primaryConfig.imagePadding = 6;
+        primaryConfig.contentInsets =
+            NSDirectionalEdgeInsetsMake(0, 20, 0, 20);
+        primaryConfig.title =
+            LCUpdaterResolutionActionTitle(primaryResolution)
+                ?: primaryTitle;
+        primaryConfig.titleTextAttributesTransformer =
+            ^NSDictionary<NSAttributedStringKey, id> *
+            (NSDictionary<NSAttributedStringKey, id> *attrs) {
+                NSMutableDictionary<NSAttributedStringKey, id> *m =
+                    [attrs mutableCopy];
+                m[NSFontAttributeName] =
+                    [UIFont systemFontOfSize:14
+                        weight:UIFontWeightBold];
+                return m;
+            };
+        heroPrimary.configuration = primaryConfig;
+        heroPrimary.accessibilityLabel =
+            LCUpdaterInstallAccessibilityLabel(
+                primaryResolution ?: _resolution, title.text,
+                LCUpdaterResolutionVersionString(
+                    primaryResolution ?: _resolution, nil),
+                LCUpdaterDisplayIdentityForVersion(
+                    target, _displayMap)) ?: primaryTitle;
+        heroPrimary.accessibilityHint =
+            LCUpdaterInstallAccessibilityHint();
+        [heroPrimary addAction:[UIAction
+            actionWithHandler:^(__unused UIAction *action) {
+                primaryHandler();
+            }] forControlEvents:UIControlEventTouchUpInside];
+        UIButton *ghost = [UIButton
+            buttonWithType:UIButtonTypeCustom];
+        ghost.translatesAutoresizingMaskIntoConstraints = NO;
+        UIButtonConfiguration *ghostConfig =
+            [UIButtonConfiguration plainButtonConfiguration];
+        ghostConfig.background.backgroundColor =
+            [UIColor clearColor];
+        ghostConfig.background.cornerRadius = 18;
+        ghostConfig.background.strokeWidth = 1.5;
+        ghostConfig.background.strokeColor =
+            [[UIColor whiteColor] colorWithAlphaComponent:0.6];
+        ghostConfig.baseForegroundColor = [UIColor whiteColor];
+        ghostConfig.contentInsets =
+            NSDirectionalEdgeInsetsMake(0, 16, 0, 16);
+        ghostConfig.title = LCLocalized(@"Versions");
+        ghostConfig.titleTextAttributesTransformer =
+            ^NSDictionary<NSAttributedStringKey, id> *
+            (NSDictionary<NSAttributedStringKey, id> *attrs) {
+                NSMutableDictionary<NSAttributedStringKey, id> *m =
+                    [attrs mutableCopy];
+                m[NSFontAttributeName] =
+                    [UIFont systemFontOfSize:14
+                        weight:UIFontWeightSemibold];
+                return m;
+            };
+        ghost.configuration = ghostConfig;
+        __weak typeof(self) weakSelf = self;
+        [ghost addAction:[UIAction
+            actionWithHandler:^(__unused UIAction *action) {
+                LCUpdaterVersionsViewController *controller =
+                    weakSelf;
+                if (!controller) {
+                    return;
+                }
+                if ([controller versionsCollapsed]) {
+                    [controller showAllVersionsTapped];
+                }
+                NSInteger section =
+                    [controller versionsSectionIndex];
+                if (section >= 0 &&
+                    [controller.tableView numberOfSections]
+                        > section &&
+                    [controller.tableView
+                        numberOfRowsInSection:section] > 0) {
+                    [controller.tableView
+                        scrollToRowAtIndexPath:
+                            [NSIndexPath
+                                indexPathForRow:0
+                                      inSection:section]
+                        atScrollPosition:
+                            UITableViewScrollPositionTop
+                        animated:YES];
+                }
+            }] forControlEvents:UIControlEventTouchUpInside];
+        for (UIView *view in @[heroTitle, heroMeta,
+                               heroPrimary, ghost]) {
+            [hero addSubview:view];
+        }
+        [wrap addSubview:hero];
+        [constraints addObjectsFromArray:@[
+            [hero.leadingAnchor
+                constraintEqualToAnchor:wrap.leadingAnchor
+                               constant:16],
+            [hero.trailingAnchor
+                constraintEqualToAnchor:wrap.trailingAnchor
+                               constant:-16],
+            [hero.topAnchor
+                constraintGreaterThanOrEqualToAnchor:
+                    icon.bottomAnchor constant:16],
+            [hero.topAnchor
+                constraintEqualToAnchor:text.bottomAnchor
+                               constant:16],
+            [heroTitle.leadingAnchor
+                constraintEqualToAnchor:hero.leadingAnchor
+                               constant:16],
+            [heroTitle.trailingAnchor
+                constraintEqualToAnchor:hero.trailingAnchor
+                               constant:-16],
+            [heroTitle.topAnchor
+                constraintEqualToAnchor:hero.topAnchor
+                               constant:16],
+            [heroMeta.leadingAnchor
+                constraintEqualToAnchor:heroTitle.leadingAnchor],
+            [heroMeta.trailingAnchor
+                constraintEqualToAnchor:heroTitle.trailingAnchor],
+            [heroMeta.topAnchor
+                constraintEqualToAnchor:heroTitle.bottomAnchor
+                               constant:4],
+            [heroPrimary.leadingAnchor
+                constraintEqualToAnchor:hero.leadingAnchor
+                               constant:16],
+            [heroPrimary.topAnchor
+                constraintEqualToAnchor:heroMeta.bottomAnchor
+                               constant:16],
+            [heroPrimary.heightAnchor
+                constraintEqualToConstant:36],
+            [heroPrimary.bottomAnchor
+                constraintEqualToAnchor:hero.bottomAnchor
+                               constant:-16],
+            [ghost.leadingAnchor
+                constraintEqualToAnchor:heroPrimary.trailingAnchor
+                               constant:8],
+            [ghost.centerYAnchor
+                constraintEqualToAnchor:heroPrimary.centerYAnchor],
+            [ghost.heightAnchor constraintEqualToConstant:36],
+            [ghost.trailingAnchor
+                constraintLessThanOrEqualToAnchor:
+                    hero.trailingAnchor constant:-16],
+        ]];
+        bottomAnchorView = hero;
+    }
+    [constraints addObjectsFromArray:@[
+        [bottomAnchorView.bottomAnchor
+            constraintEqualToAnchor:wrap.bottomAnchor],
+        [icon.bottomAnchor
+            constraintLessThanOrEqualToAnchor:wrap.bottomAnchor],
+        [text.bottomAnchor
+            constraintLessThanOrEqualToAnchor:wrap.bottomAnchor],
+    ]];
+    [NSLayoutConstraint activateConstraints:constraints];
+    return wrap;
+}
 - (BOOL)reloadAppHeader {
     [self syncDescriptionTranslation];
     __weak typeof(self) weakSelf = self;
@@ -3182,24 +3718,13 @@ typedef struct {
     _headerSignature = headerSignature;
     // Primary action is the header pill (color-coded);
     // no sticky bottom CTA (Hui 2026-12-25: it distracts).
+    (void)latestLine;
     LCSizeTableHeader(self.tableView,
-                      LCMakeAppSummaryHeader(self.tableView.bounds.size.width,
-                                             _pageTitle,
-                                             _installed,
-                                             _match,
-                                             _resolution,
-                                             _directSource,
-                                             _bundleIdentifier,
-                                             _iconURL,
-                                             _versions,
-                                             _descriptionTranslator.displaySubtitle,
-                                             _displayMap,
-                                             manageHandler,
-                                             primaryTitle,
-                                             primaryResolution,
-                                             primaryHandler,
-                                             latestLine,
-                                             fileSizeLine));
+                      [self detailHeaderViewWithManageHandler:manageHandler
+                                                 primaryTitle:primaryTitle
+                                            primaryResolution:primaryResolution
+                                               primaryHandler:primaryHandler
+                                                 fileSizeLine:fileSizeLine]);
     return YES;
 }
 // 1.5.20 section layout: versions first, then the optional introduction,
@@ -3412,9 +3937,14 @@ typedef struct {
     [self scheduleCoalescedReloadData:YES header:NO];
 }
 - (LCUpdaterVersionsSectionKind)sectionKindAtIndex:(NSInteger)section {
-    // Bundle ID & Links first, under the header card
-    // (Hui 2026-12-28, same as recommended tweak detail).
+    // Prototype p10 order: Versions, Info (copy rows),
+    // then the retained Sources picker and Description
+    // body below.
     NSInteger index = section;
+    if (index == 0) {
+        return LCUpdaterVersionsSectionVersions;
+    }
+    index--;
     if ([self hasCopySection]) {
         if (index == 0) {
             return LCUpdaterVersionsSectionCopy;
@@ -3426,9 +3956,6 @@ typedef struct {
             return LCUpdaterVersionsSectionSources;
         }
         index--;
-    }
-    if (index == 0) {
-        return LCUpdaterVersionsSectionVersions;
     }
     return LCUpdaterVersionsSectionDescription;
 }
@@ -3494,10 +4021,10 @@ typedef struct {
         case LCUpdaterVersionsSectionDescription:
             return LCLocalized(@"Description");
         case LCUpdaterVersionsSectionCopy:
-            return LCLocalized(@"Bundle ID & Links");
+            return LCLocalized(@"Info");
         case LCUpdaterVersionsSectionVersions:
         default:
-            return LCLocalizedFormat(@"Version History · %lu", (unsigned long)_versions.count);
+            return LCLocalized(@"Versions");
     }
 }
 // Prototype section header (16/700 ink, non-sticky
@@ -3510,6 +4037,17 @@ typedef struct {
 }
 - (UIView *)tableView:(UITableView *)tableView
     viewForHeaderInSection:(NSInteger)section {
+    if ([self sectionKindAtIndex:section] ==
+            LCUpdaterVersionsSectionVersions) {
+        // Prototype .sec trailing: "Latest 3" while
+        // collapsed, total count once expanded.
+        return LCUpdaterSectionHeaderViewWithTrailing(
+            LCLocalized(@"Versions"),
+            [self versionsCollapsed]
+                ? LCLocalized(@"Latest 3")
+                : [NSString stringWithFormat:@"%lu",
+                      (unsigned long)_versions.count]);
+    }
     return LCUpdaterSectionHeaderView(
         [self tableView:tableView
             titleForHeaderInSection:section]);
@@ -3740,7 +4278,7 @@ typedef struct {
             return LCScaledValue(indexPath.row > 0 ? 44 : 300);
         case LCUpdaterVersionsSectionVersions:
         default:
-            return LCScaledValue(170);
+            return LCScaledValue(120);
     }
 }
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
@@ -3989,12 +4527,10 @@ typedef struct {
     }
     LCUpdaterSourceDisplayIdentity *identity =
         LCUpdaterDisplayIdentityForVersion(version, _displayMap);
-    if (identity.wideDisplayName.length) {
-        [meta addObject:identity.wideDisplayName];
-    }
-    if (version.assetName.length) {
-        [meta addObject:version.assetName];
-    }
+    // Prototype vr is date - size only; source identity
+    // stays in the row accessibility label, asset name
+    // in the copy context. (Meta cache validation still
+    // keys on both fields.)
     if (rowResolution.state ==
             LCUpdaterTargetStateDownloadUnavailable) {
         [meta addObject:LCLocalized(@"Download unavailable")];
@@ -4196,15 +4732,64 @@ typedef struct {
             cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"copy"];
             cell.backgroundColor = LCUpdaterPaperColor();
         }
-        BOOL bundleRow = _bundleIdentifier.length > 0 && indexPath.row == 0;
+        // Prototype Info rows: Copy IPA Link first
+        // (Direct download URL), bundle ID second
+        // (retained); soft round copy button 36 instead
+        // of the disclosure chevron, ink name text.
+        BOOL hasIPA = [self latestDownloadableVersion] != nil;
+        BOOL bundleRow = !hasIPA ||
+            (_bundleIdentifier.length > 0 && indexPath.row == 1);
         LCUpdaterStyleSettingsCell(cell);
         LCUpdaterSetCellIconTile(cell,
             bundleRow ? @"doc.on.doc" : @"link",
-            LCUpdaterAccentColor());
-        cell.textLabel.textColor = LCUpdaterAccentColor();
+            LCUpdaterTileBlueColor());
+        cell.textLabel.textColor = LCUpdaterInkColor();
         cell.detailTextLabel.numberOfLines = 1;
         cell.detailTextLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
-        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        cell.accessoryType = UITableViewCellAccessoryNone;
+        UIView *copyButton = [cell.contentView viewWithTag:0x4350];
+        if (!copyButton) {
+            copyButton = [[UIView alloc] initWithFrame:
+                CGRectMake(0, 0, 36, 36)];
+            copyButton.tag = 0x4350;
+            copyButton.backgroundColor = LCUpdaterNeutralFillColor();
+            copyButton.layer.cornerRadius = 18;
+            copyButton.layer.cornerCurve = kCACornerCurveContinuous;
+            copyButton.userInteractionEnabled = NO;
+            UIImageView *glyph = [[UIImageView alloc] initWithImage:
+                [UIImage systemImageNamed:@"doc.on.doc"
+                    withConfiguration:[UIImageSymbolConfiguration
+                        configurationWithPointSize:15
+                            weight:UIImageSymbolWeightSemibold]]];
+            glyph.tintColor = LCUpdaterSecondaryTextColor();
+            glyph.contentMode = UIViewContentModeCenter;
+            glyph.frame = copyButton.bounds;
+            glyph.autoresizingMask =
+                UIViewAutoresizingFlexibleWidth |
+                UIViewAutoresizingFlexibleHeight;
+            [copyButton addSubview:glyph];
+            [cell.contentView addSubview:copyButton];
+            copyButton.translatesAutoresizingMaskIntoConstraints = NO;
+            [NSLayoutConstraint activateConstraints:@[
+                [copyButton.trailingAnchor
+                    constraintEqualToAnchor:
+                        cell.contentView.trailingAnchor
+                                   constant:-16],
+                [copyButton.centerYAnchor
+                    constraintEqualToAnchor:
+                        cell.contentView.centerYAnchor],
+                [copyButton.widthAnchor
+                    constraintEqualToConstant:36],
+                [copyButton.heightAnchor
+                    constraintEqualToConstant:36],
+            ]];
+        }
+        copyButton.hidden = NO;
+        // Text column stops before the round button:
+        // right line 16 + button 36 + gap 12.
+        UIEdgeInsets copyMargins = cell.contentView.layoutMargins;
+        copyMargins.right = 64;
+        cell.contentView.layoutMargins = copyMargins;
         if (bundleRow) {
             cell.textLabel.text = LCLocalized(@"Copy bundle ID");
             cell.detailTextLabel.text = _bundleIdentifier;
@@ -4213,13 +4798,11 @@ typedef struct {
                 _bundleIdentifier];
         } else {
             LCSourceVersion *latest = [self latestDownloadableVersion];
-            cell.textLabel.text = LCLocalized(@"Copy Latest IPA Link");
+            cell.textLabel.text = LCLocalized(@"Copy IPA Link");
             LCUpdaterSourceDisplayIdentity *identity =
                 LCUpdaterDisplayIdentityForResolutionSource(_resolution.targetSource, _displayMap);
-            NSString *context = [NSString stringWithFormat:@"%@ · %@",
-                                 latest.displayVersion ?: @"", identity.wideDisplayName ?: @""];
-            cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ · %@",
-                                         context, latest.downloadURL.absoluteString];
+            cell.detailTextLabel.text =
+                LCLocalized(@"Direct download URL");
             cell.accessibilityLabel = LCLocalizedFormat(@"Copy latest version %@ from %@",
                                                         latest.displayVersion ?: @"",
                                                         identity.accessibleLabel ?: @"");
@@ -4251,6 +4834,7 @@ typedef struct {
         // Stale row index (model shrank under a cached
         // count): blank the reused cell instead of showing
         // the previous row; reload is already queued.
+        cell.tileView.image = nil;
         cell.versionLabel.text = nil;
         cell.badgeLabel.text = nil;
         cell.badgeLabel.hidden = YES;
@@ -4287,7 +4871,41 @@ typedef struct {
     BOOL ignoredRow = _match.ignored && _match.hasUpdate &&
         [version.version isEqualToString:
             _match.targetResolution.targetCandidate.version];
+    // Prototype brick: target/latest down-arrow purple,
+    // current check green, ignored/locked orange, other
+    // versions down-arrow gray; all light tint fill.
+    BOOL rowLocked = [self lockedSourceAppForVersion:version] != nil &&
+        !rowResolution.hasAllowedDownload;
+    if (current) {
+        [cell setTileSymbol:@"checkmark"
+                       tint:LCUpdaterSuccessTextColor()];
+    } else if (ignoredRow) {
+        [cell setTileSymbol:@"nosign"
+                       tint:LCUpdaterTileOrangeColor()];
+    } else if (rowLocked) {
+        [cell setTileSymbol:@"lock.fill"
+                       tint:LCUpdaterTileOrangeColor()];
+    } else if (latest || targetNotFirst) {
+        [cell setTileSymbol:@"arrow.down"
+                       tint:LCUpdaterTilePurpleColor()];
+    } else {
+        [cell setTileSymbol:@"arrow.down"
+                       tint:LCUpdaterSecondaryTextColor()];
+    }
     cell.badgeLabel.hidden = !(targetNotFirst || current || latest || ignoredRow);
+    if (current) {
+        cell.badgeLabel.backgroundColor = LCUpdaterSuccessFillColor();
+        cell.badgeLabel.textColor = LCUpdaterSuccessTextColor();
+    } else if (ignoredRow) {
+        cell.badgeLabel.backgroundColor = LCUpdaterNeutralFillColor();
+        cell.badgeLabel.textColor = LCUpdaterSecondaryTextColor();
+    } else {
+        cell.badgeLabel.backgroundColor =
+            LCUpdaterWarningBadgeFillColor();
+        cell.badgeLabel.textColor =
+            LCUpdaterWarningBadgeTextColor();
+    }
+    cell.badgeLabel.layer.cornerRadius = 8;
     LCSetLabelTextIfChanged(cell.badgeLabel,
         ignoredRow ? LCLocalized(@"Ignored")
         : (current ? LCLocalized(@"Current")
@@ -4873,7 +5491,8 @@ typedef struct {
     if ([self sectionKindAtIndex:indexPath.section] != LCUpdaterVersionsSectionCopy) {
         return;
     }
-    BOOL bundleRow = _bundleIdentifier.length > 0 && indexPath.row == 0;
+    BOOL bundleRow = ![self latestDownloadableVersion] ||
+        (_bundleIdentifier.length > 0 && indexPath.row == 1);
     if (bundleRow) {
         [self copyText:_bundleIdentifier];
     } else {

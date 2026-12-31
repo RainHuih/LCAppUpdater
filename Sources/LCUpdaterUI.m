@@ -2400,15 +2400,25 @@ UIImage *LCUpdaterIconTileImageSized(NSString *symbol,
                                  cornerRadius:radius];
                 [fill setFill];
                 [path fill];
+                // Center the glyph's alignment rect, not the
+                // raw image bounds: SF Symbols carry asymmetric
+                // alignment insets (baseline padding), so
+                // centering glyph.size left arrow.clockwise
+                // visibly up-left, poking out of the tile
+                // (Hui device 2026-12-31).
+                UIEdgeInsets insets = glyph.alignmentRectInsets;
+                CGSize visual = CGSizeMake(
+                    MAX(glyph.size.width - insets.left - insets.right, 1),
+                    MAX(glyph.size.height - insets.top - insets.bottom, 1));
                 CGFloat glyphBox = size >= 44 ? 24 : 19;
-                CGFloat scale = MIN(glyphBox / MAX(glyph.size.width, 1),
-                                    glyphBox / MAX(glyph.size.height, 1));
+                CGFloat scale = MIN(glyphBox / visual.width,
+                                    glyphBox / visual.height);
                 scale = MIN(scale, 1.0);
                 CGSize fitted = CGSizeMake(glyph.size.width * scale,
                                            glyph.size.height * scale);
                 [glyph drawInRect:CGRectMake(
-                    (size - fitted.width) / 2,
-                    (size - fitted.height) / 2,
+                    (size - visual.width * scale) / 2 - insets.left * scale,
+                    (size - visual.height * scale) / 2 - insets.top * scale,
                     fitted.width, fitted.height)];
             }];
         [asset registerImage:tile withTraitCollection:traits];
@@ -2534,17 +2544,13 @@ void LCUpdaterHideCellIconTile(UITableViewCell *cell) {
         [row addTarget:self action:@selector(rowTapped:)
             forControlEvents:UIControlEventTouchUpInside];
         [row.heightAnchor constraintEqualToConstant:60].active = YES;
+        // Same tile renderer as cell bricks: glyph centered
+        // by alignment rect inside the 44 r12 light tile.
         UIImageView *tile = [[UIImageView alloc] initWithImage:
-            [UIImage systemImageNamed:item[@"symbol"] ?: @"plus"
-                withConfiguration:[UIImageSymbolConfiguration
-                    configurationWithPointSize:20
-                        weight:UIImageSymbolWeightSemibold]]];
+            LCUpdaterIconTileImage(item[@"symbol"] ?: @"plus",
+                                   LCUpdaterAccentColor())];
         tile.translatesAutoresizingMaskIntoConstraints = NO;
-        tile.contentMode = UIViewContentModeCenter;
-        tile.backgroundColor = LCUpdaterAccentFillColor();
-        tile.tintColor = LCUpdaterAccentColor();
-        tile.layer.cornerRadius = 12;
-        tile.layer.cornerCurve = kCACornerCurveContinuous;
+        tile.contentMode = UIViewContentModeScaleAspectFit;
         tile.userInteractionEnabled = NO;
         UILabel *name = [[UILabel alloc] init];
         name.translatesAutoresizingMaskIntoConstraints = NO;
