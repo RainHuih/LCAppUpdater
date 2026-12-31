@@ -4086,9 +4086,14 @@ static void *LCUpdaterPluginTabsKVOContext =
     capsule.layer.cornerRadius = 24;
     capsule.layer.cornerCurve = kCACornerCurveContinuous;
     capsule.layer.shadowColor = [UIColor blackColor].CGColor;
+    // Prototype dock shadow, single layer on the outer
+    // capsule only: offset (0,8), blur 24, opacity 0.12.
+    // Pill/switcher below carry no shadow of their own
+    // (Hui 2026-12-31: selected shadow looked offset —
+    // stacked shadows read as a shifted edge).
     capsule.layer.shadowOpacity = 0.12;
-    capsule.layer.shadowRadius = 16;
-    capsule.layer.shadowOffset = CGSizeMake(0, 6);
+    capsule.layer.shadowRadius = 24;
+    capsule.layer.shadowOffset = CGSizeMake(0, 8);
     UIVisualEffectView *material = nil;
     if (@available(iOS 26.0, *)) {
         Class glassClass = NSClassFromString(@"UIGlassEffect");
@@ -4150,6 +4155,8 @@ static void *LCUpdaterPluginTabsKVOContext =
         LCUpdaterTabCapsuleSelectedPillColor();
     pill.layer.cornerRadius = 18;
     pill.layer.cornerCurve = kCACornerCurveContinuous;
+    pill.layer.shadowOpacity = 0;
+    switcher.layer.shadowOpacity = 0;
     pill.userInteractionEnabled = NO;
     pill.accessibilityElementsHidden = YES;
     [material.contentView addSubview:pill];
@@ -6577,9 +6584,11 @@ static void *LCUpdaterPluginTabsKVOContext =
     dock.layer.cornerRadius = 22.0;
     dock.layer.cornerCurve = kCACornerCurveContinuous;
     dock.layer.shadowColor = [UIColor blackColor].CGColor;
-    dock.layer.shadowOpacity = 0.18;
-    dock.layer.shadowRadius = 7;
-    dock.layer.shadowOffset = CGSizeMake(0, 3);
+    // Same single-layer prototype capsule shadow as the
+    // tab capsule: offset (0,8), blur 24, opacity 0.12.
+    dock.layer.shadowOpacity = 0.12;
+    dock.layer.shadowRadius = 24;
+    dock.layer.shadowOffset = CGSizeMake(0, 8);
     dock.accessibilityTraits = UIAccessibilityTraitButton;
     dock.accessibilityHint = LCLocalized(
         @"Tap to open or close LCAppUpdater above the tab bar.");
@@ -7668,7 +7677,9 @@ static void *LCUpdaterPluginTabsKVOContext =
 
 - (NSArray<UIViewController *> *)makePages {
     LCUpdaterInstalledViewController *installed = [[LCUpdaterInstalledViewController alloc] init];
-    LCUpdaterBrowseViewController *browse = [[LCUpdaterBrowseViewController alloc] init];
+    // Discover level-1 source list (Hui 2026-12-31 A);
+    // Browse is now the pushed level-2 grid.
+    LCUpdaterDiscoverViewController *browse = [[LCUpdaterDiscoverViewController alloc] init];
     LCUpdaterTweaksViewController *tweaks = [[LCUpdaterTweaksViewController alloc] initWithFolder:nil];
     LCUpdaterTokenViewController *settings = [[LCUpdaterTokenViewController alloc] initWithStyle:UITableViewStyleGrouped];
     UIImage *img1 = [UIImage systemImageNamed:@"arrow.down"];

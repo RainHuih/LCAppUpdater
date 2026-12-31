@@ -13,7 +13,11 @@
 - (void)retryFailedSources:(NSArray<LCSourceStatus *> *)failed
                      index:(NSUInteger)index
                 generation:(NSUInteger)generation;
+- (LCSourceStatus *)selectedSourceStatus;
+- (NSString *)sourcesFooterMetaForStatus:(LCSourceStatus *)status;
 @end
+
+static NSString *LCUpdaterBrowseShortAgo(NSDate *date);
 
 /// The Browse "+" opens a menu (Add Source / Download IPA
 /// from URL), so its accessibility label names both
@@ -845,8 +849,18 @@ static NSUInteger LCUpdaterBrowseKeysHash(
     // stay source concepts; only this page is Browse.
     self.title = LCUpdaterIsNativeEmbedded(self)
         ? nil : LCLocalized(@"Browse");
+    if (_scoped) {
+        // Level-2 page: nav title names the scope so the
+        // back button / secondary header read correctly.
+        self.title = _scopedSourceKey.length
+            ? (_scopedSourceName.length
+                   ? _scopedSourceName
+                   : LCLocalized(@"Source"))
+            : LCLocalized(@"All Apps");
+        _selectedSourceKey = [_scopedSourceKey copy];
+    }
     self.view.backgroundColor = LCUpdaterPaperColor();
-    if (!LCUpdaterIsNativeEmbedded(self)) {
+    if (!LCUpdaterIsNativeEmbedded(self) && !_scoped) {
         self.navigationItem.leftBarButtonItem = LCSymbolBarItem(@"xmark", LCLocalized(@"Close"), self, @selector(close));
     }
     // 1.5.1: "+" shortcut for adding a source (same flow as 源管理);
@@ -869,6 +883,18 @@ static NSUInteger LCUpdaterBrowseKeysHash(
     _search = search;
     _embeddedSearchBar = embeddedSearchBar;
     _searchBar = searchBar;
+    if (_scoped) {
+        _searchBar.placeholder = _scopedSourceKey.length
+            ? LCLocalizedFormat(@"Search in %@",
+                                _scopedSourceName.length
+                                    ? _scopedSourceName
+                                    : LCLocalized(@"Source"))
+            : LCLocalized(@"Search all apps");
+        if (_initialSearchQuery.length) {
+            _searchBar.text = _initialSearchQuery;
+            _browseQueryEmpty = NO;
+        }
+    }
     // Search bar and inline title stay fixed: the native large-title/
     // search collapse (hidesSearchBarWhenScrolling + content scroll
     // view) reappeared over content on pull-down refresh, ghosting
@@ -890,9 +916,9 @@ static NSUInteger LCUpdaterBrowseKeysHash(
 
     _headerContainer = [[UIView alloc] init];
     _headerContainer.translatesAutoresizingMaskIntoConstraints = NO;
-    _browseQueryEmpty = YES;
+    _browseQueryEmpty = !_initialSearchQuery.length;
     _pageHeader = LCUpdaterPageHeaderView(
-        nil, LCLocalized(@"Discover"),
+        nil, _scoped ? self.title : LCLocalized(@"Discover"),
         [self discoverHeaderMeta]);
     _pageHeader.translatesAutoresizingMaskIntoConstraints = NO;
 
@@ -1203,6 +1229,11 @@ static NSUInteger LCUpdaterBrowseKeysHash(
 
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
+    if (_initialSearchQuery.length) {
+        // Global-search hand-off: keep typing in place.
+        _initialSearchQuery = nil;
+        [_searchBar becomeFirstResponder];
+    }
     // Snapshot applies deferred while covered / in a
     // transition flush now that the page has settled — but
     // on the NEXT runloop turn, not inside the appearance
@@ -1341,9 +1372,14 @@ static NSUInteger LCUpdaterBrowseKeysHash(
 /// the empty state full-reloads); this covers the rest.
 - (void)refreshLocalizedChrome {
     BOOL nativeEmbedded = LCUpdaterIsNativeEmbedded(self);
-    self.title = nativeEmbedded
-        ? nil : LCLocalized(@"Browse");
-    if (!nativeEmbedded) {
+    self.title = _scoped
+        ? (_scopedSourceKey.length
+               ? (_scopedSourceName.length
+                      ? _scopedSourceName
+                      : LCLocalized(@"Source"))
+               : LCLocalized(@"All Apps"))
+        : (nativeEmbedded ? nil : LCLocalized(@"Browse"));
+    if (!nativeEmbedded && !_scoped) {
         self.navigationItem.leftBarButtonItem =
             LCSymbolBarItem(@"xmark", LCLocalized(@"Close"),
                             self, @selector(close));
@@ -1361,8 +1397,14 @@ static NSUInteger LCUpdaterBrowseKeysHash(
     _addButton.accessibilityLabel =
         LCUpdaterBrowsePlusAccessibilityLabel();
     _addButton.menu = [self plusMenu];
-    _searchBar.placeholder =
-        LCLocalized(@"Search apps, bundle IDs, or sources");
+    _searchBar.placeholder = _scoped
+        ? (_scopedSourceKey.length
+               ? LCLocalizedFormat(@"Search in %@",
+                                   _scopedSourceName.length
+                                       ? _scopedSourceName
+                                       : LCLocalized(@"Source"))
+               : LCLocalized(@"Search all apps"))
+        : LCLocalized(@"Search apps, bundle IDs, or sources");
     @try {
         [_searchBar setValue:LCLocalized(@"Cancel")
                       forKey:@"cancelButtonText"];
@@ -1967,7 +2009,11 @@ static NSUInteger LCUpdaterBrowseKeysHash(
     for (LCSourceStatus *status in _sources) {
         [availableKeys addObject:LCUpdaterSourceKeyForStatus(status)];
     }
-    BOOL selectedRemoved = previousKey.length && ![availableKeys containsObject:previousKey];
+    // Scoped level-2 keeps its key even when the source
+    // is absent from a provisional/partial snapshot (or
+    // was just removed): falling back to All would
+    // silently change the page's scope.
+    BOOL selectedRemoved = !_scoped && previousKey.length && ![availableKeys containsObject:previousKey];
     if (selectedRemoved) {
         _selectedSourceKey = nil;
     }
@@ -2590,8 +2636,8 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     // need a rebuild; anything that alters the rendered
     // menu or button is in the signature.
     NSMutableString *signature = [NSMutableString stringWithFormat:
-        @"%@\n%ld\n%ld\n%@\n%@\n%@\n%@\n%@\n%@\n%@\n%@\n%@", selectedKey,
-        (long)_sort, (long)_layout, LCLocalized(@"All"),
+        @"%@\n%ld\n%ld\n%d\n%@\n%@\n%@\n%@\n%@\n%@\n%@\n%@\n%@", selectedKey,
+        (long)_sort, (long)_layout, _scoped, LCLocalized(@"All"),
         LCLocalized(@"Sources"), LCLocalized(@"Sort"),
         [self sortTitle:LCUpdaterBrowseSortDefault],
         [self sortTitle:LCUpdaterBrowseSortRecent],
@@ -2694,11 +2740,15 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
                 image:nil identifier:nil
               options:UIMenuOptionsDisplayInline
              children:layoutActions];
+    // Scoped level-2: source switching lives on the
+    // Discover list; funnel keeps Sort + Layout only.
     _sourceMenuButton.menu = [UIMenu menuWithTitle:@""
-        children:@[sourceMenu, sortMenu, layoutMenu]];
+        children:_scoped
+            ? @[sortMenu, layoutMenu]
+            : @[sourceMenu, sortMenu, layoutMenu]];
     // Funnel icon only: accent tint when a source filter or
     // a non-default sort is active so neither is forgotten.
-    BOOL filtering = selectedKey.length > 0 ||
+    BOOL filtering = (!_scoped && selectedKey.length > 0) ||
         _sort != LCUpdaterBrowseSortDefault;
     UIButtonConfiguration *config =
         [UIButtonConfiguration plainButtonConfiguration];
@@ -2725,6 +2775,16 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
 /// Prototype Discover header meta: "Browse · Add Source ·
 /// Import IPA" (existing localized pieces joined).
 - (NSString *)discoverHeaderMeta {
+    if (_scoped && _scopedSourceKey.length) {
+        LCSourceStatus *status = [self selectedSourceStatus];
+        if (status) {
+            return [self sourcesFooterMetaForStatus:status];
+        }
+        return LCLocalized(@"Source");
+    }
+    if (_scoped) {
+        return LCLocalized(@"all sources");
+    }
     return [@[LCLocalized(@"Browse"),
               LCLocalized(@"Add Source"),
               LCLocalized(@"Import IPA from File")]
@@ -2748,6 +2808,23 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
               LCLocalizedFormat(@"%lu sources",
                                 (unsigned long)_sources.count)]
         : nil;
+    if (_scoped && _scopedSourceKey.length) {
+        // A2 source head: SOURCE kicker, source name,
+        // "N apps · ago" meta (prototype).
+        LCUpdaterUpdatePageHeader(_pageHeader,
+            LCLocalized(@"Source"),
+            _scopedSourceName.length
+                ? _scopedSourceName
+                : LCLocalized(@"Source"),
+            [self discoverHeaderMeta]);
+        return;
+    }
+    if (_scoped) {
+        LCUpdaterUpdatePageHeader(_pageHeader, kicker,
+            LCLocalized(@"All Apps"),
+            [self discoverHeaderMeta]);
+        return;
+    }
     LCUpdaterUpdatePageHeader(_pageHeader, kicker,
         LCLocalized(@"Discover"), [self discoverHeaderMeta]);
 }
@@ -2790,8 +2867,9 @@ static NSString *LCUpdaterBrowseShortAgo(NSDate *date) {
 }
 
 - (BOOL)sourcesFooterVisible {
-    return _entries.count > 0 && _browseQueryEmpty &&
-        _sources.count > 0;
+    // Level-1 Discover list replaces the footer.
+    return !_scoped && _entries.count > 0 &&
+        _browseQueryEmpty && _sources.count > 0;
 }
 
 /// Prototype Sources section below the grid/list: sec
@@ -3245,7 +3323,9 @@ static NSString *LCUpdaterBrowseShortAgo(NSDate *date) {
     for (LCSourceStatus *status in _sources) {
         [availableKeys addObject:LCUpdaterSourceKeyForStatus(status)];
     }
-    _selectedSourceKey = LCUpdaterBrowseEffectiveSourceKey(_selectedSourceKey, availableKeys);
+    if (!_scoped) {
+        _selectedSourceKey = LCUpdaterBrowseEffectiveSourceKey(_selectedSourceKey, availableKeys);
+    }
     NSString *query = LCUpdaterNormalizeBrowseQuery(_searchBar.text);
     NSString *metricsKey =
         self.traitCollection.preferredContentSizeCategory ?: @"";
@@ -4076,9 +4156,15 @@ static NSString *LCUpdaterBrowseShortAgo(NSDate *date) {
 /// construction; the grid details handler (no VM gate of
 /// its own) passes its tap time with vmGateMs 0 and is
 /// gated here instead.
-- (void)openVersionsForApp:(LCSourceApp *)app
-                  tapStart:(NSTimeInterval)detailTapStart
-                  vmGateMs:(double)vmGateMs {
+- (UIViewController *)versionsPageForApp:(LCSourceApp *)app {
+    return [self versionsPageForApp:app
+                           tapStart:[NSDate
+                               timeIntervalSinceReferenceDate]
+                           vmGateMs:0];
+}
+- (UIViewController *)versionsPageForApp:(LCSourceApp *)app
+                                tapStart:(NSTimeInterval)detailTapStart
+                                vmGateMs:(double)vmGateMs {
     // One combined resolve (the old match-then-installed
     // pair rescanned claims twice), and on large lists the
     // non-blocking variant: a grid details tap landing
@@ -4098,7 +4184,7 @@ static NSString *LCUpdaterBrowseShortAgo(NSDate *date) {
                          @"pending vm-gate=%.1fms library=%lu",
                 vmGateMs,
                 (unsigned long)_snapshot.library.count);
-            return;
+            return nil;
         }
     } else {
         LCUpdaterMatchAndInstalledForSourceApp(
@@ -4126,7 +4212,18 @@ static NSString *LCUpdaterBrowseShortAgo(NSDate *date) {
          detailTapStart) * 1000.0,
         vmGateMs, constructMs,
         (unsigned long)_snapshot.library.count);
-    [self.navigationController pushViewController:page animated:YES];
+    return page;
+}
+- (void)openVersionsForApp:(LCSourceApp *)app
+                  tapStart:(NSTimeInterval)detailTapStart
+                  vmGateMs:(double)vmGateMs {
+    UIViewController *page = [self versionsPageForApp:app
+                                             tapStart:detailTapStart
+                                             vmGateMs:vmGateMs];
+    if (page) {
+        [self.navigationController pushViewController:page
+                                             animated:YES];
+    }
 }
 
 /// Retry watchdog, mirroring the manual-refresh one: the
@@ -4737,6 +4834,699 @@ static NSString *LCUpdaterBrowseShortAgo(NSDate *date) {
 }
 
 
+@end
+
+#pragma mark - Discover level-1 (source list)
+
+/// A1: All Apps first row, one row per enabled source,
+/// Add Source last; global search pushes the All Apps
+/// grid with the query. Rows reuse the old Sources
+/// footer anatomy (tile 44 / name 16 / meta 12 /
+/// chevron disc 36 / row 60).
+@implementation LCUpdaterDiscoverViewController {
+    LCUpdaterSnapshot *_snapshot;
+    NSArray<LCSourceStatus *> *_sources;
+    UIView *_pageHeader;
+    UIView *_tableHeader;
+    UISearchBar *_searchBar;
+    NSString *_signature;
+    BOOL _loadInFlight;
+    NSDate *_lastLoadCompletion;
+    BOOL _pushedSearch;
+}
+- (instancetype)init {
+    self = [super initWithStyle:UITableViewStyleGrouped];
+    if (self) {
+        _sources = @[];
+    }
+    return self;
+}
+- (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+}
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    LCUpdaterApplyPrototypeTableStyle(self.tableView);
+    self.title = LCUpdaterIsNativeEmbedded(self)
+        ? nil : LCLocalized(@"Browse");
+    self.view.backgroundColor = LCUpdaterPaperColor();
+    if (!LCUpdaterIsNativeEmbedded(self)) {
+        self.navigationItem.leftBarButtonItem =
+            LCSymbolBarItem(@"xmark", LCLocalized(@"Close"),
+                            self, @selector(close));
+        self.navigationItem.rightBarButtonItems = @[
+            LCSymbolBarItem(@"arrow.clockwise",
+                            LCLocalized(@"Refresh"), self,
+                            @selector(manualRefresh)),
+        ];
+    }
+    self.navigationItem.largeTitleDisplayMode =
+        UINavigationItemLargeTitleDisplayModeNever;
+    _pageHeader = LCUpdaterPageHeaderView(
+        nil, LCLocalized(@"Discover"),
+        [self discoverMeta]);
+    _pageHeader.translatesAutoresizingMaskIntoConstraints = NO;
+    _searchBar = [[UISearchBar alloc] init];
+    _searchBar.delegate = self;
+    _searchBar.placeholder = LCLocalized(@"Search all apps");
+    _searchBar.returnKeyType = UIReturnKeySearch;
+    LCUpdaterStyleSearchBar(_searchBar);
+    _searchBar.translatesAutoresizingMaskIntoConstraints = NO;
+    UIButton *addButton = LCUpdaterMakeGroupedPlusButton(
+        LCUpdaterBrowsePlusAccessibilityLabel());
+    addButton.menu = [self plusMenu];
+    addButton.showsMenuAsPrimaryAction = YES;
+    UIStackView *searchRow = [[UIStackView alloc]
+        initWithArrangedSubviews:@[_searchBar, addButton]];
+    searchRow.axis = UILayoutConstraintAxisHorizontal;
+    searchRow.alignment = UIStackViewAlignmentCenter;
+    searchRow.spacing = 8;
+    searchRow.translatesAutoresizingMaskIntoConstraints = NO;
+    UIView *header = [[UIView alloc] init];
+    [header addSubview:_pageHeader];
+    [header addSubview:searchRow];
+    [NSLayoutConstraint activateConstraints:@[
+        [_pageHeader.leadingAnchor
+            constraintEqualToAnchor:header.leadingAnchor],
+        [_pageHeader.trailingAnchor
+            constraintEqualToAnchor:header.trailingAnchor],
+        [_pageHeader.topAnchor
+            constraintEqualToAnchor:header.topAnchor],
+        [searchRow.leadingAnchor
+            constraintEqualToAnchor:header.leadingAnchor
+                           constant:16],
+        [searchRow.trailingAnchor
+            constraintEqualToAnchor:header.trailingAnchor
+                           constant:-16],
+        [searchRow.topAnchor
+            constraintEqualToAnchor:_pageHeader.bottomAnchor
+                           constant:8],
+        [searchRow.bottomAnchor
+            constraintEqualToAnchor:header.bottomAnchor
+                           constant:-4],
+        [_searchBar.heightAnchor
+            constraintEqualToConstant:40],
+        [addButton.widthAnchor
+            constraintEqualToConstant:kLCDensityLargeRound],
+        [addButton.heightAnchor
+            constraintEqualToConstant:kLCDensityLargeRound],
+    ]];
+    _tableHeader = header;
+    LCSizeTableHeader(self.tableView, header);
+    self.tableView.rowHeight = kLCDensityLargeRow;
+    self.tableView.estimatedRowHeight = kLCDensityLargeRow;
+    // Clear the floating capsule (44) over the last row.
+    self.tableView.contentInset =
+        UIEdgeInsetsMake(0, 0, 64, 0);
+    self.refreshControl = [[UIRefreshControl alloc] init];
+    [self.refreshControl addTarget:self
+                            action:@selector(manualRefresh)
+                  forControlEvents:UIControlEventValueChanged];
+    [[NSNotificationCenter defaultCenter]
+        addObserver:self
+           selector:@selector(snapshotArrived:)
+               name:LCUpdaterSnapshotDidRefreshNotification
+             object:nil];
+    [self applySnapshot:
+        [LCUpdaterService sharedService].latestSnapshot];
+    [self ensureContentLoaded];
+}
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    LCUpdaterSyncRootNavigationBar(self, YES, animated);
+    if (!self.tableView.tableHeaderView && _tableHeader) {
+        // Width was 0 at viewDidLoad; install now.
+        LCSizeTableHeader(self.tableView, _tableHeader);
+    }
+    _pushedSearch = NO;
+    if (_searchBar.text.length) {
+        _searchBar.text = nil;
+    }
+    [self applySnapshot:
+        [LCUpdaterService sharedService].latestSnapshot];
+    [self ensureContentLoaded];
+}
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    [_searchBar resignFirstResponder];
+    LCUpdaterSyncRootNavigationBar(self, NO, animated);
+}
+- (void)close {
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+- (NSString *)discoverMeta {
+    return [@[LCLocalized(@"Browse by source"),
+              LCLocalized(@"Add Source"),
+              LCLocalized(@"Import IPA from File")]
+        componentsJoinedByString:@" · "];
+}
+- (UIMenu *)plusMenu {
+    __weak typeof(self) weakSelf = self;
+    return [UIMenu menuWithTitle:@"" children:@[
+        [UIAction actionWithTitle:LCLocalized(@"Add Source")
+                            image:[UIImage systemImageNamed:
+                                       @"folder.badge.plus"]
+                       identifier:nil
+                          handler:^(__unused UIAction *a) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                (int64_t)(0.35 * NSEC_PER_SEC)),
+                dispatch_get_main_queue(), ^{
+                LCUpdaterPresentAddSource(weakSelf);
+            });
+        }],
+        [UIAction actionWithTitle:
+                      LCLocalized(@"Download IPA from URL")
+                            image:[UIImage systemImageNamed:
+                                       @"arrow.down"]
+                       identifier:nil
+                          handler:^(__unused UIAction *a) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                (int64_t)(0.35 * NSEC_PER_SEC)),
+                dispatch_get_main_queue(), ^{
+                if (weakSelf) {
+                    LCUpdaterPresentDirectIPADownloadPrompt(
+                        weakSelf);
+                }
+            });
+        }],
+        [UIAction actionWithTitle:
+                      LCLocalized(@"Import IPA from File")
+                            image:[UIImage systemImageNamed:
+                                       @"folder"]
+                       identifier:nil
+                          handler:^(__unused UIAction *a) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                (int64_t)(0.35 * NSEC_PER_SEC)),
+                dispatch_get_main_queue(), ^{
+                if (weakSelf) {
+                    LCUpdaterPresentLocalIPAImport(weakSelf);
+                }
+            });
+        }],
+    ]];
+}
+- (void)snapshotArrived:(NSNotification *)note {
+    if ([note.object isKindOfClass:[LCUpdaterSnapshot class]]) {
+        [self applySnapshot:note.object];
+    }
+}
+- (void)applySnapshot:(LCUpdaterSnapshot *)snapshot {
+    _snapshot = snapshot;
+    NSMutableArray<LCSourceStatus *> *enabled =
+        [NSMutableArray array];
+    for (LCSourceStatus *status in
+         [(snapshot.jsonStatuses ?: @[])
+             arrayByAddingObjectsFromArray:
+                 snapshot.gitHubStatuses ?: @[]]) {
+        if (status.enabled) {
+            [enabled addObject:status];
+        }
+    }
+    _sources = [enabled sortedArrayUsingComparator:
+        ^NSComparisonResult(LCSourceStatus *a,
+                            LCSourceStatus *b) {
+        return [a.name localizedStandardCompare:b.name];
+    }];
+    NSUInteger apps = 0;
+    NSMutableString *signature = [NSMutableString string];
+    for (LCSourceStatus *status in _sources) {
+        NSUInteger count = status.apps.count ?: status.appCount;
+        apps += count;
+        [signature appendFormat:@"%@|%@|%lu|%d|%d|%@\n",
+            LCUpdaterSourceKeyForStatus(status),
+            status.name ?: @"", (unsigned long)count,
+            status.usedCache,
+            status.errorMessage.length > 0,
+            [self metaForStatus:status]];
+    }
+    NSString *kicker = _sources.count
+        ? [NSString stringWithFormat:@"%@ · %@",
+              LCLocalizedFormat(@"%lu apps",
+                                (unsigned long)apps),
+              LCLocalizedFormat(@"%lu sources",
+                                (unsigned long)_sources.count)]
+        : nil;
+    LCUpdaterUpdatePageHeader(_pageHeader, kicker,
+        LCLocalized(@"Discover"), [self discoverMeta]);
+    if ([signature isEqualToString:_signature]) {
+        return;
+    }
+    _signature = [signature copy];
+    [self.tableView reloadData];
+}
+- (NSString *)metaForStatus:(LCSourceStatus *)status {
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    if (status.usedCache) {
+        [parts addObject:LCLocalized(@"Using Cache")];
+    } else if (status.errorMessage.length) {
+        [parts addObject:LCLocalized(@"Failed to Load")];
+    }
+    [parts addObject:LCLocalizedFormat(@"%lu apps",
+        (unsigned long)(status.apps.count ?: status.appCount))];
+    NSString *ago = LCUpdaterBrowseShortAgo(status.lastSuccessAt);
+    if (ago.length) {
+        [parts addObject:ago];
+    }
+    return [parts componentsJoinedByString:@" · "];
+}
+- (NSUInteger)allAppsCount {
+    NSUInteger apps = 0;
+    for (LCSourceStatus *status in _sources) {
+        apps += status.apps.count ?: status.appCount;
+    }
+    return apps;
+}
+- (void)ensureContentLoaded {
+    if (_loadInFlight) { return; }
+    NSUInteger savedCount =
+        [[LCUpdaterService sharedService] jsonSourceURLs].count +
+        [[LCUpdaterService sharedService] gitHubRepos].count;
+    NSUInteger statusCount = _snapshot
+        ? _snapshot.jsonStatuses.count +
+              _snapshot.gitHubStatuses.count
+        : 0;
+    if (_snapshot && statusCount >= savedCount) {
+        return;
+    }
+    if (_lastLoadCompletion &&
+        [[NSDate date] timeIntervalSinceDate:
+            _lastLoadCompletion] < 60) {
+        return;
+    }
+    _loadInFlight = YES;
+    __weak typeof(self) weakSelf = self;
+    [[LCUpdaterService sharedService]
+        loadCachedSnapshotWithCompletion:
+            ^(LCUpdaterSnapshot *cached) {
+        if (cached && (cached.jsonStatuses.count +
+                       cached.gitHubStatuses.count) > 0) {
+            [weakSelf applySnapshot:cached];
+        }
+        [[LCUpdaterService sharedService]
+            refreshAllIfNeededWithCompletion:
+                ^(LCUpdaterSnapshot *snapshot) {
+            LCUpdaterDiscoverViewController *controller =
+                weakSelf;
+            if (controller) {
+                controller->_loadInFlight = NO;
+                controller->_lastLoadCompletion = [NSDate date];
+            }
+            [controller applySnapshot:snapshot];
+        }];
+    }];
+}
+- (void)manageTapped {
+    LCUpdaterLightHaptic();
+    LCUpdaterOpenSourceManagement(
+        LCUpdaterPluginContainer(self));
+}
+- (void)manualRefresh {
+    __weak typeof(self) weakSelf = self;
+    [[LCUpdaterService sharedService]
+        refreshAllSettledWithCompletion:
+            ^(LCUpdaterSnapshot *snapshot) {
+        LCUpdaterDiscoverViewController *controller = weakSelf;
+        [controller.refreshControl endRefreshing];
+        [[LCUpdaterUI sharedUI]
+            updateBadgeWithSnapshot:snapshot];
+        [controller applySnapshot:snapshot];
+        LCUpdaterShowRefreshResultToast(controller, snapshot);
+    }];
+}
+#pragma mark Discover table
+- (NSInteger)numberOfSectionsInTableView:
+    (UITableView *)tableView {
+    return 2;
+}
+- (NSInteger)tableView:(UITableView *)tableView
+ numberOfRowsInSection:(NSInteger)section {
+    // Section 0: All Apps. Section 1: sources + Add.
+    return section == 0 ? 1 : (NSInteger)_sources.count + 1;
+}
+- (UIView *)tableView:(UITableView *)tableView
+    viewForHeaderInSection:(NSInteger)section {
+    if (section == 0) {
+        return nil;
+    }
+    UIView *header = [[UIView alloc] init];
+    header.backgroundColor = LCUpdaterPaperColor();
+    UILabel *label = [[UILabel alloc] init];
+    label.text = LCLocalized(@"Sources");
+    label.font = [UIFont systemFontOfSize:16
+                                   weight:UIFontWeightBold];
+    label.textColor = LCUpdaterInkColor();
+    label.accessibilityTraits = UIAccessibilityTraitHeader;
+    label.translatesAutoresizingMaskIntoConstraints = NO;
+    UIButton *manage =
+        [LCUpdaterExpandedHitButton buttonWithType:UIButtonTypeCustom];
+    [manage setTitle:LCLocalized(@"Manage")
+            forState:UIControlStateNormal];
+    [manage setTitleColor:LCUpdaterSecondaryTextColor()
+                 forState:UIControlStateNormal];
+    manage.titleLabel.font =
+        [UIFont systemFontOfSize:12 weight:UIFontWeightRegular];
+    [manage addTarget:self
+               action:@selector(manageTapped)
+     forControlEvents:UIControlEventTouchUpInside];
+    manage.translatesAutoresizingMaskIntoConstraints = NO;
+    [header addSubview:label];
+    [header addSubview:manage];
+    [NSLayoutConstraint activateConstraints:@[
+        [label.leadingAnchor
+            constraintEqualToAnchor:header.leadingAnchor
+                           constant:16],
+        [label.topAnchor
+            constraintEqualToAnchor:header.topAnchor
+                           constant:16],
+        [label.bottomAnchor
+            constraintEqualToAnchor:header.bottomAnchor
+                           constant:-4],
+        [manage.trailingAnchor
+            constraintEqualToAnchor:header.trailingAnchor
+                           constant:-16],
+        [manage.centerYAnchor
+            constraintEqualToAnchor:label.centerYAnchor],
+    ]];
+    return header;
+}
+- (CGFloat)tableView:(UITableView *)tableView
+    heightForHeaderInSection:(NSInteger)section {
+    return section == 0 ? CGFLOAT_MIN : 40;
+}
+- (CGFloat)tableView:(UITableView *)tableView
+    heightForFooterInSection:(NSInteger)section {
+    return CGFLOAT_MIN;
+}
+- (void)configureRowCell:(UITableViewCell *)cell
+                    name:(NSString *)name
+                    meta:(NSString *)meta
+                 iconURL:(NSURL *)iconURL
+                  symbol:(NSString *)symbol
+                 initial:(NSString *)initial
+                  accent:(BOOL)accent
+                   error:(BOOL)error {
+    cell.backgroundColor = LCUpdaterPaperColor();
+    cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    for (UIView *subview in [cell.contentView.subviews copy]) {
+        [subview removeFromSuperview];
+    }
+    UIImageView *icon = LCMakeAppIconView();
+    icon.layer.cornerRadius = 12;
+    icon.backgroundColor = accent
+        ? LCUpdaterAccentFillColor()
+        : LCUpdaterTileBlueColor();
+    icon.translatesAutoresizingMaskIntoConstraints = NO;
+    UILabel *glyph = [[UILabel alloc] init];
+    glyph.textAlignment = NSTextAlignmentCenter;
+    glyph.translatesAutoresizingMaskIntoConstraints = NO;
+    if (symbol.length) {
+        UIImageView *symbolView = [[UIImageView alloc]
+            initWithImage:[UIImage systemImageNamed:symbol
+                withConfiguration:[UIImageSymbolConfiguration
+                    configurationWithPointSize:17
+                                        weight:
+                        UIImageSymbolWeightSemibold]]];
+        symbolView.tintColor = accent
+            ? LCUpdaterAccentColor() : [UIColor whiteColor];
+        symbolView.contentMode = UIViewContentModeCenter;
+        symbolView.translatesAutoresizingMaskIntoConstraints = NO;
+        [cell.contentView addSubview:icon];
+        [cell.contentView addSubview:symbolView];
+        [NSLayoutConstraint activateConstraints:@[
+            [symbolView.centerXAnchor
+                constraintEqualToAnchor:icon.centerXAnchor],
+            [symbolView.centerYAnchor
+                constraintEqualToAnchor:icon.centerYAnchor],
+        ]];
+    } else {
+        glyph.text = initial;
+        glyph.font = [UIFont systemFontOfSize:17
+                                       weight:UIFontWeightHeavy];
+        glyph.textColor = accent
+            ? LCUpdaterAccentColor() : [UIColor whiteColor];
+        [cell.contentView addSubview:icon];
+        [cell.contentView addSubview:glyph];
+        [NSLayoutConstraint activateConstraints:@[
+            [glyph.centerXAnchor
+                constraintEqualToAnchor:icon.centerXAnchor],
+            [glyph.centerYAnchor
+                constraintEqualToAnchor:icon.centerYAnchor],
+        ]];
+    }
+    if (iconURL) {
+        __weak UIImageView *weakIcon = icon;
+        __weak UIView *weakGlyph = glyph;
+        [[LCUpdaterIconLoader sharedLoader]
+            loadIconURL:iconURL
+             completion:^(UIImage *image) {
+            if (weakIcon && image) {
+                weakGlyph.hidden = YES;
+                LCApplyIcon(weakIcon, image);
+            }
+        }];
+    }
+    UILabel *nameLabel = [[UILabel alloc] init];
+    nameLabel.text = name;
+    nameLabel.font = LCScaledFont(kLCDensityLargeName,
+                                  UIFontWeightSemibold);
+    nameLabel.textColor = LCUpdaterInkColor();
+    nameLabel.numberOfLines = 1;
+    nameLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    nameLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    UILabel *metaLabel = [[UILabel alloc] init];
+    metaLabel.text = meta;
+    metaLabel.font = LCScaledFont(12, UIFontWeightRegular);
+    metaLabel.textColor = error
+        ? LCUpdaterTileOrangeColor()
+        : LCUpdaterSecondaryTextColor();
+    metaLabel.numberOfLines = 1;
+    metaLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    metaLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    UIStackView *text = [[UIStackView alloc]
+        initWithArrangedSubviews:@[nameLabel, metaLabel]];
+    text.axis = UILayoutConstraintAxisVertical;
+    text.alignment = UIStackViewAlignmentLeading;
+    text.spacing = 4;
+    text.translatesAutoresizingMaskIntoConstraints = NO;
+    text.userInteractionEnabled = NO;
+    UIView *chevronDisc = [[UIView alloc] init];
+    chevronDisc.backgroundColor = LCUpdaterNeutralFillColor();
+    chevronDisc.layer.cornerRadius = kLCDensityLargeRound / 2;
+    chevronDisc.layer.cornerCurve = kCACornerCurveContinuous;
+    chevronDisc.translatesAutoresizingMaskIntoConstraints = NO;
+    chevronDisc.userInteractionEnabled = NO;
+    UIImageView *chevron = [[UIImageView alloc]
+        initWithImage:[UIImage systemImageNamed:@"chevron.right"
+            withConfiguration:[UIImageSymbolConfiguration
+                configurationWithPointSize:13
+                                    weight:
+                    UIImageSymbolWeightSemibold]]];
+    chevron.tintColor = LCUpdaterSecondaryTextColor();
+    chevron.contentMode = UIViewContentModeCenter;
+    chevron.translatesAutoresizingMaskIntoConstraints = NO;
+    [chevronDisc addSubview:chevron];
+    [cell.contentView addSubview:text];
+    [cell.contentView addSubview:chevronDisc];
+    [NSLayoutConstraint activateConstraints:@[
+        [icon.leadingAnchor
+            constraintEqualToAnchor:cell.contentView.leadingAnchor
+                           constant:16],
+        [icon.centerYAnchor
+            constraintEqualToAnchor:cell.contentView.centerYAnchor],
+        [icon.widthAnchor
+            constraintEqualToConstant:kLCDensityLargeIcon],
+        [icon.heightAnchor
+            constraintEqualToConstant:kLCDensityLargeIcon],
+        [text.leadingAnchor
+            constraintEqualToAnchor:icon.trailingAnchor
+                           constant:12],
+        [text.centerYAnchor
+            constraintEqualToAnchor:cell.contentView.centerYAnchor],
+        [text.trailingAnchor
+            constraintLessThanOrEqualToAnchor:
+                chevronDisc.leadingAnchor constant:-8],
+        [chevronDisc.trailingAnchor
+            constraintEqualToAnchor:cell.contentView.trailingAnchor
+                           constant:-16],
+        [chevronDisc.centerYAnchor
+            constraintEqualToAnchor:cell.contentView.centerYAnchor],
+        [chevronDisc.widthAnchor
+            constraintEqualToConstant:kLCDensityLargeRound],
+        [chevronDisc.heightAnchor
+            constraintEqualToConstant:kLCDensityLargeRound],
+        [chevron.centerXAnchor
+            constraintEqualToAnchor:chevronDisc.centerXAnchor],
+        [chevron.centerYAnchor
+            constraintEqualToAnchor:chevronDisc.centerYAnchor],
+    ]];
+    cell.accessibilityLabel =
+        [NSString stringWithFormat:@"%@, %@", name, meta ?: @""];
+    cell.accessibilityTraits = UIAccessibilityTraitButton;
+}
+- (UITableViewCell *)tableView:(UITableView *)tableView
+         cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    UITableViewCell *cell = [tableView
+        dequeueReusableCellWithIdentifier:@"discoverRow"];
+    if (!cell) {
+        cell = [[UITableViewCell alloc]
+            initWithStyle:UITableViewCellStyleDefault
+          reuseIdentifier:@"discoverRow"];
+    }
+    if (indexPath.section == 0) {
+        [self configureRowCell:cell
+                          name:LCLocalized(@"All Apps")
+                          meta:[NSString stringWithFormat:
+                              @"%@ · %@",
+                              LCLocalizedFormat(@"%lu apps",
+                                  (unsigned long)
+                                      [self allAppsCount]),
+                              LCLocalized(@"all sources")]
+                       iconURL:nil
+                        symbol:@"square.grid.2x2"
+                       initial:nil
+                        accent:YES
+                         error:NO];
+        return cell;
+    }
+    if (indexPath.row >= (NSInteger)_sources.count) {
+        [self configureRowCell:cell
+                          name:LCLocalized(@"Add Source")
+                          meta:LCLocalized(@"URL / GitHub")
+                       iconURL:nil
+                        symbol:@"plus"
+                       initial:nil
+                        accent:YES
+                         error:NO];
+        return cell;
+    }
+    LCSourceStatus *status = _sources[(NSUInteger)indexPath.row];
+    NSString *name = status.name.length
+        ? status.name : LCLocalized(@"Source");
+    NSString *initial = @"?";
+    if (name.length) {
+        NSRange first =
+            [name rangeOfComposedCharacterSequenceAtIndex:0];
+        initial = [[name substringWithRange:first] uppercaseString];
+    }
+    [self configureRowCell:cell
+                      name:name
+                      meta:[self metaForStatus:status]
+                   iconURL:status.iconURL
+                    symbol:nil
+                   initial:initial
+                    accent:status.isGitHub
+                     error:status.errorMessage.length > 0 ||
+                           status.usedCache];
+    return cell;
+}
+- (void)pushBrowseScopedKey:(NSString *)key
+                       name:(NSString *)name
+                      query:(NSString *)query {
+    LCUpdaterBrowseViewController *page =
+        [[LCUpdaterBrowseViewController alloc] init];
+    page.scoped = YES;
+    page.scopedSourceKey = key;
+    page.scopedSourceName = name;
+    page.initialSearchQuery = query;
+    [self.navigationController pushViewController:page
+                                         animated:YES];
+}
+- (void)tableView:(UITableView *)tableView
+    didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    LCUpdaterLightHaptic();
+    if (indexPath.section == 0) {
+        [self pushBrowseScopedKey:nil name:nil query:nil];
+        return;
+    }
+    if (indexPath.row >= (NSInteger)_sources.count) {
+        LCUpdaterPresentAddSource(self);
+        return;
+    }
+    LCSourceStatus *status = _sources[(NSUInteger)indexPath.row];
+    NSString *key = LCUpdaterSourceKeyForStatus(status);
+    // Single-app source: straight to detail, no empty
+    // level-2 grid in between (Hui 2026-12-31).
+    if (status.apps.count == 1) {
+        LCUpdaterBrowseViewController *scope =
+            [[LCUpdaterBrowseViewController alloc] init];
+        scope.scoped = YES;
+        scope.scopedSourceKey = key;
+        scope.scopedSourceName = status.name;
+        (void)scope.view;
+        UIViewController *page =
+            [scope versionsPageForApp:status.apps.firstObject];
+        if (page) {
+            [self.navigationController
+                pushViewController:page animated:YES];
+            return;
+        }
+        // Match index pending: fall through to the grid,
+        // whose cells resolve when the index lands.
+    }
+    [self pushBrowseScopedKey:key name:status.name query:nil];
+}
+- (BOOL)tableView:(UITableView *)tableView
+    shouldShowMenuForRowAtIndexPath:(NSIndexPath *)indexPath {
+    return indexPath.section == 1 &&
+        indexPath.row < (NSInteger)_sources.count;
+}
+- (UIContextMenuConfiguration *)tableView:(UITableView *)tableView
+    contextMenuConfigurationForRowAtIndexPath:
+        (NSIndexPath *)indexPath
+                                        point:(CGPoint)point {
+    if (indexPath.section != 1 ||
+        indexPath.row >= (NSInteger)_sources.count) {
+        return nil;
+    }
+    LCSourceStatus *status = _sources[(NSUInteger)indexPath.row];
+    __weak typeof(self) weakSelf = self;
+    return [UIContextMenuConfiguration
+        configurationWithIdentifier:nil
+                    previewProvider:nil
+                     actionProvider:
+        ^UIMenu *(__unused NSArray<UIMenuElement *> *suggested) {
+        return [UIMenu menuWithTitle:@"" children:@[
+            [UIAction actionWithTitle:LCLocalized(@"Manage")
+                                image:[UIImage systemImageNamed:
+                                           @"gearshape"]
+                           identifier:nil
+                              handler:
+                ^(__unused UIAction *a) {
+                LCUpdaterOpenSourceManagement(
+                    LCUpdaterPluginContainer(weakSelf));
+            }],
+            [UIAction actionWithTitle:
+                          LCLocalized(@"Source Details")
+                                image:[UIImage systemImageNamed:
+                                           @"info.circle"]
+                           identifier:nil
+                              handler:
+                ^(__unused UIAction *a) {
+                LCUpdaterOpenSourceDetail(
+                    LCUpdaterPluginContainer(weakSelf), status);
+            }],
+        ]];
+    }];
+}
+#pragma mark Discover global search
+- (void)searchBar:(UISearchBar *)searchBar
+    textDidChange:(NSString *)searchText {
+    NSString *query = [searchText
+        stringByTrimmingCharactersInSet:
+            [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (!query.length || _pushedSearch) {
+        return;
+    }
+    // First character hands off to the All Apps grid,
+    // which keeps the query + keyboard (global search
+    // straight to apps, prototype A1).
+    _pushedSearch = YES;
+    [self pushBrowseScopedKey:nil name:nil query:searchText];
+}
+- (void)searchBarSearchButtonClicked:(UISearchBar *)searchBar {
+    [searchBar resignFirstResponder];
+}
 @end
 
 #pragma mark - Link GitHub repo

@@ -951,6 +951,29 @@ LCGitHubRepo * _Nullable LCUpdaterRepoForStatus(LCSourceStatus * _Nullable statu
     UITableViewDataSourcePrefetching,
     UICollectionViewDataSource, UICollectionViewDelegateFlowLayout,
     UICollectionViewDataSourcePrefetching>
+/// Discover level-2 scope (Hui 2026-12-31 A): pushed
+/// from the Discover source list. scopedSourceKey nil
+/// = All Apps global grid; non-nil = that source only.
+/// Unscoped (legacy root) keeps the old chrome.
+@property (nonatomic) BOOL scoped;
+@property (nonatomic, copy, nullable) NSString *scopedSourceKey;
+@property (nonatomic, copy, nullable) NSString *scopedSourceName;
+/// Global-search hand-off: prefilled query, search
+/// field focused on first appearance.
+@property (nonatomic, copy, nullable) NSString *initialSearchQuery;
+/// Detail page for an app in this page's scope (nil
+/// while the match index is pending on large lists).
+/// Lets Discover push a single-app source straight to
+/// detail without showing the level-2 grid.
+- (UIViewController * _Nullable)versionsPageForApp:
+    (LCSourceApp * _Nonnull)app;
+@end
+
+/// Discover level-1 (Hui 2026-12-31 A): All Apps row +
+/// enabled-source rows + Add Source, global search on
+/// top; tapping a row pushes the scoped Browse page.
+@interface LCUpdaterDiscoverViewController : UITableViewController
+    <UISearchBarDelegate>
 @end
 
 @interface LCUpdaterDockButton : UIButton
