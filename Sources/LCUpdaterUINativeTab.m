@@ -1797,6 +1797,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
         NSStringFromCGRect(_pageSwitcher.frame),
         recognized];
     BOOL changed = NO;
+    CGFloat deltaSum = 0;
     for (NSUInteger i = 0; i < count; i++) {
         CGFloat desired = 26 + 48 * (CGFloat)i;
         CGFloat delta = 1.5; // measured group shift fallback
@@ -1831,23 +1832,54 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
                 NSStringFromCGRect(segInCapsule), center,
                 desired];
         }
-        UIOffset cur = [_pageSwitcher
-            contentPositionAdjustmentForSegmentAtIndex:
-                (NSInteger)i
-                                            barMetrics:
-                                                UIBarMetricsDefault];
-        // Unrecognized hierarchy: apply the measured
-        // fallback once, never accumulate it per sync.
-        if (!recognized && fabs(cur.horizontal) > 0.25) {
-            delta = 0;
-        }
-        if (fabs(delta) > 0.25 && fabs(delta) < 6) {
-            [_pageSwitcher
-                setContentPositionAdjustment:
-                    UIOffsetMake(cur.horizontal - delta, 0)
-                      forSegmentAtIndex:(NSInteger)i
-                             barMetrics:UIBarMetricsDefault];
-            changed = YES;
+        // contentPositionAdjustment left the public
+        // UISegmentedControl interface in the current
+        // SDK (CI 1242); call it dynamically where the
+        // runtime still has it, else shift the whole
+        // switcher by the average delta (transform on
+        // the switcher only -- pill/badges are capsule
+        // siblings and stay on prototype coords).
+        SEL getSel = NSSelectorFromString(
+            @"contentPositionAdjustmentForSegmentAtIndex:"
+            @"barMetrics:");
+        SEL setSel = NSSelectorFromString(
+            @"setContentPositionAdjustment:"
+            @"forSegmentAtIndex:barMetrics:");
+        if ([_pageSwitcher respondsToSelector:getSel] &&
+            [_pageSwitcher respondsToSelector:setSel]) {
+            UIOffset cur = ((UIOffset (*)(id, SEL, NSInteger,
+                                          UIBarMetrics))
+                                objc_msgSend)(
+                _pageSwitcher, getSel, (NSInteger)i,
+                UIBarMetricsDefault);
+            // Unrecognized hierarchy: apply the measured
+            // fallback once, never accumulate per sync.
+            if (!recognized &&
+                fabs(cur.horizontal) > 0.25) {
+                delta = 0;
+            }
+            if (fabs(delta) > 0.25 && fabs(delta) < 6) {
+                ((void (*)(id, SEL, UIOffset, NSInteger,
+                           UIBarMetrics))objc_msgSend)(
+                    _pageSwitcher, setSel,
+                    UIOffsetMake(cur.horizontal - delta, 0),
+                    (NSInteger)i, UIBarMetricsDefault);
+                changed = YES;
+            }
+        } else {
+            deltaSum += delta;
+            if (i == count - 1) {
+                CGFloat avg = deltaSum / (CGFloat)count;
+                CGFloat tx =
+                    _pageSwitcher.transform.tx;
+                if (fabs(avg) > 0.25 && fabs(avg) < 6 &&
+                    (recognized || fabs(tx) < 0.25)) {
+                    _pageSwitcher.transform =
+                        CGAffineTransformMakeTranslation(
+                            tx - avg, 0);
+                    changed = YES;
+                }
+            }
         }
     }
     if (changed) {
