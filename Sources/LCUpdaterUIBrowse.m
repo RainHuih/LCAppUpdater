@@ -5036,6 +5036,15 @@ static NSString *LCUpdaterBrowseShortAgo(NSDate *date) {
 - (void)close {
     [self dismissViewControllerAnimated:YES completion:nil];
 }
+// Scroll-hide the floating capsule like the other root
+// pages (Installed/Browse/Tweaks/Settings all forward
+// here; this level-1 page never did, so the capsule
+// stayed put on scroll -- Hui 2026-12-31).
+- (void)scrollViewDidScroll:(UIScrollView *)scrollView {
+    if (scrollView == self.tableView) {
+        LCUpdaterTabCapsuleScrollViewDidScroll(scrollView);
+    }
+}
 - (NSString *)discoverMeta {
     return [@[LCLocalized(@"Browse by source"),
               LCLocalized(@"Add Source"),
