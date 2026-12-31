@@ -3003,7 +3003,11 @@ typedef struct {
                     [rows addObject:path];
                 }
             }
-            if (rows.count) {
+            if (rows.count &&
+                ![controller tableCountsMatchCachedCounts]) {
+                [controller scheduleCoalescedReloadData:YES
+                                                 header:NO];
+            } else if (rows.count) {
                 [UIView performWithoutAnimation:^{
                     [controller.tableView
                         reloadRowsAtIndexPaths:rows
@@ -4299,15 +4303,23 @@ typedef struct {
             }
             controller->_collapsedVersionIndexes = [result copy];
             if (pinsBeyondHead && !controller->_showAllVersions) {
-                // Schedule even while covered: the coalesced
-                // flush gates on appeared/visible-top and the
-                // pending flag survives until return, whose
-                // gate then rebuilds. Gating the schedule on
-                // _viewAppeared dropped the reload entirely,
-                // leaving pinned rows missing until an
-                // unrelated reload.
-                [controller scheduleCoalescedReloadData:YES
-                                                 header:NO];
+                // Publish synchronously in this main-queue
+                // turn: live count moved 3->4 while UIKit
+                // caches 3, and any reloadRows/layout in
+                // the async window crashed with invalid
+                // update (Hui 2026-12-31). Covered pages
+                // keep the pending flag for return.
+                if (controller.isViewLoaded &&
+                    controller->_viewAppeared &&
+                    controller.view.window) {
+                    [UIView performWithoutAnimation:^{
+                        [controller.tableView reloadData];
+                        [controller.tableView layoutIfNeeded];
+                    }];
+                } else {
+                    [controller scheduleCoalescedReloadData:YES
+                                                     header:NO];
+                }
             }
         });
     });
