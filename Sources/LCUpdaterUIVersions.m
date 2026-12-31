@@ -466,6 +466,8 @@ static BOOL LCNotesExceedsLines(NSString *text,
     self.translateHandler = nil;
     self.notesBox.hidden = YES;
     [self.notesBox clear];
+    self.notesBox.alpha = 1.0;
+    self.notesLabel.alpha = 1.0;
     [self setTranslateTitle:nil];
     [self setNotesExpanded:NO hasMore:NO];
     self.actionButton.transform = CGAffineTransformIdentity;
@@ -587,6 +589,8 @@ static BOOL LCNotesExceedsLines(NSString *text,
     self.notesLabel.text = nil;
     self.notesBox.hidden = YES;
     [self.notesBox clear];
+    self.notesBox.alpha = 1.0;
+    self.notesLabel.alpha = 1.0;
     self.expandButton.hidden = YES;
     self.translateButton.hidden = YES;
 }
@@ -5934,6 +5938,92 @@ typedef struct {
 /// Translation-driven reloads pass animated:NO
 /// (AnimationNone); only a manual expand/collapse or manual
 /// translation toggle animates, and only while stable.
+- (void)reloadVersionRows:(NSArray<NSNumber *> *)indexes {
+    // Switch-expand must be ONE reload: two sequential
+    // animated calls made the second hit the
+    // _rowAnimationInFlight gate and escalate to a full
+    // reloadData (ghost/overlap frames, Hui video).
+    NSMutableArray<NSIndexPath *> *paths =
+        [NSMutableArray array];
+    NSInteger section = [self versionsSectionIndex];
+    for (NSNumber *boxed in indexes) {
+        NSInteger row = boxed.integerValue;
+        if ([self versionsCollapsed]) {
+            row = (NSInteger)[[self collapsedVersionIndexes]
+                indexOfObject:boxed];
+        }
+        if (row != NSNotFound && row >= 0 && section >= 0) {
+            [paths addObject:[NSIndexPath
+                indexPathForRow:row inSection:section]];
+        }
+        if (boxed.integerValue == 0) {
+            [paths addObject:[NSIndexPath
+                indexPathForRow:0 inSection:0]];
+        }
+    }
+    if (!paths.count ||
+        ![self tableCountsMatchCachedCounts] ||
+        ![self coalescedReloadCanRunAllowingTracking:YES]) {
+        [self scheduleCoalescedReloadData:YES header:NO];
+        return;
+    }
+    _rowAnimationInFlight = YES;
+    __weak typeof(self) weakSelf = self;
+    [CATransaction begin];
+    [CATransaction setCompletionBlock:^{
+        LCUpdaterVersionsViewController *controller = weakSelf;
+        if (!controller) {
+            return;
+        }
+        controller->_rowAnimationInFlight = NO;
+        if (controller->_pendingReloadData ||
+            controller->_pendingHeaderRebuild ||
+            controller->_pendingSnapshot ||
+            controller->_pendingRowReloads.count) {
+            [controller scheduleCoalescedReloadData:NO
+                                             header:NO];
+        }
+    }];
+    [UIView performWithoutAnimation:^{
+        [self.tableView reloadRowsAtIndexPaths:paths
+                              withRowAnimation:
+                                  UITableViewRowAnimationNone];
+        [self.tableView layoutIfNeeded];
+    }];
+    for (NSIndexPath *path in paths) {
+        UITableViewCell *cell =
+            [self.tableView cellForRowAtIndexPath:path];
+        cell.contentView.clipsToBounds = YES;
+        UIView *fade = nil;
+        if ([cell isKindOfClass:
+                [LCUpdaterVersionCell class]]) {
+            LCUpdaterVersionCell *versionCell =
+                (LCUpdaterVersionCell *)cell;
+            fade = versionCell.notesBox.hidden
+                ? (UIView *)versionCell.notesLabel
+                : (UIView *)versionCell.notesBox;
+        } else if ([cell isKindOfClass:
+                       [LCUpdaterWhatsNewCell class]]) {
+            LCUpdaterWhatsNewCell *whatsCell =
+                (LCUpdaterWhatsNewCell *)cell;
+            fade = whatsCell.notesBox.hidden
+                ? (UIView *)whatsCell.notesLabel
+                : (UIView *)whatsCell.notesBox;
+        }
+        if (fade && !fade.hidden) {
+            fade.alpha = 0;
+            [UIView animateWithDuration:0.15
+                                  delay:0
+                                options:
+                UIViewAnimationOptionCurveEaseOut |
+                UIViewAnimationOptionBeginFromCurrentState
+                             animations:^{
+                fade.alpha = 1;
+            } completion:nil];
+        }
+    }
+    [CATransaction commit];
+}
 - (void)reloadVersionRow:(NSInteger)versionIndex
                 animated:(BOOL)animated {
     if (!self.isViewLoaded) {
@@ -6298,11 +6388,12 @@ typedef struct {
                  @"heightBefore=%.1f",
                  (long)section, (long)versionIndex,
                  wasExpanded, !wasExpanded, heightBefore);
-    [self reloadVersionRow:versionIndex animated:YES];
     if (previouslyExpanded &&
         previouslyExpanded.integerValue != versionIndex) {
-        [self reloadVersionRow:previouslyExpanded.integerValue
-                      animated:YES];
+        [self reloadVersionRows:@[@(versionIndex),
+                                  previouslyExpanded]];
+    } else {
+        [self reloadVersionRow:versionIndex animated:YES];
     }
     if (section >= 0 && self.isViewLoaded) {
         NSInteger displayRow = versionIndex;
