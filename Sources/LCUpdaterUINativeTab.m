@@ -1859,21 +1859,34 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
                 }
                 [stack addObjectsFromArray:v.subviews];
             }
+            // Convert via superview + frame/center, never
+            // bounds: the private segment/icon views carry
+            // a non-zero bounds origin, so convertRect:
+            // bounds double-counted it (Hui log 2026-12-31:
+            // seg x=2/51/100/149 correct, but centers
+            // 50/99/148/197, delta 24-27 > cap, no
+            // calibration ever applied).
             CGRect segInCapsule = [_tabCapsuleView
-                convertRect:segment.bounds fromView:segment];
+                convertRect:segment.frame
+                   fromView:segment.superview];
             CGFloat center = CGRectGetMidX(segInCapsule);
-            if (icon) {
-                CGRect iconInCapsule = [_tabCapsuleView
-                    convertRect:icon.bounds fromView:icon];
-                center = CGRectGetMidX(iconInCapsule);
+            if (icon && icon.superview) {
+                center = [_tabCapsuleView
+                    convertPoint:icon.center
+                        fromView:icon.superview].x;
             }
             delta = center - desired;
             [report appendFormat:
                 @" [%lu seg=%@ center=%.2f desired=%.0f "
-                @"delta=%.2f icon=%d]",
+                @"delta=%.2f icon=%d iconFrame=%@ "
+                @"iconBounds=%@]",
                 (unsigned long)i,
                 NSStringFromCGRect(segInCapsule), center,
-                desired, delta, icon != nil];
+                desired, delta, icon != nil,
+                icon ? NSStringFromCGRect(icon.frame)
+                     : @"nil",
+                icon ? NSStringFromCGRect(icon.bounds)
+                     : @"nil"];
         } else {
             [report appendFormat:
                 @" [%lu center=unknown desired=%.0f "
