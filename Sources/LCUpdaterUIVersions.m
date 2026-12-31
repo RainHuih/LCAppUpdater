@@ -3,6 +3,131 @@
 
 #import "LCUpdaterUIInternal.h"
 
+/// Full-text secondary page (Hui 2026-12-31 scheme B):
+/// What's New / version notes / About push here; detail
+/// keeps 3-line preview + More only. Title 28 left16,
+/// body 13 left16 right16, Translate/Show Original.
+@interface LCUpdaterNotesPageViewController : UIViewController
+@property (nonatomic, copy) NSString *pageTitle;
+@property (nonatomic, copy) NSString *originalText;
+@property (nonatomic, copy) NSString *translatedText;
+@end
+@implementation LCUpdaterNotesPageViewController {
+    UITextView *_textView;
+    UIButton *_translateButton;
+    BOOL _showingTranslation;
+    BOOL _translating;
+}
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = LCUpdaterPaperColor();
+    self.navigationItem.title = @"";
+    UIScrollView *scroll = [[UIScrollView alloc] init];
+    scroll.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:scroll];
+    UILabel *title = [[UILabel alloc] init];
+    title.text = self.pageTitle;
+    title.font = LCScaledFont(28, UIFontWeightBold);
+    title.textColor = LCUpdaterInkColor();
+    title.numberOfLines = 0;
+    title.translatesAutoresizingMaskIntoConstraints = NO;
+    [scroll addSubview:title];
+    _translateButton =
+        [UIButton buttonWithType:UIButtonTypeSystem];
+    _translateButton.translatesAutoresizingMaskIntoConstraints = NO;
+    _translateButton.contentHorizontalAlignment =
+        UIControlContentHorizontalAlignmentLeading;
+    [_translateButton setTitleColor:LCUpdaterAccentColor()
+                           forState:UIControlStateNormal];
+    _translateButton.titleLabel.font =
+        LCScaledFont(13, UIFontWeightSemibold);
+    [_translateButton addTarget:self
+                         action:@selector(toggleTranslation)
+               forControlEvents:UIControlEventTouchUpInside];
+    [scroll addSubview:_translateButton];
+    _textView = [[UITextView alloc] init];
+    _textView.editable = NO;
+    _textView.selectable = YES;
+    _textView.scrollEnabled = NO;
+    _textView.backgroundColor = [UIColor clearColor];
+    _textView.textContainerInset = UIEdgeInsetsZero;
+    _textView.textContainer.lineFragmentPadding = 0;
+    _textView.translatesAutoresizingMaskIntoConstraints = NO;
+    [scroll addSubview:_textView];
+    UILayoutGuide *guide = self.view.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [scroll.leadingAnchor constraintEqualToAnchor:guide.leadingAnchor],
+        [scroll.trailingAnchor constraintEqualToAnchor:guide.trailingAnchor],
+        [scroll.topAnchor constraintEqualToAnchor:guide.topAnchor],
+        [scroll.bottomAnchor constraintEqualToAnchor:guide.bottomAnchor],
+        [title.leadingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.leadingAnchor constant:16],
+        [title.trailingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.trailingAnchor constant:-16],
+        [title.topAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.topAnchor constant:16],
+        [title.widthAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.widthAnchor constant:-32],
+        [_translateButton.leadingAnchor constraintEqualToAnchor:title.leadingAnchor],
+        [_translateButton.topAnchor constraintEqualToAnchor:title.bottomAnchor constant:8],
+        [_textView.leadingAnchor constraintEqualToAnchor:title.leadingAnchor],
+        [_textView.trailingAnchor constraintEqualToAnchor:title.trailingAnchor],
+        [_textView.topAnchor constraintEqualToAnchor:_translateButton.bottomAnchor constant:8],
+        [_textView.bottomAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.bottomAnchor constant:-32],
+    ]];
+    _showingTranslation = self.translatedText.length > 0;
+    [self render];
+}
+- (void)render {
+    NSString *text = _showingTranslation &&
+            self.translatedText.length
+        ? self.translatedText : self.originalText;
+    NSAttributedString *attributed =
+        LCNotesAttributedString(text);
+    if (attributed.length) {
+        _textView.attributedText = attributed;
+    } else {
+        _textView.font = LCScaledFont(13, UIFontWeightRegular);
+        _textView.textColor = LCUpdaterSecondaryTextColor();
+        _textView.text = text;
+    }
+    BOOL canTranslate = LCUpdaterTranslationEnabled();
+    _translateButton.hidden = !canTranslate;
+    [_translateButton setTitle:
+        _translating ? LCLocalized(@"Translating…")
+        : _showingTranslation
+            ? LCLocalized(@"Show Original")
+            : LCLocalized(@"Translate")
+                       forState:UIControlStateNormal];
+    _translateButton.enabled = !_translating;
+}
+- (void)toggleTranslation {
+    if (_showingTranslation) {
+        _showingTranslation = NO;
+        [self render];
+        return;
+    }
+    if (self.translatedText.length) {
+        _showingTranslation = YES;
+        [self render];
+        return;
+    }
+    _translating = YES;
+    [self render];
+    __weak typeof(self) weakSelf = self;
+    LCUpdaterTranslateText(self.originalText,
+        LCUpdaterTranslationTargetLanguage(),
+        ^(NSString *result, NSString *error) {
+        LCUpdaterNotesPageViewController *page = weakSelf;
+        if (!page) {
+            return;
+        }
+        page->_translating = NO;
+        if (result.length) {
+            page.translatedText = result;
+            page->_showingTranslation = YES;
+        }
+        [page render];
+    });
+}
+@end
+
 /// Description collapse is by rendered lines, not
 /// characters: >500 characters that fit in 6 lines
 /// showed a Show More that changed nothing, and <=500
@@ -5264,28 +5389,22 @@ typedef struct {
         NSDictionary *presentation =
             [self notesPresentationForVersionIndex:0
                                            version:latest
-                                              full:_whatsNewExpanded
+                                              full:NO
                                              width:self.tableView
                                                  .bounds.size.width
                                                  - 32];
         LCSetLabelAttributedIfChanged(cell.notesLabel,
                                       presentation[@"attributed"]);
         cell.notesLabel.numberOfLines = 3;
-        // Scheme A: expanded text in capped scroll box.
-        cell.notesLabel.hidden = _whatsNewExpanded;
-        cell.notesBox.hidden = !_whatsNewExpanded;
-        if (_whatsNewExpanded) {
-            [cell.notesBox configureWithAttributedText:
-                presentation[@"attributed"]
-                width:self.tableView.bounds.size.width - 32];
-        }
+        cell.notesLabel.hidden = NO;
+        cell.notesBox.hidden = YES;
+        [cell.notesBox clear];
         BOOL hasMore = [presentation[@"hasMore"] boolValue];
         cell.expandButton.hidden = !hasMore;
         if (hasMore) {
             UIButtonConfiguration *config =
                 cell.expandButton.configuration;
-            config.title = _whatsNewExpanded
-                ? LCLocalized(@"Less") : LCLocalized(@"More");
+            config.title = LCLocalized(@"More");
             cell.expandButton.configuration = config;
             cell.expandButton.accessibilityLabel = config.title;
         }
@@ -5313,9 +5432,12 @@ typedef struct {
             if (!controller) {
                 return;
             }
-            controller->_whatsNewExpanded =
-                !controller->_whatsNewExpanded;
-            [controller reloadWhatsNewRowAnimated:YES];
+            [controller pushNotesPageTitle:
+                    LCLocalized(@"What's New")
+                original:controller->_versions.firstObject
+                    .localizedDescription
+                translated:[controller
+                    translatedNotesForKey:@0]];
         };
         LCSourceVersion *translateVersion = latest;
         cell.translateHandler = ^{
@@ -5768,8 +5890,7 @@ typedef struct {
     // version's notes (3 lines + More/Less + Translate),
     // one version at a time. Latest defaults collapsed:
     // What's New already shows its notes.
-    BOOL notesShown =
-        [_expandedRows containsObject:@(versionIndex)];
+    BOOL notesShown = NO; // scheme B: tap pushes notes page
     BOOL notesFull =
         [_fullNotesRows containsObject:@(versionIndex)];
     if (notesShown &&
@@ -6366,6 +6487,22 @@ typedef struct {
 
 /// `versionIndex` indexes _versions, not the display row (the two
 /// differ while the list is collapsed to the latest few + pinned).
+- (void)pushNotesPageTitle:(NSString *)title
+                  original:(NSString *)original
+                translated:(NSString *)translated {
+    if (!original.length || !self.navigationController ||
+        LCUpdaterHostTransitionCoordinator(self)) {
+        return;
+    }
+    LCUpdaterNotesPageViewController *page =
+        [[LCUpdaterNotesPageViewController alloc] init];
+    page.pageTitle = title;
+    page.originalText = original;
+    page.translatedText = translated;
+    self.navigationItem.backButtonTitle = _pageTitle;
+    [self.navigationController pushViewController:page
+                                         animated:YES];
+}
 - (void)toggleNotesExpandedForRow:(NSInteger)versionIndex {
     if (versionIndex < 0 ||
         versionIndex >= (NSInteger)_versions.count) {
@@ -6444,14 +6581,31 @@ typedef struct {
             versionIndex < (NSInteger)_versions.count &&
             _versions[(NSUInteger)versionIndex]
                 .localizedDescription.length) {
-            [self toggleNotesExpandedForRow:versionIndex];
+            LCSourceVersion *version =
+                _versions[(NSUInteger)versionIndex];
+            [self pushNotesPageTitle:
+                    version.displayVersion
+                original:version.localizedDescription
+                translated:[self translatedNotesForKey:
+                    @(versionIndex)]];
         }
+        return;
+    }
+    if ([self sectionKindAtIndex:indexPath.section] ==
+            LCUpdaterVersionsSectionWhatsNew) {
+        [self pushNotesPageTitle:LCLocalized(@"What's New")
+            original:_versions.firstObject
+                .localizedDescription
+            translated:[self translatedNotesForKey:@0]];
         return;
     }
     if ([self sectionKindAtIndex:indexPath.section] == LCUpdaterVersionsSectionDescription) {
         if (indexPath.row == 1 && [self descriptionIsLong]) {
-            _descriptionExpanded = !_descriptionExpanded;
-            [self scheduleCoalescedReloadData:YES header:NO];
+            [self pushNotesPageTitle:
+                    LCLocalized(@"Description")
+                original:_descriptionTranslator
+                    .displayDescription
+                translated:nil];
             return;
         }
         if (indexPath.row > 0) {
@@ -6477,8 +6631,11 @@ typedef struct {
         if (![self hasAppDescription]) {
             return; // No description row: not tappable
         }
-        _descriptionRevealed = !_descriptionRevealed;
-        [self scheduleCoalescedReloadData:YES header:NO];
+        [self pushNotesPageTitle:
+                LCLocalized(@"Description")
+            original:_descriptionTranslator
+                .displayDescription
+            translated:nil];
         return;
     }
     BOOL bundleRow = !hasIPA;
