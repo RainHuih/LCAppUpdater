@@ -4618,9 +4618,9 @@ static NSString *LCUpdaterBrowseShortAgo(NSDate *date) {
             case LCUpdaterBrowsePresentationStateNoSources: {
             // Scoped level-2: Add Source lives on
             // level 1 only, no action here.
-            [empty configureSymbol:@"tray.full" title:LCLocalized(@"Sources are empty") detail:nil actionTitle:weakSelf->_scoped ? nil : LCLocalized(@"Add Source")];
-            empty.actionButton.accessibilityLabel = weakSelf->_scoped ? nil : LCLocalized(@"Add Source");
-            empty.actionHandler = weakSelf->_scoped ? nil : ^{
+            [empty configureSymbol:@"tray.full" title:LCLocalized(@"Sources are empty") detail:nil actionTitle:_scoped ? nil : LCLocalized(@"Add Source")];
+            empty.actionButton.accessibilityLabel = _scoped ? nil : LCLocalized(@"Add Source");
+            empty.actionHandler = _scoped ? nil : ^{
                 LCUpdaterPresentAddSource(weakSelf);
             };
             // One-tap paths besides manual Add Source: load the
@@ -4631,7 +4631,7 @@ static NSString *LCUpdaterBrowseShortAgo(NSDate *date) {
             NSUInteger savedCount =
                 [[LCUpdaterService sharedService] jsonSourceURLs].count +
                 [[LCUpdaterService sharedService] gitHubRepos].count;
-            if (weakSelf->_scoped) {
+            if (_scoped) {
                 [empty setSecondaryActionTitle:nil handler:nil];
                 [empty setRecommendedSourcesVisible:NO onSourcesChanged:nil];
             } else if (savedCount > 0) {
@@ -4646,7 +4646,7 @@ static NSString *LCUpdaterBrowseShortAgo(NSDate *date) {
                         LCUpdaterImportSourcesFromClipboard(weakSelf);
                     }];
             }
-            if (!weakSelf->_scoped) {
+            if (!_scoped) {
                 [empty setRecommendedSourcesVisible:YES onSourcesChanged:nil];
             }
             break;
