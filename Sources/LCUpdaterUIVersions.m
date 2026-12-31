@@ -3514,6 +3514,17 @@ typedef struct {
         [self tableView:tableView
             titleForHeaderInSection:section]);
 }
+// Pair for viewForFooter below: without a height the
+// grouped default footer spacing stacks under the
+// next header's 16 top inset (Discover blank ~48
+// mechanism, Hui 2026-12-31).
+- (CGFloat)tableView:(UITableView *)tableView heightForFooterInSection:(NSInteger)section {
+    if ([self sectionKindAtIndex:section] != LCUpdaterVersionsSectionVersions ||
+        ![self versionsCollapsed]) {
+        return CGFLOAT_MIN;
+    }
+    return MAX(LCScaledValue(52), 44);
+}
 - (UIView *)tableView:(UITableView *)tableView viewForFooterInSection:(NSInteger)section {
     if ([self sectionKindAtIndex:section] != LCUpdaterVersionsSectionVersions ||
         ![self versionsCollapsed]) {

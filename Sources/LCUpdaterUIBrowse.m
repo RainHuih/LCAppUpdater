@@ -1033,7 +1033,10 @@ static NSUInteger LCUpdaterBrowseKeysHash(
     ]];
     [self refreshSourceMenu];
     UIButton *addButton = nil;
-    if (nativeEmbedded) {
+    // "+" (Add Source / import) is a level-1 entry:
+    // scoped level-2 pages get none (prototype A2,
+    // Hui 2026-12-31).
+    if (nativeEmbedded && !_scoped) {
         // Search + Add in the header area; navigation bar is
         // hidden in native mode, so "+" must live here.
         addButton = LCUpdaterMakeGroupedPlusButton(
@@ -1127,7 +1130,18 @@ static NSUInteger LCUpdaterBrowseKeysHash(
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     LCUpdaterInstallSecondaryPageHeader(self);
-    LCUpdaterSyncRootNavigationBar(self, YES, animated);
+    // Root Browse hides the empty nav bar; a scoped
+    // level-2 page (source / All Apps pushed from
+    // Discover) must show it for the system back
+    // button -- hiding it here left no way back
+    // (Hui 2026-12-31). Same pattern as Settings
+    // subpages (_settingsPage == 0 hides, else shows).
+    LCUpdaterSyncRootNavigationBar(self, !_scoped, animated);
+    if (_scoped) {
+        self.navigationItem.hidesBackButton = NO;
+        self.navigationController
+            .interactivePopGestureRecognizer.enabled = YES;
+    }
     [_topCollapser expandAnimated:NO];
     // Pick up layout/sort restored from a config backup while this page
     // already existed.
@@ -3787,7 +3801,7 @@ static NSString *LCUpdaterBrowseShortAgo(NSDate *date) {
     }
     _browseQueryEmpty =
         LCUpdaterNormalizeBrowseQuery(query).length == 0;
-    _showsAddSourceCell =
+    _showsAddSourceCell = !_scoped &&
         _entries.count > 0 && _browseQueryEmpty;
     [self refreshSourceMenu];
     [self updateContentVisibility];
@@ -4602,9 +4616,11 @@ static NSString *LCUpdaterBrowseShortAgo(NSDate *date) {
             break;
             }
             case LCUpdaterBrowsePresentationStateNoSources: {
-            [empty configureSymbol:@"tray.full" title:LCLocalized(@"Sources are empty") detail:nil actionTitle:LCLocalized(@"Add Source")];
-            empty.actionButton.accessibilityLabel = LCLocalized(@"Add Source");
-            empty.actionHandler = ^{
+            // Scoped level-2: Add Source lives on
+            // level 1 only, no action here.
+            [empty configureSymbol:@"tray.full" title:LCLocalized(@"Sources are empty") detail:nil actionTitle:weakSelf->_scoped ? nil : LCLocalized(@"Add Source")];
+            empty.actionButton.accessibilityLabel = weakSelf->_scoped ? nil : LCLocalized(@"Add Source");
+            empty.actionHandler = weakSelf->_scoped ? nil : ^{
                 LCUpdaterPresentAddSource(weakSelf);
             };
             // One-tap paths besides manual Add Source: load the
@@ -4615,7 +4631,10 @@ static NSString *LCUpdaterBrowseShortAgo(NSDate *date) {
             NSUInteger savedCount =
                 [[LCUpdaterService sharedService] jsonSourceURLs].count +
                 [[LCUpdaterService sharedService] gitHubRepos].count;
-            if (savedCount > 0) {
+            if (weakSelf->_scoped) {
+                [empty setSecondaryActionTitle:nil handler:nil];
+                [empty setRecommendedSourcesVisible:NO onSourcesChanged:nil];
+            } else if (savedCount > 0) {
                 [empty setSecondaryActionTitle:LCLocalized(@"Load Saved Sources")
                     handler:^{
                         LCUpdaterLightHaptic();
@@ -4627,7 +4646,9 @@ static NSString *LCUpdaterBrowseShortAgo(NSDate *date) {
                         LCUpdaterImportSourcesFromClipboard(weakSelf);
                     }];
             }
-            [empty setRecommendedSourcesVisible:YES onSourcesChanged:nil];
+            if (!weakSelf->_scoped) {
+                [empty setRecommendedSourcesVisible:YES onSourcesChanged:nil];
+            }
             break;
             }
             case LCUpdaterBrowsePresentationStateSelectedSourceErrorEmpty: {
@@ -4954,6 +4975,26 @@ static NSString *LCUpdaterBrowseShortAgo(NSDate *date) {
     ]];
     _tableHeader = header;
     LCSizeTableHeader(self.tableView, header);
+    // Section spacing is owned by the header label's
+    // 16 top inset alone (All -> Sources = 16). Zero
+    // every additive system term: grouped default
+    // footer / header top padding stacked ~32 under
+    // the All row on device (blank ~48, Hui
+    // 2026-12-31) despite heightForFooter returning
+    // CGFLOAT_MIN -- it had no viewForFooter pair and
+    // no estimated delegates, unlike Installed /
+    // Settings which stay tight.
+    self.tableView.sectionHeaderTopPadding = 0;
+    self.tableView.sectionHeaderHeight = 40;
+    self.tableView.sectionFooterHeight = 0;
+    self.tableView.estimatedSectionHeaderHeight = 40;
+    self.tableView.estimatedSectionFooterHeight = 0;
+    // System separators draw a line flush under the
+    // search row (grouped section top) -- prototype
+    // has none there; rows draw their own bottom
+    // hairline in configureRowCell instead.
+    self.tableView.separatorStyle =
+        UITableViewCellSeparatorStyleNone;
     self.tableView.rowHeight = kLCDensityLargeRow;
     self.tableView.estimatedRowHeight = kLCDensityLargeRow;
     // Clear the floating capsule (44) over the last row.
@@ -5240,6 +5281,20 @@ static NSString *LCUpdaterBrowseShortAgo(NSDate *date) {
     heightForFooterInSection:(NSInteger)section {
     return CGFLOAT_MIN;
 }
+- (UIView *)tableView:(UITableView *)tableView
+    viewForFooterInSection:(NSInteger)section {
+    (void)tableView; (void)section;
+    return nil;
+}
+- (CGFloat)tableView:(UITableView *)tableView
+    estimatedHeightForHeaderInSection:(NSInteger)section {
+    return [self tableView:tableView
+        heightForHeaderInSection:section];
+}
+- (CGFloat)tableView:(UITableView *)tableView
+    estimatedHeightForFooterInSection:(NSInteger)section {
+    return CGFLOAT_MIN;
+}
 - (CGFloat)tableView:(UITableView *)tableView
     heightForRowAtIndexPath:(NSIndexPath *)indexPath {
     // Explicit 60 (All Apps + source rows): rowHeight
@@ -5388,6 +5443,26 @@ static NSString *LCUpdaterBrowseShortAgo(NSDate *date) {
             constraintEqualToAnchor:chevronDisc.centerXAnchor],
         [chevron.centerYAnchor
             constraintEqualToAnchor:chevronDisc.centerYAnchor],
+    ]];
+    // Prototype .row border-bottom (system separators
+    // are off on this table, see viewDidLoad).
+    UIView *hairline = [[UIView alloc] init];
+    hairline.backgroundColor = LCUpdaterSeparatorColor();
+    hairline.translatesAutoresizingMaskIntoConstraints = NO;
+    hairline.userInteractionEnabled = NO;
+    [cell.contentView addSubview:hairline];
+    [NSLayoutConstraint activateConstraints:@[
+        [hairline.leadingAnchor
+            constraintEqualToAnchor:cell.contentView.leadingAnchor
+                           constant:16],
+        [hairline.trailingAnchor
+            constraintEqualToAnchor:cell.contentView.trailingAnchor
+                           constant:-16],
+        [hairline.bottomAnchor
+            constraintEqualToAnchor:cell.contentView.bottomAnchor],
+        [hairline.heightAnchor
+            constraintEqualToConstant:
+                1.0 / UIScreen.mainScreen.scale],
     ]];
     cell.accessibilityLabel =
         [NSString stringWithFormat:@"%@, %@", name, meta ?: @""];
@@ -5612,6 +5687,11 @@ static NSString *LCUpdaterBrowseShortAgo(NSDate *date) {
 - (CGFloat)tableView:(UITableView *)tableView
     heightForFooterInSection:(NSInteger)section {
     return CGFLOAT_MIN;
+}
+- (UIView *)tableView:(UITableView *)tableView
+    viewForFooterInSection:(NSInteger)section {
+    (void)tableView; (void)section;
+    return nil;
 }
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"b"];
