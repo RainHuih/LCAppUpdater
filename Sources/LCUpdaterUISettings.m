@@ -2288,6 +2288,11 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
                                         UIImageSymbolWeightSemibold]]
                 forState:UIControlStateNormal];
         chevron.userInteractionEnabled = NO;
+        // accessoryView is frame-positioned by the
+        // system at trailing-16; autoresizing-mask
+        // translation must be on or it stays left.
+        chevron.translatesAutoresizingMaskIntoConstraints = YES;
+        chevron.frame = CGRectMake(0, 0, 36, 36);
         cell.accessoryView = chevron;
         cell.accessoryType = UITableViewCellAccessoryNone;
     }
@@ -2401,6 +2406,8 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
             ? LCLocalizedFormat(@"Update to %@",
                                 info.version ?: @"")
             : LCLocalized(@"Check Updates");
+        action.translatesAutoresizingMaskIntoConstraints = YES;
+        action.frame = CGRectMake(0, 0, 36, 36);
         cell.accessoryView = action;
         cell.accessoryType = UITableViewCellAccessoryNone;
         cell.selectionStyle =
