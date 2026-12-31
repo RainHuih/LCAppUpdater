@@ -1042,8 +1042,9 @@ static NSUInteger LCUpdaterBrowseKeysHash(
         addButton = LCUpdaterMakeGroupedPlusButton(
             LCUpdaterBrowsePlusAccessibilityLabel());
         _addButton = addButton;
-        addButton.menu = [self plusMenu];
-        addButton.showsMenuAsPrimaryAction = YES;
+        [addButton addTarget:self
+            action:@selector(presentPlusSheet)
+            forControlEvents:UIControlEventTouchUpInside];
     }
     // Local temps: out-params are __autoreleasing, ivars are
     // __strong; passing &_tableView directly is an ARC error.
@@ -1410,7 +1411,11 @@ static NSUInteger LCUpdaterBrowseKeysHash(
         LCLocalized(@"Opens source and sort options");
     _addButton.accessibilityLabel =
         LCUpdaterBrowsePlusAccessibilityLabel();
-    _addButton.menu = [self plusMenu];
+    [_addButton removeTarget:nil action:NULL
+        forControlEvents:UIControlEventTouchUpInside];
+    [_addButton addTarget:self
+        action:@selector(presentPlusSheet)
+        forControlEvents:UIControlEventTouchUpInside];
     _searchBar.placeholder = _scoped
         ? (_scopedSourceKey.length
                ? LCLocalizedFormat(@"Search in %@",
@@ -1543,63 +1548,33 @@ static NSUInteger LCUpdaterBrowseKeysHash(
 /// "+" menu shared by the native search-row capsule and the
 /// modal navigation bar: Add Source, or download an IPA
 /// straight from a pasted link (batch 7).
-- (UIMenu *)plusMenu {
+- (void)presentPlusSheet {
     __weak typeof(self) weakSelf = self;
-    return [UIMenu menuWithTitle:@"" children:@[
-        [UIAction actionWithTitle:LCLocalized(@"Add Source")
-                            image:[UIImage systemImageNamed:
-                                       @"folder.badge.plus"]
-                       identifier:nil
-                          handler:^(__unused UIAction *action) {
-            // Let the menu dismissal finish before the
-            // sheet rises: presenting in the same runloop
-            // left a one-frame menu ghost over the card
-            // (Hui 2026-12-28 video).
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                (int64_t)(0.35 * NSEC_PER_SEC)),
-                dispatch_get_main_queue(), ^{
-                [weakSelf addSource];
-            });
-        }],
-        [UIAction actionWithTitle:
-                      LCLocalized(@"Download IPA from URL")
-                            image:[UIImage systemImageNamed:
-                                       @"arrow.down"]
-                       identifier:nil
-                          handler:^(__unused UIAction *action) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                (int64_t)(0.35 * NSEC_PER_SEC)),
-                dispatch_get_main_queue(), ^{
-                LCUpdaterBrowseViewController *controller =
-                    weakSelf;
-                if (controller) {
-                    LCUpdaterPresentDirectIPADownloadPrompt(
-                        controller);
-                }
-            });
-        }],
-        [UIAction actionWithTitle:
-                      LCLocalized(@"Import IPA from File")
-                            image:[UIImage systemImageNamed:
-                                       @"folder"]
-                       identifier:nil
-                          handler:^(__unused UIAction *action) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                (int64_t)(0.35 * NSEC_PER_SEC)),
-                dispatch_get_main_queue(), ^{
-                LCUpdaterBrowseViewController *controller =
-                    weakSelf;
-                if (controller) {
-                    LCUpdaterPresentLocalIPAImport(controller);
-                }
-            });
-        }],
-    ]];
+    LCUpdaterPresentPlusSheet(self, @[
+        @{@"title": LCLocalized(@"Add Source"),
+          @"sub": @"URL / GitHub", @"symbol": @"plus",
+          @"handler": ^{ LCUpdaterPresentAddSource(weakSelf); }},
+        @{@"title": LCLocalized(@"Download IPA from URL"),
+          @"sub": LCLocalized(@"Direct .ipa link"),
+          @"symbol": @"arrow.down",
+          @"handler": ^{
+              if (weakSelf) {
+                  LCUpdaterPresentDirectIPADownloadPrompt(weakSelf);
+              } }},
+        @{@"title": LCLocalized(@"Import IPA from File"),
+          @"sub": @"Files / iCloud", @"symbol": @"folder",
+          @"handler": ^{
+              if (weakSelf) {
+                  LCUpdaterPresentLocalIPAImport(weakSelf);
+              } }},
+    ]);
 }
 - (UIBarButtonItem *)plusBarItem {
     UIBarButtonItem *item = [[UIBarButtonItem alloc]
         initWithImage:[UIImage systemImageNamed:@"plus"]
-                 menu:[self plusMenu]];
+                style:UIBarButtonItemStylePlain
+               target:self
+               action:@selector(presentPlusSheet)];
     item.accessibilityLabel =
         LCUpdaterBrowsePlusAccessibilityLabel();
     return item;
@@ -4915,8 +4890,9 @@ static NSString *LCUpdaterBrowseShortAgo(NSDate *date) {
     _searchBar.translatesAutoresizingMaskIntoConstraints = NO;
     UIButton *addButton = LCUpdaterMakeGroupedPlusButton(
         LCUpdaterBrowsePlusAccessibilityLabel());
-    addButton.menu = [self plusMenu];
-    addButton.showsMenuAsPrimaryAction = YES;
+    [addButton addTarget:self
+        action:@selector(presentPlusSheet)
+        forControlEvents:UIControlEventTouchUpInside];
     UIStackView *searchRow = [[UIStackView alloc]
         initWithArrangedSubviews:@[_searchBar, addButton]];
     searchRow.axis = UILayoutConstraintAxisHorizontal;
@@ -5051,50 +5027,26 @@ static NSString *LCUpdaterBrowseShortAgo(NSDate *date) {
               LCLocalized(@"Import IPA from File")]
         componentsJoinedByString:@" · "];
 }
-- (UIMenu *)plusMenu {
+- (void)presentPlusSheet {
     __weak typeof(self) weakSelf = self;
-    return [UIMenu menuWithTitle:@"" children:@[
-        [UIAction actionWithTitle:LCLocalized(@"Add Source")
-                            image:[UIImage systemImageNamed:
-                                       @"folder.badge.plus"]
-                       identifier:nil
-                          handler:^(__unused UIAction *a) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                (int64_t)(0.35 * NSEC_PER_SEC)),
-                dispatch_get_main_queue(), ^{
-                LCUpdaterPresentAddSource(weakSelf);
-            });
-        }],
-        [UIAction actionWithTitle:
-                      LCLocalized(@"Download IPA from URL")
-                            image:[UIImage systemImageNamed:
-                                       @"arrow.down"]
-                       identifier:nil
-                          handler:^(__unused UIAction *a) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                (int64_t)(0.35 * NSEC_PER_SEC)),
-                dispatch_get_main_queue(), ^{
-                if (weakSelf) {
-                    LCUpdaterPresentDirectIPADownloadPrompt(
-                        weakSelf);
-                }
-            });
-        }],
-        [UIAction actionWithTitle:
-                      LCLocalized(@"Import IPA from File")
-                            image:[UIImage systemImageNamed:
-                                       @"folder"]
-                       identifier:nil
-                          handler:^(__unused UIAction *a) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                (int64_t)(0.35 * NSEC_PER_SEC)),
-                dispatch_get_main_queue(), ^{
-                if (weakSelf) {
-                    LCUpdaterPresentLocalIPAImport(weakSelf);
-                }
-            });
-        }],
-    ]];
+    LCUpdaterPresentPlusSheet(self, @[
+        @{@"title": LCLocalized(@"Add Source"),
+          @"sub": @"URL / GitHub", @"symbol": @"plus",
+          @"handler": ^{ LCUpdaterPresentAddSource(weakSelf); }},
+        @{@"title": LCLocalized(@"Download IPA from URL"),
+          @"sub": LCLocalized(@"Direct .ipa link"),
+          @"symbol": @"arrow.down",
+          @"handler": ^{
+              if (weakSelf) {
+                  LCUpdaterPresentDirectIPADownloadPrompt(weakSelf);
+              } }},
+        @{@"title": LCLocalized(@"Import IPA from File"),
+          @"sub": @"Files / iCloud", @"symbol": @"folder",
+          @"handler": ^{
+              if (weakSelf) {
+                  LCUpdaterPresentLocalIPAImport(weakSelf);
+              } }},
+    ]);
 }
 - (void)snapshotArrived:(NSNotification *)note {
     if ([note.object isKindOfClass:[LCUpdaterSnapshot class]]) {

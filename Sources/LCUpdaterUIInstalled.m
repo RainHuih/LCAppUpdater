@@ -446,8 +446,9 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
             [NSString stringWithFormat:@"%@ / %@",
                 LCLocalized(@"Add Source"),
                 LCLocalized(@"Import")]);
-        addButton.menu = [self updatesPlusMenu];
-        addButton.showsMenuAsPrimaryAction = YES;
+        [addButton addTarget:self
+            action:@selector(presentPlusSheet)
+            forControlEvents:UIControlEventTouchUpInside];
     }
     // Local temps: out-params are __autoreleasing, ivars are
     // __strong; passing &_tableView directly is an ARC error.
@@ -1998,7 +1999,9 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
         // Source belongs on Browse, so no source item here.
         UIBarButtonItem *plusItem = [[UIBarButtonItem alloc]
             initWithImage:[UIImage systemImageNamed:@"plus"]
-                     menu:[self directImportMenu]];
+                    style:UIBarButtonItemStylePlain
+                   target:self
+                   action:@selector(presentDirectImportSheet)];
         plusItem.accessibilityLabel =
             [NSString stringWithFormat:@"%@ / %@",
                 LCLocalized(@"Download IPA from URL"),
@@ -2021,25 +2024,38 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
 }
 /// Updates "+" menu: Add Source (unified entry, same
 /// flow as Discover) + direct IPA import entries.
-- (UIMenu *)updatesPlusMenu {
+- (void)presentPlusSheet {
     __weak typeof(self) weakSelf = self;
-    UIAction *addSource = [UIAction
-        actionWithTitle:LCLocalized(@"Add Source")
-                  image:[UIImage systemImageNamed:
-                             @"folder.badge.plus"]
-             identifier:nil
-                handler:^(__unused UIAction *action) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-            (int64_t)(0.35 * NSEC_PER_SEC)),
-            dispatch_get_main_queue(), ^{
-            LCUpdaterPresentAddSource(weakSelf);
-        });
-    }];
-    NSMutableArray<UIMenuElement *> *children =
-        [NSMutableArray arrayWithObject:addSource];
-    [children addObjectsFromArray:
-        [self directImportMenu].children];
-    return [UIMenu menuWithTitle:@"" children:children];
+    LCUpdaterPresentPlusSheet(self, @[
+        @{@"title": LCLocalized(@"Add Source"),
+          @"sub": @"URL / GitHub", @"symbol": @"plus",
+          @"handler": ^{ LCUpdaterPresentAddSource(weakSelf); }},
+        @{@"title": LCLocalized(@"Download IPA from URL"),
+          @"sub": LCLocalized(@"Direct .ipa link"),
+          @"symbol": @"arrow.down",
+          @"handler": ^{ [weakSelf directDownloadTapped]; }},
+        @{@"title": LCLocalized(@"Import IPA from File"),
+          @"sub": @"Files / iCloud", @"symbol": @"folder",
+          @"handler": ^{
+              if (weakSelf) {
+                  LCUpdaterPresentLocalIPAImport(weakSelf);
+              } }},
+    ]);
+}
+- (void)presentDirectImportSheet {
+    __weak typeof(self) weakSelf = self;
+    LCUpdaterPresentPlusSheet(self, @[
+        @{@"title": LCLocalized(@"Download IPA from URL"),
+          @"sub": LCLocalized(@"Direct .ipa link"),
+          @"symbol": @"arrow.down",
+          @"handler": ^{ [weakSelf directDownloadTapped]; }},
+        @{@"title": LCLocalized(@"Import IPA from File"),
+          @"sub": @"Files / iCloud", @"symbol": @"folder",
+          @"handler": ^{
+              if (weakSelf) {
+                  LCUpdaterPresentLocalIPAImport(weakSelf);
+              } }},
+    ]);
 }
 /// "+" menu: download an IPA from a pasted link, or import
 /// a local .ipa/.tipa file. Shared by the native search-row

@@ -2341,8 +2341,10 @@ UIView *LCUpdaterGroupedIconCapsule(NSArray<UIView *> *buttons) {
 
 UIImage *LCUpdaterIconTileImage(NSString *symbol, UIColor *tint) {
     // Full-large tile 44 r12 (Hui 2026-12-31).
-    return LCUpdaterIconTileImageSized(symbol, tint,
-        [UIColor whiteColor], kLCDensityLargeIcon, 12);
+    UIColor *glyph = tint ?: LCUpdaterAccentColor();
+    return LCUpdaterIconTileImageSized(symbol,
+        [glyph colorWithAlphaComponent:0.14], glyph,
+        kLCDensityLargeIcon, 12);
 }
 /// Sized tile (batch3 Tweaks large tier 44/r12, folder
 /// page small 28/r8): background + glyph colors explicit
@@ -2413,8 +2415,29 @@ UIImage *LCUpdaterIconTileImageSized(NSString *symbol,
     return image;
 }
 
+static void LCUpdaterSetCellIconTileImage(UITableViewCell *cell,
+                                          UIImage *image);
+void LCUpdaterSetCellIconTileLight(UITableViewCell *cell,
+                                   NSString *symbol, UIColor *tint) {
+    // Settings bricks (UI 2026-12-31): light token fill +
+    // colored glyph, never saturated solid + white. Fill
+    // derives from the same function tint at 14% so every
+    // function color keeps its identity in both modes.
+    UIColor *glyph = tint ?: LCUpdaterAccentColor();
+    LCUpdaterSetCellIconTileImage(cell,
+        LCUpdaterIconTileImageSized(symbol,
+            [glyph colorWithAlphaComponent:0.14], glyph,
+            kLCDensityLargeIcon, 12));
+}
 void LCUpdaterSetCellIconTile(UITableViewCell *cell,
                               NSString *symbol, UIColor *tint) {
+    // All-field light bricks (UI 2026-12-31, same as
+    // Settings): tint 14% fill + tint glyph everywhere,
+    // saturated solid + white retired.
+    LCUpdaterSetCellIconTileLight(cell, symbol, tint);
+}
+static void LCUpdaterSetCellIconTileImage(UITableViewCell *cell,
+                                          UIImage *image) {
     // Own subview, not cell.imageView: iOS 26 stock layout
     // sizes imageView far beyond the 29pt tile and ignores
     // width/height pins (device-verified beta.6/beta.7).
@@ -2437,7 +2460,7 @@ void LCUpdaterSetCellIconTile(UITableViewCell *cell,
         ]];
     }
     tile.hidden = NO;
-    tile.image = LCUpdaterIconTileImage(symbol, tint ?: LCUpdaterAccentColor());
+    tile.image = image;
     UIEdgeInsets margins = cell.contentView.layoutMargins;
     // Text column x=72 (16 margin + 44 tile + 12 gap).
     margins.left = 16 + kLCDensityLargeIcon + 12;
@@ -2454,6 +2477,179 @@ void LCUpdaterHideCellIconTile(UITableViewCell *cell) {
         margins.left = 16;
         cell.contentView.layoutMargins = margins;
     }
+}
+
+/// Plus-menu sheet VC: scrim + floating glass sheet.
+@interface LCUpdaterPlusSheetViewController : UIViewController
+@property (nonatomic, copy) NSArray<NSDictionary<NSString *, id> *> *items;
+@end
+@implementation LCUpdaterPlusSheetViewController {
+    UIView *_sheet;
+}
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = [[UIColor blackColor]
+        colorWithAlphaComponent:0.32];
+    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc]
+        initWithTarget:self action:@selector(dismissSheet)];
+    [self.view addGestureRecognizer:tap];
+    _sheet = [[UIView alloc] init];
+    _sheet.translatesAutoresizingMaskIntoConstraints = NO;
+    _sheet.layer.cornerRadius = 24;
+    _sheet.layer.cornerCurve = kCACornerCurveContinuous;
+    _sheet.clipsToBounds = YES;
+    _sheet.backgroundColor = [LCUpdaterSurfaceColor()
+        colorWithAlphaComponent:0.92];
+    _sheet.layer.shadowColor = [UIColor blackColor].CGColor;
+    _sheet.layer.shadowOffset = CGSizeMake(0, 8);
+    _sheet.layer.shadowRadius = 24;
+    _sheet.layer.shadowOpacity = 0.12;
+    [self.view addSubview:_sheet];
+    // Sheet swallows taps so scrim tap only fires outside.
+    [_sheet addGestureRecognizer:[[UITapGestureRecognizer alloc]
+        initWithTarget:self action:@selector(sheetTapped)]];
+    UIView *grab = [[UIView alloc] init];
+    grab.translatesAutoresizingMaskIntoConstraints = NO;
+    grab.backgroundColor = LCUpdaterSwitchOffColor();
+    grab.layer.cornerRadius = 2;
+    [_sheet addSubview:grab];
+    UIStackView *stack = [[UIStackView alloc] init];
+    stack.axis = UILayoutConstraintAxisVertical;
+    stack.translatesAutoresizingMaskIntoConstraints = NO;
+    [_sheet addSubview:stack];
+    NSUInteger i = 0;
+    for (NSDictionary *item in self.items) {
+        UIButton *row = [UIButton buttonWithType:UIButtonTypeCustom];
+        row.tag = (NSInteger)i++;
+        row.accessibilityLabel = item[@"title"];
+        [row addTarget:self action:@selector(rowTapped:)
+            forControlEvents:UIControlEventTouchUpInside];
+        [row.heightAnchor constraintEqualToConstant:60].active = YES;
+        UIImageView *tile = [[UIImageView alloc] initWithImage:
+            [UIImage systemImageNamed:item[@"symbol"] ?: @"plus"
+                withConfiguration:[UIImageSymbolConfiguration
+                    configurationWithPointSize:20
+                        weight:UIImageSymbolWeightSemibold]]];
+        tile.translatesAutoresizingMaskIntoConstraints = NO;
+        tile.contentMode = UIViewContentModeCenter;
+        tile.backgroundColor = LCUpdaterAccentFillColor();
+        tile.tintColor = LCUpdaterAccentColor();
+        tile.layer.cornerRadius = 12;
+        tile.layer.cornerCurve = kCACornerCurveContinuous;
+        tile.userInteractionEnabled = NO;
+        UILabel *name = [[UILabel alloc] init];
+        name.translatesAutoresizingMaskIntoConstraints = NO;
+        name.font = [UIFont systemFontOfSize:16];
+        name.textColor = LCUpdaterInkColor();
+        name.text = item[@"title"];
+        name.userInteractionEnabled = NO;
+        UILabel *sub = [[UILabel alloc] init];
+        sub.translatesAutoresizingMaskIntoConstraints = NO;
+        sub.font = [UIFont systemFontOfSize:12];
+        sub.textColor = LCUpdaterSecondaryTextColor();
+        sub.text = item[@"sub"];
+        sub.hidden = ![item[@"sub"] length];
+        sub.userInteractionEnabled = NO;
+        UIStackView *texts = [[UIStackView alloc]
+            initWithArrangedSubviews:@[name, sub]];
+        texts.axis = UILayoutConstraintAxisVertical;
+        texts.spacing = 4;
+        texts.translatesAutoresizingMaskIntoConstraints = NO;
+        texts.userInteractionEnabled = NO;
+        UIImageView *chev = [[UIImageView alloc] initWithImage:
+            [UIImage systemImageNamed:@"chevron.right"
+                withConfiguration:[UIImageSymbolConfiguration
+                    configurationWithPointSize:13
+                        weight:UIImageSymbolWeightSemibold]]];
+        chev.translatesAutoresizingMaskIntoConstraints = NO;
+        chev.contentMode = UIViewContentModeCenter;
+        chev.backgroundColor = LCUpdaterNeutralFillColor();
+        chev.tintColor = LCUpdaterSecondaryTextColor();
+        chev.layer.cornerRadius = 18;
+        chev.userInteractionEnabled = NO;
+        [row addSubview:tile]; [row addSubview:texts];
+        [row addSubview:chev];
+        [NSLayoutConstraint activateConstraints:@[
+            [tile.leadingAnchor constraintEqualToAnchor:row.leadingAnchor],
+            [tile.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
+            [tile.widthAnchor constraintEqualToConstant:44],
+            [tile.heightAnchor constraintEqualToConstant:44],
+            [texts.leadingAnchor constraintEqualToAnchor:tile.trailingAnchor constant:12],
+            [texts.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
+            [chev.trailingAnchor constraintEqualToAnchor:row.trailingAnchor],
+            [chev.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
+            [chev.widthAnchor constraintEqualToConstant:36],
+            [chev.heightAnchor constraintEqualToConstant:36],
+            [texts.trailingAnchor constraintLessThanOrEqualToAnchor:chev.leadingAnchor constant:-12],
+        ]];
+        if (i < self.items.count) {
+            UIView *line = [[UIView alloc] init];
+            line.translatesAutoresizingMaskIntoConstraints = NO;
+            line.backgroundColor = LCUpdaterSeparatorColor();
+            [row addSubview:line];
+            [NSLayoutConstraint activateConstraints:@[
+                [line.leadingAnchor constraintEqualToAnchor:row.leadingAnchor],
+                [line.trailingAnchor constraintEqualToAnchor:row.trailingAnchor],
+                [line.bottomAnchor constraintEqualToAnchor:row.bottomAnchor],
+                [line.heightAnchor constraintEqualToConstant:1],
+            ]];
+        }
+        [stack addArrangedSubview:row];
+    }
+    UIButton *cancel = [UIButton buttonWithType:UIButtonTypeCustom];
+    cancel.translatesAutoresizingMaskIntoConstraints = NO;
+    [cancel setTitle:LCLocalized(@"Cancel")
+        forState:UIControlStateNormal];
+    [cancel setTitleColor:LCUpdaterInkColor()
+        forState:UIControlStateNormal];
+    cancel.titleLabel.font = [UIFont systemFontOfSize:16
+        weight:UIFontWeightSemibold];
+    cancel.backgroundColor = LCUpdaterNeutralFillColor();
+    cancel.layer.cornerRadius = 16;
+    cancel.layer.cornerCurve = kCACornerCurveContinuous;
+    [cancel addTarget:self action:@selector(dismissSheet)
+        forControlEvents:UIControlEventTouchUpInside];
+    [_sheet addSubview:cancel];
+    UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [_sheet.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:16],
+        [_sheet.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-16],
+        [_sheet.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-16],
+        [_sheet.topAnchor constraintGreaterThanOrEqualToAnchor:safe.topAnchor constant:16],
+        [grab.topAnchor constraintEqualToAnchor:_sheet.topAnchor constant:16],
+        [grab.centerXAnchor constraintEqualToAnchor:_sheet.centerXAnchor],
+        [grab.widthAnchor constraintEqualToConstant:36],
+        [grab.heightAnchor constraintEqualToConstant:4],
+        [stack.topAnchor constraintEqualToAnchor:grab.bottomAnchor constant:16],
+        [stack.leadingAnchor constraintEqualToAnchor:_sheet.leadingAnchor constant:16],
+        [stack.trailingAnchor constraintEqualToAnchor:_sheet.trailingAnchor constant:-16],
+        [cancel.topAnchor constraintEqualToAnchor:stack.bottomAnchor constant:12],
+        [cancel.leadingAnchor constraintEqualToAnchor:_sheet.leadingAnchor constant:16],
+        [cancel.trailingAnchor constraintEqualToAnchor:_sheet.trailingAnchor constant:-16],
+        [cancel.heightAnchor constraintEqualToConstant:48],
+        [cancel.bottomAnchor constraintEqualToAnchor:_sheet.bottomAnchor constant:-16],
+    ]];
+}
+- (void)sheetTapped {}
+- (void)dismissSheet {
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+- (void)rowTapped:(UIButton *)row {
+    void (^handler)(void) = self.items[(NSUInteger)row.tag][@"handler"];
+    [self dismissViewControllerAnimated:YES completion:^{
+        if (handler) { handler(); }
+    }];
+}
+@end
+void LCUpdaterPresentPlusSheet(UIViewController *host,
+    NSArray<NSDictionary<NSString *, id> *> *items) {
+    if (!host || !items.count) { return; }
+    LCUpdaterPlusSheetViewController *sheet =
+        [[LCUpdaterPlusSheetViewController alloc] init];
+    sheet.items = items;
+    sheet.modalPresentationStyle = UIModalPresentationOverFullScreen;
+    sheet.modalTransitionStyle = UIModalTransitionStyleCrossDissolve;
+    [host presentViewController:sheet animated:YES completion:nil];
 }
 
 void LCUpdaterStyleSettingsCell(UITableViewCell *cell) {
@@ -15549,6 +15745,12 @@ UIView *LCMakeAppSummaryHeader(CGFloat width,
             }];
         }
     }
+    UILabel *kicker = [[UILabel alloc] init];
+    kicker.translatesAutoresizingMaskIntoConstraints = NO;
+    kicker.font = [UIFont systemFontOfSize:12
+        weight:UIFontWeightBold];
+    kicker.textColor = LCUpdaterAccentColor();
+    kicker.text = [LCLocalized(@"App") uppercaseString];
     UILabel *title = [[UILabel alloc] init];
     title.translatesAutoresizingMaskIntoConstraints = NO;
     title.font = [UIFont systemFontOfSize:28 weight:UIFontWeightHeavy];
@@ -15740,11 +15942,13 @@ UIView *LCMakeAppSummaryHeader(CGFloat width,
     // right by itself. Title beside the icon truncates before
     // the row, meta lines full width below the icon row. No
     // full-width bars.
-    UIStackView *text = [[UIStackView alloc] initWithArrangedSubviews:@[title, tagline, metaLine, status]];
+    UIStackView *text = [[UIStackView alloc] initWithArrangedSubviews:@[kicker, title, tagline, metaLine, status]];
     text.axis = UILayoutConstraintAxisVertical;
     text.spacing = 4;
     text.translatesAutoresizingMaskIntoConstraints = NO;
-    icon.hidden = YES;
+    icon.layer.cornerRadius = 12;
+    icon.layer.cornerCurve = kCACornerCurveContinuous;
+    icon.clipsToBounds = YES;
     [card addSubview:icon];
     [card addSubview:text];
     if (primaryButton) {
@@ -15755,11 +15959,11 @@ UIView *LCMakeAppSummaryHeader(CGFloat width,
     }
     [wrap addSubview:card];
     NSMutableArray<NSLayoutConstraint *> *constraints = [NSMutableArray arrayWithArray:@[
-        [icon.widthAnchor constraintEqualToConstant:0],
-        [icon.heightAnchor constraintEqualToConstant:0],
+        [icon.widthAnchor constraintEqualToConstant:44],
+        [icon.heightAnchor constraintEqualToConstant:44],
         [icon.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:0],
-        [icon.topAnchor constraintEqualToAnchor:card.topAnchor constant:kCellPaddingY],
-        [text.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:0],
+        [icon.topAnchor constraintEqualToAnchor:card.topAnchor constant:12],
+        [text.leadingAnchor constraintEqualToAnchor:icon.trailingAnchor constant:12],
         [text.topAnchor constraintEqualToAnchor:card.topAnchor constant:12],
         [text.bottomAnchor constraintLessThanOrEqualToAnchor:card.bottomAnchor constant:-kCellPaddingY],
         [icon.bottomAnchor constraintLessThanOrEqualToAnchor:card.bottomAnchor constant:-kCellPaddingY],

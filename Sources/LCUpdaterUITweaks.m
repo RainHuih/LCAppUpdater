@@ -1497,6 +1497,47 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     }
     return self;
 }
+- (void)presentPlusSheet {
+    __weak typeof(self) weakSelf = self;
+    NSMutableArray *items = [NSMutableArray array];
+    if (![self isFolderPage]) {
+        [items addObject:@{@"title": LCLocalized(@"Check for Updates"),
+            @"symbol": @"arrow.clockwise",
+            @"handler": ^{ [weakSelf checkAllTapped]; }}];
+        [items addObject:@{@"title": LCLocalized(@"New Folder"),
+            @"symbol": @"folder",
+            @"handler": ^{ [weakSelf createFolderTapped]; }}];
+    }
+    [items addObjectsFromArray:@[
+        @{@"title": LCLocalized(@"Import from Files"),
+          @"symbol": @"square.and.arrow.down",
+          @"handler": ^{ [weakSelf importFromFileTapped]; }},
+        @{@"title": LCLocalized(@"Import from URL"),
+          @"symbol": @"link",
+          @"handler": ^{ [weakSelf importFromURLTapped]; }},
+        @{@"title": LCLocalized(@"Search / Import from GitHub"),
+          @"symbol": @"magnifyingglass",
+          @"handler": ^{ [weakSelf importFromGitHubTapped]; }},
+    ]];
+    if ([self hasSelectableTweaks]) {
+        [items addObject:@{@"title":
+            LCLocalized(@"Select to Enable/Disable…"),
+            @"symbol": @"checkmark.circle",
+            @"handler": ^{ [weakSelf beginBatchSelect]; }}];
+    }
+    [items addObjectsFromArray:@[
+        @{@"title": LCLocalized(@"Back Up All Tweaks"),
+          @"symbol": @"archivebox",
+          @"handler": ^{ [weakSelf backupAllTweaks]; }},
+        @{@"title": LCLocalized(@"Restore from Backup…"),
+          @"symbol": @"arrow.counterclockwise",
+          @"handler": ^{ [weakSelf restoreFromBackup]; }},
+        @{@"title": LCLocalized(@"Sign Current Folder"),
+          @"symbol": @"signature",
+          @"handler": ^{ [weakSelf signAllTapped]; }},
+    ]];
+    LCUpdaterPresentPlusSheet(self, items);
+}
 - (void)viewDidLoad {
     [super viewDidLoad];
     if ([self isKindOfClass:[UITableViewController class]]) {
@@ -2293,7 +2334,6 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     /// fresh page / next launch asks again.
     NSMutableSet<NSString *> *_orphanDeferredPairs;
     NSMutableSet<NSString *> *_batchSelectedPaths;
-    UIMenu *_plusMenu;
     UIView *_batchBar;
     NSLayoutConstraint *_batchBarBottomConstraint;
     UIButton *_batchEnableButton;
@@ -2301,7 +2341,6 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     UILabel *_batchCountLabel;
     CGFloat _batchBarContentInset; // bottom inset we applied, for restore
     CGFloat _keyboardBottomInset; // keyboard overlap, same restore rule
-    UIAction *_selectAction;
     BOOL _backingUp;
     UIRefreshControl *_refresh;
     // Update-source failures live in the manager's shared store
@@ -2455,70 +2494,6 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     _menuItem.enabled = enabled;
     _searchPlusButton.enabled = enabled;
 }
-- (UIMenu *)plusMenu {
-    // Lazy: native container reads this before our view loads
-    // (initial page is not Tweaks), so building only in
-    // viewDidLoad left the switcher-row "+" menu nil.
-    if (!_plusMenu) { [self buildPlusMenu]; }
-    return _plusMenu;
-}
-- (void)buildPlusMenu {
-    if (_plusMenu) { return; }
-    __weak typeof(self) weakSelf = self;
-    UIAction *createFolderAction = nil;
-    if (![self isFolderPage]) {
-        createFolderAction = [UIAction actionWithTitle:LCLocalized(@"New Folder")
-                                                 image:[UIImage systemImageNamed:@"folder"]
-                                            identifier:nil
-                                               handler:^(__unused __kindof UIAction *action) { [weakSelf createFolderTapped]; }];
-    }
-    NSMutableArray<UIMenuElement *> *menuChildren = [NSMutableArray arrayWithArray:@[
-        [UIAction actionWithTitle:LCLocalized(@"Import from Files")
-                            image:[UIImage systemImageNamed:@"square.and.arrow.down"]
-                       identifier:nil
-                          handler:^(__unused __kindof UIAction *action) { [weakSelf importFromFileTapped]; }],
-        [UIAction actionWithTitle:LCLocalized(@"Import from URL")
-                            image:[UIImage systemImageNamed:@"link"]
-                       identifier:nil
-                          handler:^(__unused __kindof UIAction *action) { [weakSelf importFromURLTapped]; }],
-        [UIAction actionWithTitle:LCLocalized(@"Search / Import from GitHub")
-                            image:[UIImage systemImageNamed:@"magnifyingglass"]
-                       identifier:nil
-                          handler:^(__unused __kindof UIAction *action) { [weakSelf importFromGitHubTapped]; }],
-        (_selectAction = [UIAction actionWithTitle:LCLocalized(@"Select to Enable/Disable…")
-                            image:[UIImage systemImageNamed:@"checkmark.circle"]
-                       identifier:nil
-                          handler:^(__unused __kindof UIAction *action) { [weakSelf beginBatchSelect]; }]),
-        [UIAction actionWithTitle:LCLocalized(@"Back Up All Tweaks")
-                            image:[UIImage systemImageNamed:@"archivebox"]
-                       identifier:nil
-                          handler:^(__unused __kindof UIAction *action) { [weakSelf backupAllTweaks]; }],
-        [UIAction actionWithTitle:LCLocalized(@"Restore from Backup…")
-                            image:[UIImage systemImageNamed:@"arrow.counterclockwise"]
-                       identifier:nil
-                          handler:^(__unused __kindof UIAction *action) { [weakSelf restoreFromBackup]; }],
-        [UIAction actionWithTitle:LCLocalized(@"Sign Current Folder")
-                            image:[UIImage systemImageNamed:@"signature"]
-                       identifier:nil
-                          handler:^(__unused __kindof UIAction *action) { [weakSelf signAllTapped]; }]
-    ]];
-    if (createFolderAction) {
-        [menuChildren insertObject:createFolderAction atIndex:0];
-    }
-    if (![self isFolderPage]) {
-        // Native root has no toolbar check button (search row
-        // + "+" only), so the plus menu carries the check
-        // entry; the modal root keeps its toolbar button and
-        // gains the same menu item. No layout change.
-        [menuChildren insertObject:
-            [UIAction actionWithTitle:LCLocalized(@"Check for Updates")
-                                image:[UIImage systemImageNamed:@"arrow.clockwise"]
-                           identifier:nil
-                              handler:^(__unused __kindof UIAction *action) { [weakSelf checkAllTapped]; }]
-                           atIndex:0];
-    }
-    _plusMenu = [UIMenu menuWithTitle:@"" children:menuChildren];
-}
 - (void)viewDidLoad {
     [super viewDidLoad];
     if ([self isKindOfClass:[UITableViewController class]]) {
@@ -2542,9 +2517,11 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
                                                     target:self
                                                     action:@selector(checkAllTapped)];
     _checkAllItem.accessibilityLabel = LCLocalized(@"Check for Updates");
-    [self buildPlusMenu];
     _menuItem = [[UIBarButtonItem alloc]
-        initWithImage:[UIImage systemImageNamed:@"plus"] menu:_plusMenu];
+        initWithImage:[UIImage systemImageNamed:@"plus"]
+                style:UIBarButtonItemStylePlain
+               target:self
+               action:@selector(presentPlusSheet)];
     _menuItem.accessibilityLabel = LCLocalized(@"Add");
     BOOL nativeRoot = ![self isFolderPage] && LCUpdaterIsNativeEmbedded(self);
     if (!nativeRoot) {
@@ -2562,8 +2539,9 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
         _searchBar.translatesAutoresizingMaskIntoConstraints = NO;
         UIButton *plus = LCUpdaterMakeGroupedPlusButton(LCLocalized(@"Add"));
         _searchPlusButton = plus;
-        plus.menu = _plusMenu;
-        plus.showsMenuAsPrimaryAction = YES;
+        [plus addTarget:self
+            action:@selector(presentPlusSheet)
+            forControlEvents:UIControlEventTouchUpInside];
         [self updatePlusEnabled];
         UIStackView *searchRow = [[UIStackView alloc]
             initWithArrangedSubviews:@[_searchBar, plus]];
@@ -3696,8 +3674,6 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     return NO;
 }
 - (void)refreshSelectActionAvailability {
-    _selectAction.attributes = [self hasSelectableTweaks]
-        ? 0 : UIMenuElementAttributesDisabled;
 }
 /// Recommended section: root page only, hidden while
 /// searching so results stay installed-only.
@@ -8025,9 +8001,11 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
                                &cleanedName, nil);
     UIView *icon = [[UIView alloc] init];
     icon.translatesAutoresizingMaskIntoConstraints = NO;
-    icon.backgroundColor = item.isFolder
+    UIColor *tileTint = item.isFolder
         ? LCUpdaterAccentColor()
         : LCUpdaterTweakTileColor(cleanedName);
+    icon.backgroundColor =
+        [tileTint colorWithAlphaComponent:0.14];
     icon.layer.cornerRadius = 12;
     icon.layer.cornerCurve = kCACornerCurveContinuous;
     NSString *glyphName = item.isFolder ? @"folder.fill"
@@ -8038,9 +8016,15 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
         initWithImage:[UIImage systemImageNamed:glyphName]];
     glyph.translatesAutoresizingMaskIntoConstraints = NO;
     glyph.contentMode = UIViewContentModeScaleAspectFit;
-    glyph.tintColor = [UIColor whiteColor];
+    glyph.tintColor = tileTint;
     [icon addSubview:glyph];
 
+    UILabel *kicker = [[UILabel alloc] init];
+    kicker.translatesAutoresizingMaskIntoConstraints = NO;
+    kicker.font = [UIFont systemFontOfSize:12
+        weight:UIFontWeightBold];
+    kicker.textColor = LCUpdaterAccentColor();
+    kicker.text = [LCLocalized(@"Tweak") uppercaseString];
     UILabel *title = [[UILabel alloc] init];
     title.translatesAutoresizingMaskIntoConstraints = NO;
     title.font = [UIFont systemFontOfSize:28 weight:UIFontWeightHeavy];
@@ -8090,18 +8074,17 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
         status.textColor = LCUpdaterTileOrangeColor();
     }
 
-    UIStackView *text = [[UIStackView alloc] initWithArrangedSubviews:@[title, path, status]];
+    UIStackView *text = [[UIStackView alloc] initWithArrangedSubviews:@[kicker, title, path, status]];
     text.axis = UILayoutConstraintAxisVertical;
     text.spacing = 4;
     text.translatesAutoresizingMaskIntoConstraints = NO;
 
-    icon.hidden = YES;
     [card addSubview:icon];
     [card addSubview:text];
     [wrap addSubview:card];
     [NSLayoutConstraint activateConstraints:@[
-        [icon.widthAnchor constraintEqualToConstant:0],
-        [icon.heightAnchor constraintEqualToConstant:0],
+        [icon.widthAnchor constraintEqualToConstant:44],
+        [icon.heightAnchor constraintEqualToConstant:44],
         [glyph.widthAnchor constraintEqualToConstant:24],
         [glyph.heightAnchor constraintEqualToConstant:24],
         [glyph.centerXAnchor constraintEqualToAnchor:icon.centerXAnchor],
@@ -8109,7 +8092,7 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
         [icon.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:0],
         [icon.centerYAnchor constraintEqualToAnchor:card.centerYAnchor],
         [icon.topAnchor constraintGreaterThanOrEqualToAnchor:card.topAnchor constant:kCellPaddingY],
-        [text.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:0],
+        [text.leadingAnchor constraintEqualToAnchor:icon.trailingAnchor constant:12],
         [text.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:0],
         [text.topAnchor constraintEqualToAnchor:card.topAnchor constant:kCellPaddingY],
         [text.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-kCellPaddingY],

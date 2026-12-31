@@ -306,7 +306,6 @@ extern const CGFloat kCurrentBadgeHeight;
 /// actions all lead here, so there is one flow to learn.
 /// Root "+" menu; native root puts the button beside its
 /// search field (beta.15, like Sources), modal uses nav item.
-@property (nonatomic, readonly, nullable) UIMenu *plusMenu;
 - (void)importFromGitHubTapped;
 - (void)importFromGitHubRepo:(nullable NSString *)repo;
 @end
@@ -1314,7 +1313,18 @@ UIImage *LCUpdaterIconTileImageSized(NSString *symbol,
                                      CGFloat radius);
 void LCUpdaterSetCellIconTile(UITableViewCell *cell,
                               NSString *symbol, UIColor *tint);
+/// Light-fill variant (Settings bricks): tint at 14% +
+/// tint glyph, no saturated solid.
+void LCUpdaterSetCellIconTileLight(UITableViewCell *cell,
+                                   NSString *symbol, UIColor *tint);
 void LCUpdaterHideCellIconTile(UITableViewCell *cell);
+/// Plus-menu bottom sheet (prototype plus-menu.html, Hui
+/// 2026-12-31): floating white-glass sheet r24 inset16,
+/// large rows 60 / tile44 accent-fill / name16 / sub12 /
+/// chevron36, Cancel 48. Items: dicts title/sub/symbol/
+/// handler(block). Same sheet for every "+" entry.
+void LCUpdaterPresentPlusSheet(UIViewController *host,
+    NSArray<NSDictionary<NSString *, id> *> *items);
 /// Shared iOS-Settings row styling: compact margins, 16pt
 /// title / 13pt detail, no stock image, tile hidden, separator
 /// aligned to the text column. Call before LCUpdaterSetCellIconTile.

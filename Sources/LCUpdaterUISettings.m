@@ -526,7 +526,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     cell.accessoryView = nil;
     switch (indexPath.row) {
         case 0:
-            LCUpdaterSetCellIconTile(cell, @"person.crop.circle",
+            LCUpdaterSetCellIconTileLight(cell, @"person.crop.circle",
                                      LCUpdaterAccentColor());
             cell.textLabel.text = LCLocalized(@"Account Optional");
             cell.detailTextLabel.text =
@@ -534,7 +534,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
                              @"the expected user.");
             break;
         case 1:
-            LCUpdaterSetCellIconTile(cell, @"gauge",
+            LCUpdaterSetCellIconTileLight(cell, @"gauge",
                                      LCUpdaterTileOrangeColor());
             cell.textLabel.text = LCLocalized(@"Rate Limit");
             cell.detailTextLabel.text =
@@ -542,7 +542,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
                              @"limited to 60 requests/hour.");
             break;
         case 2:
-            LCUpdaterSetCellIconTile(cell, @"lock.shield",
+            LCUpdaterSetCellIconTileLight(cell, @"lock.shield",
                                      LCUpdaterTilePurpleColor());
             cell.textLabel.text = LCLocalized(@"Private Repos");
             cell.detailTextLabel.text =
@@ -552,14 +552,14 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
                              @"permissions.");
             break;
         case 3:
-            LCUpdaterSetCellIconTile(cell, @"key.fill",
+            LCUpdaterSetCellIconTileLight(cell, @"key.fill",
                                      LCUpdaterSuccessTextColor());
             cell.textLabel.text = LCLocalized(@"Stored in Keychain");
             cell.detailTextLabel.text =
                 LCLocalized(@"The token is stored in the Keychain.");
             break;
         default:
-            LCUpdaterSetCellIconTile(cell,
+            LCUpdaterSetCellIconTileLight(cell,
                                      @"exclamationmark.triangle",
                                      LCUpdaterDangerColor());
             cell.textLabel.text = LCLocalized(@"Plaintext Fallback");
@@ -795,7 +795,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         // and the provider/key/base/model rows below are
         // disabled (values retained) so a disabled feature
         // cannot fire model fetches or key edits.
-        LCUpdaterSetCellIconTile(cell, @"character.bubble",
+        LCUpdaterSetCellIconTileLight(cell, @"character.bubble",
                                  LCUpdaterAccentColor());
         cell.textLabel.text = LCLocalized(@"Enable Translation");
         cell.detailTextLabel.text = nil;
@@ -804,20 +804,20 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
             LCUpdaterTranslationEnabled(),
             LCLocalized(@"Enable Translation"));
     } else if (indexPath.section == 1) {
-        LCUpdaterSetCellIconTile(cell, @"trash",
+        LCUpdaterSetCellIconTileLight(cell, @"trash",
                                  LCUpdaterDangerColor());
         cell.textLabel.text = LCLocalized(@"Clear Translation Cache");
         cell.textLabel.textColor = LCUpdaterDangerColor();
         cell.detailTextLabel.text = nil;
         cell.accessoryType = UITableViewCellAccessoryNone;
     } else if (indexPath.row == 1) {
-        LCUpdaterSetCellIconTile(cell, @"building.2",
+        LCUpdaterSetCellIconTileLight(cell, @"building.2",
                                  LCUpdaterAccentColor());
         cell.textLabel.text = LCLocalized(@"Provider");
         cell.detailTextLabel.text =
             [self providerDisplayName:LCUpdaterTranslationProvider()];
     } else if (indexPath.row == 2) {
-        LCUpdaterSetCellIconTile(cell, @"key.fill",
+        LCUpdaterSetCellIconTileLight(cell, @"key.fill",
                                  LCUpdaterTileOrangeColor());
         cell.textLabel.text = @"API Key";
         // A stored-but-unusable key (bound to another origin,
@@ -864,13 +864,13 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
                 break;
         }
     } else if (indexPath.row == 3) {
-        LCUpdaterSetCellIconTile(cell, @"link",
+        LCUpdaterSetCellIconTileLight(cell, @"link",
                                  LCUpdaterAccentColor());
         cell.textLabel.text = LCLocalized(@"API Base URL");
         cell.detailTextLabel.text = LCUpdaterTranslationBaseURL()
             ?: LCLocalized(@"Not configured");
     } else {
-        LCUpdaterSetCellIconTile(cell, @"cpu",
+        LCUpdaterSetCellIconTileLight(cell, @"cpu",
                                  LCUpdaterTilePurpleColor());
         cell.textLabel.text = LCLocalized(@"Model");
         cell.detailTextLabel.text = _fetchingModels
@@ -2071,8 +2071,18 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
                     @"Last checked %@", ago)];
         }
     }
+    // Kicker short version only (prototype
+    // "2.1-beta.14 · Beta on · Sync on"): strip any
+    // "-dev.<timestamp>.<sha>" build suffix so the
+    // line never truncates on device.
+    NSString *shortVersion = LCUpdaterVersion;
+    NSRange devRange = [shortVersion rangeOfString:@"-dev."];
+    if (devRange.location != NSNotFound) {
+        shortVersion = [shortVersion
+            substringToIndex:devRange.location];
+    }
     NSMutableArray<NSString *> *kickerParts =
-        [NSMutableArray arrayWithObject:LCUpdaterVersion];
+        [NSMutableArray arrayWithObject:shortVersion];
     if (LCUpdaterBetaChannelEnabled()) {
         [kickerParts addObject:LCLocalized(@"Beta on")];
     }
@@ -2220,7 +2230,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
     if (_settingsPage != 0) return nil;
     switch (section) {
-        case 0: return LCLocalized(@"Update Checks");
+        case 0: return LCLocalized(@"Updates");
         case 1: return LCLocalized(@"Sources");
         default: return LCLocalized(@"Data");
     }
@@ -2277,7 +2287,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
 /// Leading icon tile for a Settings row. Call after
 /// styleSettingsCell:.
 - (void)setSettingsRowIcon:(UITableViewCell *)cell symbol:(NSString *)symbol tint:(UIColor *)tint {
-    LCUpdaterSetCellIconTile(cell, symbol, tint);
+    LCUpdaterSetCellIconTileLight(cell, symbol, tint);
 }
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)displayIndexPath {
     NSIndexPath *indexPath = [self settingsLogicalIndexPath:displayIndexPath];
