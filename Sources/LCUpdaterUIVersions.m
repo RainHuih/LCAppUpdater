@@ -278,20 +278,16 @@ static BOOL LCNotesExceedsLines(NSString *text,
         [self.contentView addSubview:header];
         _notesBox = [[LCUpdaterNotesBoxView alloc] init];
         _notesBox.hidden = YES;
-        // Expanded box full width left16 (Hui 2026-12-31
-        // A); meta/notes/actions keep text column x72 via
-        // 56pt stack margins (72-16).
+        // Versions box indented left72 text column
+        // (width B); What's New/About box left16.
         UIStackView *textStack = [[UIStackView alloc]
             initWithArrangedSubviews:@[_metaLabel,
                                        _notesLabel]];
         textStack.axis = UILayoutConstraintAxisVertical;
         textStack.alignment = UIStackViewAlignmentLeading;
         textStack.spacing = 4;
-        textStack.layoutMargins =
-            UIEdgeInsetsMake(0, 56, 0, 0);
-        textStack.layoutMarginsRelativeArrangement = YES;
         textStack.translatesAutoresizingMaskIntoConstraints = NO;
-        // Less/Translate at left16 with the box.
+        // Less/Translate left72 aligned with box.
         UIStackView *body = [[UIStackView alloc] initWithArrangedSubviews:@[textStack, _notesBox, notesActions]];
         body.axis = UILayoutConstraintAxisVertical;
         body.alignment = UIStackViewAlignmentLeading;
@@ -313,13 +309,13 @@ static BOOL LCNotesExceedsLines(NSString *text,
             [header.heightAnchor constraintGreaterThanOrEqualToConstant:20],
             [_actionButton.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-kCellMargin],
             [_actionButton.centerYAnchor constraintEqualToAnchor:header.centerYAnchor],
-            [body.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor constant:kCellMargin],
+            [body.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor constant:72],
             [body.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-kCellMargin],
             [body.topAnchor constraintEqualToAnchor:header.bottomAnchor constant:4],
             [body.bottomAnchor constraintEqualToAnchor:self.contentView.bottomAnchor constant:-kCellPaddingY],
             [textStack.widthAnchor constraintEqualToAnchor:body.widthAnchor],
-            [_metaLabel.widthAnchor constraintEqualToAnchor:body.widthAnchor constant:-56],
-            [_notesLabel.widthAnchor constraintEqualToAnchor:body.widthAnchor constant:-56],
+            [_metaLabel.widthAnchor constraintEqualToAnchor:body.widthAnchor],
+            [_notesLabel.widthAnchor constraintEqualToAnchor:body.widthAnchor],
             [_notesBox.widthAnchor constraintEqualToAnchor:body.widthAnchor],
             [notesActions.widthAnchor constraintEqualToAnchor:body.widthAnchor]
         ]];
@@ -5795,7 +5791,7 @@ typedef struct {
         if (notesFull) {
             [cell.notesBox configureWithAttributedText:
                 presentation[@"attributed"]
-                width:self.tableView.bounds.size.width - 32];
+                width:self.tableView.bounds.size.width - 88];
         }
         [cell setNotesExpanded:notesFull
                        hasMore:[presentation[@"hasMore"]
