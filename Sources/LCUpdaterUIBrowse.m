@@ -4744,7 +4744,7 @@ static NSString *LCUpdaterBrowseShortAgo(NSDate *date) {
     NSArray<LCInstalledApp *> *_installed;
 }
 - (instancetype)initWithRepo:(LCGitHubRepo *)repo installed:(NSArray<LCInstalledApp *> *)installed {
-    self = [super initWithStyle:UITableViewStylePlain];
+    self = [super initWithStyle:UITableViewStyleGrouped];
     if (self) {
         _repo = repo;
         _installed = [installed copy] ?: @[];

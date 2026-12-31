@@ -2944,7 +2944,7 @@ void LCUpdaterInstallAppListSurfaces(
         UICollectionView **outCollectionView,
         UIRefreshControl **outTableRefresh,
         UIRefreshControl **outCollectionRefresh) {
-    UITableView *tableView = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStylePlain];
+    UITableView *tableView = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStyleGrouped];
     tableView.translatesAutoresizingMaskIntoConstraints = NO;
     tableView.dataSource = (id<UITableViewDataSource>)host;
     tableView.delegate = (id<UITableViewDelegate>)host;
@@ -2955,7 +2955,11 @@ void LCUpdaterInstallAppListSurfaces(
     tableView.estimatedRowHeight = estimatedRowHeight;
     tableView.sectionHeaderHeight = sectionHeaderHeight;
     tableView.sectionFooterHeight = 12;
-    tableView.estimatedSectionHeaderHeight = sectionHeaderHeight;
+    // Delegate header heights are 40 titled / 12 untitled /
+    // 0 hero; estimating the passed 12/24 clipped the
+    // first row name under the header (Hui 2026-12-31).
+    tableView.estimatedSectionHeaderHeight = 40;
+    LCUpdaterHideScrollEdgeEffects(tableView);
     tableView.estimatedSectionFooterHeight = 12;
     tableView.tableHeaderView = nil;
     [tableView registerClass:[LCUpdaterAppCell class] forCellReuseIdentifier:@"app"];
@@ -2979,6 +2983,7 @@ void LCUpdaterInstallAppListSurfaces(
     collectionView.prefetchDataSource =
         (id<UICollectionViewDataSourcePrefetching>)host;
     collectionView.backgroundColor = LCUpdaterPaperColor();
+    LCUpdaterHideScrollEdgeEffects(collectionView);
     collectionView.alwaysBounceVertical = YES;
     [collectionView registerClass:[LCUpdaterBrowseGridCell class] forCellWithReuseIdentifier:@"grid"];
     UIRefreshControl *collectionRefresh = [[UIRefreshControl alloc] init];
@@ -5466,9 +5471,9 @@ const CGFloat kLCPageMargin = 16;
 UIView *LCUpdaterSectionHeaderView(NSString *title) {
     if (!title.length) { return nil; }
     UIView *header = [[UIView alloc] init];
-    // Opaque paper, own bounds only: plain-style sticky
-    // headers otherwise get the system frosted material
-    // over the previous row (Hui 2026-12-31, mask deleted).
+    // Opaque paper, own bounds only. Grouped style keeps
+    // headers non-sticky (prototype: no sticky header,
+    // no frosted mask; Hui 2026-12-31).
     header.backgroundColor = LCUpdaterPaperColor();
     UILabel *label = [[UILabel alloc] init];
     label.translatesAutoresizingMaskIntoConstraints = NO;
@@ -5548,6 +5553,11 @@ UIColor *LCUpdaterSeparatorColor(void) {
 }
 void LCUpdaterApplyPrototypeTableStyle(UITableView *tableView) {
     if (!tableView) { return; }
+    // No scroll-edge blur anywhere (prototype has none;
+    // Hui 2026-12-31: frosted band over the previous row).
+    // Tables are grouped style so section headers never
+    // stick; this kills the iOS 26 edge effect layer.
+    LCUpdaterHideScrollEdgeEffects(tableView);
     tableView.backgroundColor = LCUpdaterPaperColor();
     tableView.separatorColor = LCUpdaterSeparatorColor();
     tableView.separatorInset = UIEdgeInsetsMake(0, 16, 0, 16);
@@ -10729,7 +10739,7 @@ static void LCUpdaterPushTranslationSettings(UIViewController *host) {
     }
     LCUpdaterTranslationSettingsViewController *settings =
         [[LCUpdaterTranslationSettingsViewController alloc]
-            initWithStyle:UITableViewStylePlain];
+            initWithStyle:UITableViewStyleGrouped];
     [nav pushViewController:settings animated:YES];
 }
 

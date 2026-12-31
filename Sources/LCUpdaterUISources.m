@@ -940,6 +940,20 @@ static CGFloat LCUpdaterFixedAppRowHeight(void) {
     }
     return LCLocalizedFormat(@"GitHub repositories · %lu", (unsigned long)_snapshot.gitHubStatuses.count);
 }
+// Prototype section header (16/700 ink, non-sticky
+// grouped): title-only system headers rendered gray
+// uppercase and, in plain style, frosted sticky.
+- (CGFloat)tableView:(UITableView *)tableView
+    heightForHeaderInSection:(NSInteger)section {
+    return [self tableView:tableView
+        titleForHeaderInSection:section].length ? 40 : 0;
+}
+- (UIView *)tableView:(UITableView *)tableView
+    viewForHeaderInSection:(NSInteger)section {
+    return LCUpdaterSectionHeaderView(
+        [self tableView:tableView
+            titleForHeaderInSection:section]);
+}
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     return nil; // Status facts are list rows now, no prose footer
 }
@@ -1347,7 +1361,7 @@ void LCUpdaterOpenSourceManagement(id<LCUpdaterPageContainer> tabs) {
             return;
         }
     }
-    LCUpdaterSourcesViewController *page = [[LCUpdaterSourcesViewController alloc] initWithStyle:UITableViewStylePlain];
+    LCUpdaterSourcesViewController *page = [[LCUpdaterSourcesViewController alloc] initWithStyle:UITableViewStyleGrouped];
     [nav pushViewController:page animated:YES];
 }
 
@@ -1463,7 +1477,7 @@ static NSUInteger LCUpdaterDisplayedAppsHash(
     NSString *_cachedRowHeightCategory;
 }
 - (instancetype)initWithStatus:(LCSourceStatus *)status repo:(LCGitHubRepo *)repo {
-    self = [super initWithStyle:UITableViewStylePlain];
+    self = [super initWithStyle:UITableViewStyleGrouped];
     if (self) {
         _status = status;
         _repo = repo;
@@ -2411,6 +2425,20 @@ static NSUInteger LCUpdaterDisplayedAppsHash(
         return LCLocalized(@"Manage");
     }
     return LCLocalizedFormat(@"Apps · %lu", (unsigned long)_displayedApps.count);
+}
+// Prototype section header (16/700 ink, non-sticky
+// grouped): title-only system headers rendered gray
+// uppercase and, in plain style, frosted sticky.
+- (CGFloat)tableView:(UITableView *)tableView
+    heightForHeaderInSection:(NSInteger)section {
+    return [self tableView:tableView
+        titleForHeaderInSection:section].length ? 40 : 0;
+}
+- (UIView *)tableView:(UITableView *)tableView
+    viewForHeaderInSection:(NSInteger)section {
+    return LCUpdaterSectionHeaderView(
+        [self tableView:tableView
+            titleForHeaderInSection:section]);
 }
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (section == 0) {

@@ -7543,7 +7543,7 @@ static void *LCUpdaterPluginTabsKVOContext =
 - (UIViewController *)makeSettingsViewController {
     LCUpdaterTokenViewController *settings =
         [[LCUpdaterTokenViewController alloc]
-            initWithStyle:UITableViewStylePlain];
+            initWithStyle:UITableViewStyleGrouped];
     settings.title = LCLocalized(@"Settings");
     return settings;
 }
@@ -7670,7 +7670,7 @@ static void *LCUpdaterPluginTabsKVOContext =
     LCUpdaterInstalledViewController *installed = [[LCUpdaterInstalledViewController alloc] init];
     LCUpdaterBrowseViewController *browse = [[LCUpdaterBrowseViewController alloc] init];
     LCUpdaterTweaksViewController *tweaks = [[LCUpdaterTweaksViewController alloc] initWithFolder:nil];
-    LCUpdaterTokenViewController *settings = [[LCUpdaterTokenViewController alloc] initWithStyle:UITableViewStylePlain];
+    LCUpdaterTokenViewController *settings = [[LCUpdaterTokenViewController alloc] initWithStyle:UITableViewStyleGrouped];
     UIImage *img1 = [UIImage systemImageNamed:@"arrow.down"];
     UIImage *img2 = [UIImage systemImageNamed:@"tray.full"];
     UIImage *img3 = [UIImage systemImageNamed:@"puzzlepiece"];

@@ -280,6 +280,7 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
     NSUInteger _counts[4];
     UIView *_headerContainer;
     UIView *_pageHeader;
+    BOOL _pageHeaderSkeleton;
     NSString *_lastWarningToastText;
     NSDate *_lastWarningToastAt;
     NSUInteger _warningToastGeneration;
@@ -1751,6 +1752,20 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
             .availableTweakUpdateCount;
     BOOL selfNewer =
         [LCUpdaterSelfUpdate sharedUpdater].latestInfo.isNewer;
+    if (!_snapshot) {
+        // Cold-start skeleton, same height as the real
+        // header: weekday kicker + placeholder meta line.
+        // No fake 0 counts / "Up to date" (Hui video
+        // 2026-12-31); the one loading line is the empty
+        // cell's "Reading Installed Apps".
+        _pageHeaderSkeleton = YES;
+        _headerContainer.hidden = YES;
+        LCUpdaterUpdatePageHeader(_pageHeader, weekday,
+            LCLocalized(@"Updates"), @"— · — · —");
+        return;
+    }
+    BOOL wasSkeleton = _pageHeaderSkeleton;
+    _pageHeaderSkeleton = NO;
     LCUpdaterUpdatePageHeader(_pageHeader, kicker,
         LCLocalized(@"Updates"),
         LCLocalizedFormat(
@@ -1762,6 +1777,14 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
             (unsigned long)_counts[3],
             selfNewer ? LCLocalized(@"self update")
                       : LCLocalized(@"self current")));
+    if (wasSkeleton) {
+        // Whole header fades in once when first data lands,
+        // not kicker/meta in two steps (UI ruling).
+        _pageHeader.alpha = 0;
+        [UIView animateWithDuration:0.25 animations:^{
+            self->_pageHeader.alpha = 1;
+        }];
+    }
     // Same-value skip (Browse parity): every apply tore
     // the header down and rebuilt it unchanged.
     NSString *signature = [NSString stringWithFormat:
@@ -3566,7 +3589,7 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
 
 - (instancetype)initWithApp:(LCInstalledApp *)app match:(LCAppUpdateMatch *)match {
     _manageTimingStart = [NSDate timeIntervalSinceReferenceDate];
-    self = [super initWithStyle:UITableViewStylePlain];
+    self = [super initWithStyle:UITableViewStyleGrouped];
     if (self) {
         _app = app;
         _match = match;
@@ -4471,6 +4494,20 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
     return nil;
 }
 
+// Prototype section header (16/700 ink, non-sticky
+// grouped): title-only system headers rendered gray
+// uppercase and, in plain style, frosted sticky.
+- (CGFloat)tableView:(UITableView *)tableView
+    heightForHeaderInSection:(NSInteger)section {
+    return [self tableView:tableView
+        titleForHeaderInSection:section].length ? 40 : 0;
+}
+- (UIView *)tableView:(UITableView *)tableView
+    viewForHeaderInSection:(NSInteger)section {
+    return LCUpdaterSectionHeaderView(
+        [self tableView:tableView
+            titleForHeaderInSection:section]);
+}
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     (void)tableView;
     (void)section;

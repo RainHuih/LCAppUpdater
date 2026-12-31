@@ -488,7 +488,7 @@ typedef NS_ENUM(NSInteger, LCSyncPasswordMode) {
 - (instancetype)initWithMode:(LCSyncPasswordMode)mode
                   onFinished:(void (^)(BOOL, BOOL, NSDictionary *,
                                        NSString *))onFinished {
-    self = [super initWithStyle:UITableViewStylePlain];
+    self = [super initWithStyle:UITableViewStyleGrouped];
     if (self) {
         _mode = mode;
         _onFinished = [onFinished copy];
@@ -957,7 +957,7 @@ static NSNumber *LCSyncCount(NSDictionary *counts,
 }
 
 - (instancetype)init {
-    self = [super initWithStyle:UITableViewStylePlain];
+    self = [super initWithStyle:UITableViewStyleGrouped];
     if (self) {
         _password = @"";
         _confirm = @"";

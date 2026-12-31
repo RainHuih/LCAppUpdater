@@ -990,7 +990,16 @@ static UIColor *LCSourceLetterTileColor(NSString *name) {
     _card.translatesAutoresizingMaskIntoConstraints = NO;
     _card.layer.cornerRadius = 24;
     _card.layer.masksToBounds = YES;
+    // Purple base under the gradient: first frame (cached
+    // snapshot paint) showed white hero text on paper for
+    // ~2.5s until a later reload laid the gradient out
+    // (Hui cold-start video 2026-12-31). The card must
+    // read purple from frame one; gradient refines it.
+    _card.backgroundColor = LCUpdaterAccentSolidColor();
     _gradient = [CAGradientLayer layer];
+    _gradient.actions = @{@"bounds": [NSNull null],
+                          @"position": [NSNull null],
+                          @"contents": [NSNull null]};
     _gradient.colors = @[
         (id)LCUpdaterAccentSolidColor().CGColor,
         (id)LCUpdaterTilePurpleColor().CGColor,

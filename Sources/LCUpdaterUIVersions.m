@@ -714,7 +714,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
                         match:(LCAppUpdateMatch *)match
            bundleIdentifier:(NSString *)bundleIdentifier
                       iconURL:(NSURL *)iconURL {
-    self = [super initWithStyle:UITableViewStylePlain];
+    self = [super initWithStyle:UITableViewStyleGrouped];
     if (self) {
         _pageTitle = [title copy];
         // Title + large-title mode at init, not viewDidLoad:
@@ -3500,6 +3500,20 @@ typedef struct {
             return LCLocalizedFormat(@"Version History · %lu", (unsigned long)_versions.count);
     }
 }
+// Prototype section header (16/700 ink, non-sticky
+// grouped): title-only system headers rendered gray
+// uppercase and, in plain style, frosted sticky.
+- (CGFloat)tableView:(UITableView *)tableView
+    heightForHeaderInSection:(NSInteger)section {
+    return [self tableView:tableView
+        titleForHeaderInSection:section].length ? 40 : 0;
+}
+- (UIView *)tableView:(UITableView *)tableView
+    viewForHeaderInSection:(NSInteger)section {
+    return LCUpdaterSectionHeaderView(
+        [self tableView:tableView
+            titleForHeaderInSection:section]);
+}
 - (UIView *)tableView:(UITableView *)tableView viewForFooterInSection:(NSInteger)section {
     if ([self sectionKindAtIndex:section] != LCUpdaterVersionsSectionVersions ||
         ![self versionsCollapsed]) {
@@ -4624,7 +4638,7 @@ typedef struct {
                 isKindOfClass:[LCUpdaterTranslationSettingsViewController class]]) {
             LCUpdaterTranslationSettingsViewController *settings =
                 [[LCUpdaterTranslationSettingsViewController alloc]
-                    initWithStyle:UITableViewStylePlain];
+                    initWithStyle:UITableViewStyleGrouped];
             [nav pushViewController:settings animated:YES];
         }
         return;

@@ -1483,7 +1483,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
                    installed:(BOOL)installed
           installedUnbound:(BOOL)installedUnbound
                    onInstall:(void (^)(UIViewController *presenter))onInstall {
-    self = [super initWithStyle:UITableViewStylePlain];
+    self = [super initWithStyle:UITableViewStyleGrouped];
     if (self) {
         _repo = [repo copy];
         _fallbackDescription = [description copy];
@@ -1820,6 +1820,20 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
         default:
             return LCLocalized(@"Bundle ID & Links");
     }
+}
+// Prototype section header (16/700 ink, non-sticky
+// grouped): title-only system headers rendered gray
+// uppercase and, in plain style, frosted sticky.
+- (CGFloat)tableView:(UITableView *)tableView
+    heightForHeaderInSection:(NSInteger)section {
+    return [self tableView:tableView
+        titleForHeaderInSection:section].length ? 40 : 0;
+}
+- (UIView *)tableView:(UITableView *)tableView
+    viewForHeaderInSection:(NSInteger)section {
+    return LCUpdaterSectionHeaderView(
+        [self tableView:tableView
+            titleForHeaderInSection:section]);
 }
 - (UITableViewCell *)tableView:(UITableView *)tableView
     cellForRowAtIndexPath:(NSIndexPath *)indexPath {
@@ -2348,7 +2362,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     BOOL _cachedRowHeightBold;
 }
 - (instancetype)initWithFolder:(NSString *)relativeFolderPath {
-    self = [super initWithStyle:UITableViewStylePlain];
+    self = [super initWithStyle:UITableViewStyleGrouped];
     if (self) {
         _folder = [relativeFolderPath copy];
         _tweaks = @[];
@@ -2397,7 +2411,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     container.opaque = YES;
     UITableView *table = [[UITableView alloc]
         initWithFrame:CGRectZero
-                style:UITableViewStylePlain];
+                style:UITableViewStyleGrouped];
     table.backgroundColor = LCUpdaterPaperColor();
     table.opaque = YES;
     table.translatesAutoresizingMaskIntoConstraints = NO;
@@ -8131,7 +8145,7 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
 
 - (void)dealloc { _onChange = nil; [[NSNotificationCenter defaultCenter] removeObserver:self]; }
 - (instancetype)initWithItem:(LCUpdaterTweakItem *)item onChange:(void (^)(void))onChange {
-    self = [super initWithStyle:UITableViewStylePlain];
+    self = [super initWithStyle:UITableViewStyleGrouped];
     if (self) {
         _item = item;
         _onChange = [onChange copy];
@@ -8551,6 +8565,20 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     return nil;
 }
 
+// Prototype section header (16/700 ink, non-sticky
+// grouped): title-only system headers rendered gray
+// uppercase and, in plain style, frosted sticky.
+- (CGFloat)tableView:(UITableView *)tableView
+    heightForHeaderInSection:(NSInteger)section {
+    return [self tableView:tableView
+        titleForHeaderInSection:section].length ? 40 : 0;
+}
+- (UIView *)tableView:(UITableView *)tableView
+    viewForHeaderInSection:(NSInteger)section {
+    return LCUpdaterSectionHeaderView(
+        [self tableView:tableView
+            titleForHeaderInSection:section]);
+}
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     (void)tableView; (void)section;
     return nil;

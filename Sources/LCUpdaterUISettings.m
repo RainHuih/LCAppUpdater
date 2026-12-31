@@ -310,7 +310,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
                       options:(NSArray<NSString *> *)options
                 selectedIndex:(NSInteger)selectedIndex
                      onSelect:(void (^)(NSInteger index))onSelect {
-    self = [super initWithStyle:UITableViewStylePlain];
+    self = [super initWithStyle:UITableViewStyleGrouped];
     if (self) {
         self.title = title;
         _footer = [footer copy];
@@ -1384,7 +1384,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     NSInteger _settingsPage;
 }
 - (instancetype)initWithSettingsPage:(NSInteger)page {
-    self = [super initWithStyle:UITableViewStylePlain];
+    self = [super initWithStyle:UITableViewStyleGrouped];
     if (self) { _settingsPage = page; }
     return self;
 }
@@ -2998,7 +2998,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         return;
     }
     if (indexPath.section == 3 && indexPath.row == 0) {
-        LCUpdaterDownloadsViewController *page = [[LCUpdaterDownloadsViewController alloc] initWithStyle:UITableViewStylePlain];
+        LCUpdaterDownloadsViewController *page = [[LCUpdaterDownloadsViewController alloc] initWithStyle:UITableViewStyleGrouped];
         [self.navigationController pushViewController:page animated:YES];
         return;
     }
@@ -3021,7 +3021,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     if (indexPath.section == 10) {
         LCUpdaterTranslationSettingsViewController *page =
             [[LCUpdaterTranslationSettingsViewController alloc]
-                initWithStyle:UITableViewStylePlain];
+                initWithStyle:UITableViewStyleGrouped];
         [self.navigationController pushViewController:page animated:YES];
         return;
     }
@@ -3042,21 +3042,21 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     if (indexPath.section == 6 && indexPath.row == 2) {
         LCUpdaterStorageViewController *page =
             [[LCUpdaterStorageViewController alloc]
-                initWithStyle:UITableViewStylePlain];
+                initWithStyle:UITableViewStyleGrouped];
         [self.navigationController pushViewController:page animated:YES];
         return;
     }
     if (indexPath.section == 12) {
         LCUpdaterFollowedAppsViewController *page =
             [[LCUpdaterFollowedAppsViewController alloc]
-                initWithStyle:UITableViewStylePlain];
+                initWithStyle:UITableViewStyleGrouped];
         [self.navigationController pushViewController:page animated:YES];
         return;
     }
     if (indexPath.section == 8) {
         LCUpdaterIgnoredAppsViewController *page =
             [[LCUpdaterIgnoredAppsViewController alloc]
-                initWithStyle:UITableViewStylePlain];
+                initWithStyle:UITableViewStyleGrouped];
         [self.navigationController pushViewController:page animated:YES];
         return;
     }
@@ -3086,7 +3086,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         // used to check that the token belongs to the expected user.
         LCUpdaterAboutTokensViewController *page =
             [[LCUpdaterAboutTokensViewController alloc]
-                initWithStyle:UITableViewStylePlain];
+                initWithStyle:UITableViewStyleGrouped];
         [self.navigationController pushViewController:page animated:YES];
         return;
     }

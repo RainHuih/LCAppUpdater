@@ -290,7 +290,7 @@ static void LCUpdaterStorageDeleteItems(
     container.opaque = YES;
     UITableView *table = [[UITableView alloc]
         initWithFrame:CGRectZero
-                style:UITableViewStylePlain];
+                style:UITableViewStyleGrouped];
     table.backgroundColor = LCUpdaterPaperColor();
     table.opaque = YES;
     // Wired in setTableView: above (our own accessor, so the
