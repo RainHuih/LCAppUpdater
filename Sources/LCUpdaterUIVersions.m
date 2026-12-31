@@ -115,7 +115,7 @@ static BOOL LCDescriptionExceedsCollapsedLines(
         _notesLabel.numberOfLines = 3;
         _notesLabel.adjustsFontForContentSizeCategory = YES;
         _notesLabel.translatesAutoresizingMaskIntoConstraints = NO;
-        _actionButton = LCUpdaterMakeRoundActionButtonWithSize(32);
+        _actionButton = LCUpdaterMakeRoundActionButtonWithSize(kLCDensityLargeRound);
         [_actionButton addTarget:self action:@selector(handleAction) forControlEvents:UIControlEventTouchUpInside];
         _expandButton = [LCUpdaterExpandedHitButton buttonWithType:UIButtonTypeSystem];
         _expandButton.translatesAutoresizingMaskIntoConstraints = NO;

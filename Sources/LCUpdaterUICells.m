@@ -17,6 +17,7 @@
     NSString *_actionPillTitle;
     LCPillStyle _actionPillStyle;
     BOOL _actionPillStyleApplied;
+    BOOL _actionSymbolOverridden;
     /// Last meta inputs + built string: compare the cheap
     /// signature before building the attributed string,
     /// and keep both across reuse so a reload of the same
@@ -219,10 +220,12 @@
     // Restyling rewrites title/font/colors per dequeue;
     // most rows repeat the same pill (Install/Update).
     if (_actionPillStyleApplied &&
+        !_actionSymbolOverridden &&
         _actionPillStyle == style &&
         [_actionPillTitle isEqualToString:title]) {
         return;
     }
+    _actionSymbolOverridden = NO;
     NSString *previousTitle = _actionPillTitle;
     _actionPillStyleApplied = YES;
     _actionPillStyle = style;
@@ -234,6 +237,12 @@
             isEqualToString:previousTitle]) {
         self.actionButton.accessibilityLabel = title;
     }
+}
+- (void)applyActionSymbol:(NSString *)symbol
+                    style:(LCPillStyle)style {
+    _actionSymbolOverridden = YES;
+    LCUpdaterStyleRoundActionButtonWithSymbol(
+        self.actionButton, symbol, style);
 }
 static NSAttributedString *LCUpdaterAppCellMetaAttributedImpl(
     NSString *from, NSString *to, BOOL emphasizeNew,

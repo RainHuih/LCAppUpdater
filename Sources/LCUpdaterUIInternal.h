@@ -100,20 +100,21 @@ UIColor *LCUpdaterTilePinkColor(void);
 UIColor *LCUpdaterTileCyanColor(void);
 UIColor *LCUpdaterHeroGradientEndColor(void); // #BF5AF2
 void LCUpdaterStyleSwitch(UISwitch *toggle);
-/// Density tiers (SPEC-v3 2026-12-31): large =
-/// Updates/Discover/Tweaks, small = Settings + secondary.
+/// One density tier (Hui 2026-12-31 A full-large):
+/// icon44/name16/round36/title28/row60/switch52x32
+/// everywhere; Small names alias Large values.
 extern const CGFloat kLCDensityLargeIcon;    // 44
 extern const CGFloat kLCDensityLargeName;    // 16
 extern const CGFloat kLCDensityLargeRound;   // 36
 extern const CGFloat kLCDensityLargeTitle;   // 28
 extern const CGFloat kLCDensityLargeRow;     // 60
-extern const CGFloat kLCDensitySmallIcon;    // 28
-extern const CGFloat kLCDensitySmallName;    // 14
+extern const CGFloat kLCDensitySmallIcon;    // 44 (alias)
+extern const CGFloat kLCDensitySmallName;    // 16 (alias)
 extern const CGFloat kLCDensitySmallSub;     // 12
-extern const CGFloat kLCDensitySmallRound;   // 32
-extern const CGFloat kLCDensitySmallTitle;   // 24
-extern const CGFloat kLCDensitySmallRow;     // 40
-extern const CGFloat kLCDensitySmallSearch;  // 36
+extern const CGFloat kLCDensitySmallRound;   // 36 (alias)
+extern const CGFloat kLCDensitySmallTitle;   // 28 (alias)
+extern const CGFloat kLCDensitySmallRow;     // 60 (alias)
+extern const CGFloat kLCDensitySmallSearch;  // 40 (alias)
 extern const CGFloat kLCPageMargin;          // 16 left/right line
 /// v3 unified section header: 15/700 ink at page margin,
 /// group gap handled by delegate height (36 titled).
@@ -167,6 +168,10 @@ UIButton *LCUpdaterMakeRoundActionButtonWithSize(CGFloat size);
 void LCUpdaterStyleRoundActionButton(UIButton *button,
                                      NSString *title,
                                      LCPillStyle style);
+/// Explicit-symbol variant (Self arrow.clockwise /
+/// Unmatched link, Hui 2026-12-31); style picks colors.
+void LCUpdaterStyleRoundActionButtonWithSymbol(
+    UIButton *button, NSString *symbol, LCPillStyle style);
 extern const CGFloat kCellMargin;
 extern const CGFloat kCellPaddingY;
 extern const CGFloat kTextButtonGap;
@@ -669,6 +674,10 @@ typedef NS_ENUM(NSInteger, LCUpdaterSourceHealth) {
 - (void)applyIcon:(nullable UIImage *)icon;
 - (void)applyIconURL:(nullable NSURL *)iconURL;
 - (void)setActionTitle:(nullable NSString *)title style:(LCPillStyle)style;
+/// Override the round-action glyph after configure
+/// (Self/Unmatched); next setActionTitle restyles.
+- (void)applyActionSymbol:(NSString *)symbol
+                    style:(LCPillStyle)style;
 - (void)setMetaText:(nullable NSString *)text;
 - (void)setBetaBadgeVisible:(BOOL)visible;
 /// App Store purchased-apps row variant (Installed list):

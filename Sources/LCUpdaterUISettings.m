@@ -92,6 +92,8 @@ static UISwitch *LCSettingsSwitchInCell(UITableViewCell *cell,
                 ? (UISwitch *)cell.accessoryView
                 : [[UISwitch alloc] init]);
     LCUpdaterStyleSwitch(toggle);
+    // Full-large switch: system 52x32, no scaling.
+    toggle.transform = CGAffineTransformIdentity;
     [toggle removeTarget:nil action:NULL
         forControlEvents:UIControlEventValueChanged];
     [toggle addTarget:target action:action
@@ -1416,10 +1418,9 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     // 1.3.0: no Save button. Settings save instantly, so closing with X
     // can never silently lose an edit.
     self.tableView.rowHeight = UITableViewAutomaticDimension;
-    // Subtitle rows (Manage counts, alerts state) run past
-    // 44; estimating 44 made the scroll position jump as
-    // real heights landed on return.
-    self.tableView.estimatedRowHeight = 48;
+    // Full-large row 60; subpages automatic height,
+    // estimate matches (batch 5 per-page check).
+    self.tableView.estimatedRowHeight = kLCDensityLargeRow;
     // Compact grouping: inset-grouped defaults leave
     // large gaps between the seven sections.
     self.tableView.sectionHeaderTopPadding = 0;
@@ -1578,10 +1579,11 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         [self refreshHeaderCard];
         [self.tableView reloadData];
     } else {
-        if (_settingsHeaderNeedsRefresh) {
-            _settingsHeaderNeedsRefresh = NO;
-            [self refreshHeaderCard];
-        }
+        // Header kicker carries Beta/Sync on-states a
+        // subpage can flip; rebuild on return (one header,
+        // not the full reload the dirty flags avoid).
+        _settingsHeaderNeedsRefresh = NO;
+        [self refreshHeaderCard];
         // Entry-row summaries (followed counts, language,
         // sync state, GitHub account) may have changed in
         // a subpage; refresh just those rows on return.
@@ -1603,29 +1605,29 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         NSInteger lastUpdateRow =
             [self tableView:self.tableView
                 numberOfRowsInSection:0] - 1;
+        NSInteger alertsRow = [self devChannelRowVisible]
+            ? 5 : 4;
         // Every row whose value a subpage can change,
-        // including a config restore in Sync & Backup:
-        // interval (0,0), alerts (0,1), beta (0,2) and
-        // source refresh interval (1,1) were missing, so a
-        // restore left them showing pre-restore values
-        // until the page was rebuilt. Pairs are
-        // @[row, section]; bounds-checked because a count
-        // change above may not have landed in the table's
-        // cached counts yet. The Downloads row (0,2) is
-        // in this batch, so the dirty flag needs no
-        // second reload (that was a second archive scan).
+        // including a config restore in Sync & Backup.
+        // Batch 4 layout: section 0 Updates (check /
+        // interval / beta / [dev] / interface / alerts /
+        // GitHub), section 1 Sources, section 2 Data
+        // (sync / downloads / followed / keep / translation
+        // / diagnostics). Pairs are @[row, section];
+        // bounds-checked because a count change above may
+        // not have landed in the table's cached counts yet.
+        // The Downloads row (1,2) is in this batch, so the
+        // dirty flag needs no second reload.
         _settingsDownloadsRowNeedsRefresh = NO;
         NSMutableArray<NSArray<NSNumber *> *> *pairs =
             [NSMutableArray arrayWithArray:@[
                 @[@0, @0], @[@1, @0], @[@2, @0],
+                @[@(alertsRow - 1), @0], @[@(alertsRow), @0],
                 @[@(lastUpdateRow), @0],
-                @[@0, @1], @[@1, @1], @[@0, @2],
-                @[@0, @3], @[@1, @3], @[@0, @4],
-                @[@0, @5], @[@0, @6]]];
-        if (lastUpdateRow == 4) {
-            // Dev row present (restore can flip it too;
-            // appearing/disappearing changes the count and
-            // took the full-reload path above).
+                @[@0, @1], @[@1, @1],
+                @[@0, @2], @[@1, @2], @[@2, @2], @[@3, @2],
+                @[@4, @2]]];
+        if ([self devChannelRowVisible]) {
             [pairs addObject:@[@3, @0]];
         }
         for (NSArray<NSNumber *> *pair in pairs) {
@@ -1662,7 +1664,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
             return;
         }
         [controller reloadSettingsRowsDeferred:@[
-            [NSIndexPath indexPathForRow:0 inSection:2]]];
+            [NSIndexPath indexPathForRow:1 inSection:2]]];
     });
 }
 /// Synchronous summary computes. These read the
@@ -1814,15 +1816,9 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
                     if (page->_settingsPage == 0) {
                         if (translationChanged) {
                             [paths addObject:[NSIndexPath
-                                indexPathForRow:0 inSection:3]];
+                                indexPathForRow:4 inSection:2]];
                         }
                         if (githubChanged) {
-                            [paths addObject:[NSIndexPath
-                                indexPathForRow:0 inSection:5]];
-                        }
-                        if (countsChanged) {
-                            // Followed entry (last row of
-                            // section 0) + Manage sources row.
                             NSInteger lastRow =
                                 [page tableView:page.tableView
                                     numberOfRowsInSection:0] - 1;
@@ -1831,6 +1827,12 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
                                     indexPathForRow:lastRow
                                           inSection:0]];
                             }
+                        }
+                        if (countsChanged) {
+                            // Followed entry (Data row 2) +
+                            // Manage sources row.
+                            [paths addObject:[NSIndexPath
+                                indexPathForRow:2 inSection:2]];
                             [paths addObject:[NSIndexPath
                                 indexPathForRow:0 inSection:1]];
                         }
@@ -1886,12 +1888,14 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         }
         controller->_notifyAuthorizationKnown = YES;
         controller->_notifyAuthorized = authorized;
-        // Update Alerts is logical section 7, displayed as
-        // section 0 row 1 (see settingsLogicalIndexPath:) —
+        // Alerts is logical section 7, displayed in
+        // section 0 (row 5 with Dev, else 4; batch 4) —
         // reloading logical coordinates never matched a real
         // display row, so the toggle never refreshed.
-        NSIndexPath *alertsPath =
-            [NSIndexPath indexPathForRow:1 inSection:0];
+        NSIndexPath *alertsPath = [NSIndexPath
+            indexPathForRow:[controller devChannelRowVisible]
+                ? 5 : 4
+                  inSection:0];
         if (controller.isViewLoaded &&
             alertsPath.section <
                 [controller.tableView numberOfSections] &&
@@ -1962,6 +1966,14 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     }
     if (_settingsPage != 0) { [self.tableView reloadData]; return; }
     [self refreshHeaderCard];
+    // Check for Updates row carries the same state
+    // (batch 4; it lived in the header button before).
+    if ([self.tableView numberOfSections] > 0 &&
+        [self.tableView numberOfRowsInSection:0] > 0) {
+        [self.tableView reloadRowsAtIndexPaths:@[
+            [NSIndexPath indexPathForRow:0 inSection:0]]
+            withRowAnimation:UITableViewRowAnimationNone];
+    }
 }
 - (void)downloadsSummaryChanged:(NSNotification *)note {
     // Pure progress ticks (4x/s during a download) change
@@ -2013,9 +2025,11 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
 }
 
 - (UIView *)makeHeaderCardWithWidth:(CGFloat)width {
-    // Prototype page header (no card): kicker = version,
-    // title Settings, meta = self-update state; check /
-    // update stays as the 36 round action at the right.
+    // Prototype Settings header (full-large, batch 4):
+    // kicker = full version + channel/sync on-states,
+    // title 24, meta = self-update state + last checked.
+    // Check/install moved to the Check for Updates row
+    // (prototype row 1, tail round 32); no header button.
     LCUpdaterSelfUpdateInfo *info =
         [LCUpdaterSelfUpdate sharedUpdater].latestInfo;
     NSString *state;
@@ -2031,65 +2045,53 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         state = LCLocalized(@"Update Check Failed");
     } else {
         state = LCLocalized(@"Up to date");
+        NSDate *checked = LCUpdaterAutoCheckLastCheckDate(
+            LCUpdaterAutoCheckLegSelfUpdate);
+        NSString *ago = LCFormatRelativeAgo(checked);
+        if (ago.length) {
+            state = [NSString stringWithFormat:@"%@ · %@",
+                state, LCLocalizedFormat(
+                    @"Last checked %@", ago)];
+        }
+    }
+    NSMutableArray<NSString *> *kickerParts =
+        [NSMutableArray arrayWithObject:LCUpdaterVersion];
+    if (LCUpdaterBetaChannelEnabled()) {
+        [kickerParts addObject:LCLocalized(@"Beta on")];
+    }
+    if ([LCUpdaterGistSync sharedSync].enabled) {
+        [kickerParts addObject:LCLocalized(@"Sync on")];
     }
     UIView *wrap = [[UIView alloc]
         initWithFrame:CGRectMake(0, 0, MAX(width, 1), 1)];
     UIView *header = LCUpdaterPageHeaderView(
-        LCUpdaterVersion, LCLocalized(@"Settings"), state);
+        [kickerParts componentsJoinedByString:@" · "],
+        LCLocalized(@"Settings"), state);
     header.translatesAutoresizingMaskIntoConstraints = NO;
     [wrap addSubview:header];
-    BOOL canUpdate = info.isNewer && !_checkingUpdate;
-    UIButton *action = LCUpdaterMakeRoundActionButton();
-    LCUpdaterStyleRoundActionButton(action,
-        canUpdate ? LCLocalized(@"Update")
-                  : LCLocalized(@"Manage"),
-        canUpdate ? LCPillStylePrimary : LCPillStyleSecondary);
-    if (!canUpdate) {
-        [action setImage:[UIImage
-            systemImageNamed:@"arrow.clockwise"
-            withConfiguration:[UIImageSymbolConfiguration
-                configurationWithPointSize:15
-                                    weight:
-                                        UIImageSymbolWeightSemibold]]
-                forState:UIControlStateNormal];
-    }
-    action.enabled = !_checkingUpdate;
-    [action addTarget:self
-               action:canUpdate
-                   ? @selector(installPluginUpdate)
-                   : @selector(checkPluginUpdate)
-     forControlEvents:UIControlEventTouchUpInside];
-    action.accessibilityLabel = canUpdate
-        ? LCLocalizedFormat(@"Update to %@",
-                            info.version ?: @"")
-        : LCLocalized(@"Check Updates");
-    [wrap addSubview:action];
     [NSLayoutConstraint activateConstraints:@[
         [header.leadingAnchor
             constraintEqualToAnchor:wrap.leadingAnchor],
         [header.trailingAnchor
-            constraintEqualToAnchor:action.leadingAnchor
-                           constant:-8],
+            constraintEqualToAnchor:wrap.trailingAnchor],
         [header.topAnchor
             constraintEqualToAnchor:wrap.topAnchor],
         [header.bottomAnchor
             constraintEqualToAnchor:wrap.bottomAnchor
                            constant:-8],
-        [action.trailingAnchor
-            constraintEqualToAnchor:wrap.trailingAnchor
-                           constant:-16],
-        [action.centerYAnchor
-            constraintEqualToAnchor:header.centerYAnchor],
     ]];
     return wrap;
 }
 - (void)close {
     [[LCUpdaterUI sharedUI] closeManagerFromController:self];
 }
-/// Plan A subtraction (Hui 2026-12-26): main page 15 rows
-/// max (14 without Dev). Logical sections unchanged;
-/// entry rows are pseudo-sections 20 (followed/ignored)
-/// and 22 (GitHub). Entry row name = subpage title/scope.
+/// Batch 4 (prototype Settings): main page 3 sections
+/// Updates / Sources / Data, 17 rows max (16 without
+/// Dev; Sources group kept between Updates and Data —
+/// prototype omits it, function must not shrink).
+/// Logical sections unchanged; entry rows are
+/// pseudo-sections 20 (followed/ignored), 22 (GitHub),
+/// 23 (check for updates). Entry name = subpage scope.
 /// Sunk: Followed/Ignored/Release Notes -> page 1
 /// (Followed & Ignored), Entry Mode -> page 2 (Interface,
 /// with Language), Back Up/Restore -> page 3
@@ -2126,25 +2128,35 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     }
     switch (section) {
         case 0: {
-            // Interval / Alerts / Beta / [Dev] / entry.
+            // Check / Auto Check / Beta / [Dev] /
+            // Interface / Alerts / GitHub Access.
             BOOL dev = [self devChannelRowVisible];
-            if (row == 0) return [NSIndexPath indexPathForRow:0 inSection:9];
-            if (row == 1) return [NSIndexPath indexPathForRow:0 inSection:7];
+            NSInteger base = dev ? 1 : 0;
+            if (row == 0) return [NSIndexPath indexPathForRow:0 inSection:23];
+            if (row == 1) return [NSIndexPath indexPathForRow:0 inSection:9];
             if (row == 2) return [NSIndexPath indexPathForRow:0 inSection:1];
             if (dev && row == 3)
                 return [NSIndexPath indexPathForRow:1 inSection:1];
-            return [NSIndexPath indexPathForRow:0 inSection:20];
+            if (row == 3 + base)
+                return [NSIndexPath indexPathForRow:0 inSection:11];
+            if (row == 4 + base)
+                return [NSIndexPath indexPathForRow:0 inSection:7];
+            return [NSIndexPath indexPathForRow:0 inSection:22];
         }
-        case 1: return [NSIndexPath indexPathForRow:row inSection:0];
-        case 2: return [NSIndexPath indexPathForRow:0 inSection:3];
-        case 3: {
-            NSInteger logical[] = {10, 11};
-            return [NSIndexPath indexPathForRow:0
-                                      inSection:logical[MIN(row, 1)]];
+        case 1:
+            // Sources: Manage / Refresh / Copy / Import.
+            return [NSIndexPath indexPathForRow:row inSection:0];
+        default: {
+            // Data: Sync & Backup / Downloads & Storage /
+            // Followed & Ignored / Keep IPAs / Translation
+            // / Diagnostics.
+            if (row == 0) return [NSIndexPath indexPathForRow:0 inSection:14];
+            if (row == 1) return [NSIndexPath indexPathForRow:0 inSection:3];
+            if (row == 2) return [NSIndexPath indexPathForRow:0 inSection:20];
+            if (row == 3) return [NSIndexPath indexPathForRow:1 inSection:3];
+            if (row == 4) return [NSIndexPath indexPathForRow:0 inSection:10];
+            return [NSIndexPath indexPathForRow:2 inSection:6];
         }
-        case 4: return [NSIndexPath indexPathForRow:0 inSection:14];
-        case 5: return [NSIndexPath indexPathForRow:0 inSection:22];
-        default: return [NSIndexPath indexPathForRow:2 inSection:6];
     }
 }
 - (BOOL)devChannelRowVisible {
@@ -2169,7 +2181,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     }
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
-    return _settingsPage == 0 ? 7 : 1;
+    return _settingsPage == 0 ? 3 : 1;
 }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     if (_settingsPage == 1) {
@@ -2183,10 +2195,9 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     if (_settingsPage == 4) return 6;
     if (_settingsPage == 5) return 3;
     switch (section) {
-        case 0: return 4 + ([self devChannelRowVisible] ? 1 : 0);
+        case 0: return 6 + ([self devChannelRowVisible] ? 1 : 0);
         case 1: return 4;
-        case 3: return 2;
-        default: return 1;
+        default: return 6;
     }
 }
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
@@ -2194,11 +2205,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     switch (section) {
         case 0: return LCLocalized(@"Update Checks");
         case 1: return LCLocalized(@"Sources");
-        // Entry sections: rows already carry their names
-        // (Download Manager / Translation / Interface /
-        // Sync & Backup / GitHub / Diagnostics); a header
-        // would repeat the entry name.
-        default: return nil;
+        default: return LCLocalized(@"Data");
     }
 }
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
@@ -2208,11 +2215,25 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
 }
 - (CGFloat)tableView:(UITableView *)tableView heightForHeaderInSection:(NSInteger)section {
     if (_settingsPage != 0) return 2;
-    return section <= 1 ? 40 : 8;
+    return 40;
 }
 - (CGFloat)tableView:(UITableView *)tableView estimatedHeightForHeaderInSection:(NSInteger)section {
     if (_settingsPage != 0) return 2;
-    return section <= 1 ? 40 : 8;
+    return 40;
+}
+/// Full-large row 60 on the main page; accessibility
+/// Dynamic Type keeps automatic height so two-line
+/// subtitle rows never clip. Subpages: batch 5.
+- (CGFloat)tableView:(UITableView *)tableView
+    heightForRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (_settingsPage != 0) {
+        return UITableViewAutomaticDimension;
+    }
+    if (UIContentSizeCategoryIsAccessibilityCategory(
+            self.traitCollection.preferredContentSizeCategory)) {
+        return UITableViewAutomaticDimension;
+    }
+    return kLCDensityLargeRow;
 }
 - (CGFloat)tableView:(UITableView *)tableView heightForFooterInSection:(NSInteger)section {
     return [self tableView:tableView titleForFooterInSection:section].length ? UITableViewAutomaticDimension : 2;
@@ -2246,6 +2267,81 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
 }
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)displayIndexPath {
     NSIndexPath *indexPath = [self settingsLogicalIndexPath:displayIndexPath];
+    if (indexPath.section == 23) {
+        // Prototype Updates row 1: check / install self
+        // update, tail round 32 (arrow.clockwise check,
+        // arrow.down update — icon unity 2026-12-31).
+        UITableViewCell *cell = [tableView
+            dequeueReusableCellWithIdentifier:@"checkupdates"];
+        if (!cell) {
+            cell = [[UITableViewCell alloc]
+                initWithStyle:UITableViewCellStyleSubtitle
+              reuseIdentifier:@"checkupdates"];
+        }
+        [self styleSettingsCell:cell];
+        [self setSettingsRowIcon:cell
+                          symbol:@"arrow.clockwise"
+                            tint:LCUpdaterTilePurpleColor()];
+        cell.textLabel.text =
+            LCLocalized(@"Check for Updates");
+        LCUpdaterSelfUpdateInfo *info =
+            [LCUpdaterSelfUpdate sharedUpdater].latestInfo;
+        BOOL canUpdate = info.isNewer && !_checkingUpdate;
+        if (_checkingUpdate) {
+            cell.detailTextLabel.text =
+                LCLocalized(@"Checking for Updates…");
+        } else if (info.isNewer) {
+            cell.detailTextLabel.text = info.isPrerelease
+                ? LCLocalizedFormat(@"Beta %@ available",
+                                    info.version)
+                : LCLocalizedFormat(
+                      @"Version %@ Available", info.version);
+        } else if (_lastCheckFailed) {
+            cell.detailTextLabel.text =
+                LCLocalized(@"Update Check Failed");
+        } else {
+            NSString *ago = LCFormatRelativeAgo(
+                LCUpdaterAutoCheckLastCheckDate(
+                    LCUpdaterAutoCheckLegSelfUpdate));
+            cell.detailTextLabel.text = ago.length
+                ? LCLocalizedFormat(@"Last checked %@", ago)
+                : LCLocalized(@"Up to date");
+        }
+        UIButton *action =
+            LCUpdaterMakeRoundActionButtonWithSize(
+                kLCDensityLargeRound);
+        LCUpdaterStyleRoundActionButton(action,
+            canUpdate ? LCLocalized(@"Update")
+                      : LCLocalized(@"Manage"),
+            canUpdate ? LCPillStylePrimary
+                      : LCPillStyleNeutral);
+        if (!canUpdate) {
+            // Manage style glyph is checkmark (Installed);
+            // check action is arrow.clockwise.
+            [action setImage:[UIImage
+                systemImageNamed:@"arrow.clockwise"
+                withConfiguration:[UIImageSymbolConfiguration
+                    configurationWithPointSize:15
+                                        weight:
+                                            UIImageSymbolWeightSemibold]]
+                    forState:UIControlStateNormal];
+        }
+        action.enabled = !_checkingUpdate;
+        [action addTarget:self
+                   action:canUpdate
+                       ? @selector(installPluginUpdate)
+                       : @selector(checkPluginUpdate)
+         forControlEvents:UIControlEventTouchUpInside];
+        action.accessibilityLabel = canUpdate
+            ? LCLocalizedFormat(@"Update to %@",
+                                info.version ?: @"")
+            : LCLocalized(@"Check Updates");
+        cell.accessoryView = action;
+        cell.accessoryType = UITableViewCellAccessoryNone;
+        cell.selectionStyle =
+            UITableViewCellSelectionStyleDefault;
+        return cell;
+    }
     if (indexPath.section == 20 || indexPath.section == 22) {
         BOOL followed = indexPath.section == 20;
         UITableViewCell *cell = [tableView
@@ -2259,19 +2355,21 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         }
         [self styleSettingsCell:cell];
         [self setSettingsRowIcon:cell
-                          symbol:followed ? @"star.fill" : @"person"
+                          symbol:followed ? @"star.fill" : @"key.fill"
                             tint:followed ? LCUpdaterTileYellowColor()
-                                          : LCUpdaterAccentColor()];
+                                          : LCUpdaterTileOrangeColor()];
         if (followed) {
             cell.textLabel.text = LCLocalized(@"Followed & Ignored");
             [self refreshCountsIfStale];
             cell.detailTextLabel.text = _cachedCountsKnown
-                ? [NSString stringWithFormat:@"%lu · %lu",
+                ? LCLocalizedFormat(
+                      @"%lu followed · %lu ignored",
                       (unsigned long)_cachedFollowedCount,
-                      (unsigned long)_cachedIgnoredCount]
+                      (unsigned long)_cachedIgnoredCount)
                 : nil;
         } else {
-            cell.textLabel.text = @"GitHub";
+            cell.textLabel.text =
+                LCLocalized(@"GitHub Access");
             // Cache/placeholder only: the async refresh
             // reloads this row when the summary lands.
             cell.detailTextLabel.text =
@@ -2291,7 +2389,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
             cell.backgroundColor = LCUpdaterPaperColor();
         }
         [self styleSettingsCell:cell];
-        [self setSettingsRowIcon:cell symbol:@"clock.arrow.2.circlepath" tint:LCUpdaterAccentColor()];
+        [self setSettingsRowIcon:cell symbol:@"clock.arrow.2.circlepath" tint:LCUpdaterSecondaryTextColor()];
         cell.textLabel.text = LCLocalized(@"Refresh Interval");
         cell.detailTextLabel.text = [self refreshIntervalLabel];
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
@@ -2326,7 +2424,8 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         [self styleSettingsCell:cell];
         [self setSettingsRowIcon:cell
                           symbol:isCopy ? @"doc.on.clipboard" : @"clipboard"
-                            tint:LCUpdaterAccentColor()];
+                            tint:isCopy ? LCUpdaterTileBlueColor()
+                                        : LCUpdaterTilePurpleColor()];
         cell.textLabel.text = LCLocalized(isCopy ? @"Copy Sources" : @"Import Sources");
         cell.textLabel.textColor = LCUpdaterAccentColor();
         cell.accessoryType = UITableViewCellAccessoryNone;
@@ -2340,7 +2439,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
             cell.backgroundColor = LCUpdaterPaperColor();
         }
         [self styleSettingsCell:cell];
-        [self setSettingsRowIcon:cell symbol:@"tray.full" tint:LCUpdaterAccentColor()];
+        [self setSettingsRowIcon:cell symbol:@"tray.full" tint:LCUpdaterTilePurpleColor()];
         cell.textLabel.text = LCLocalized(@"Manage");
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         [self refreshCountsIfStale];
@@ -2361,10 +2460,12 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
             }
             [self styleSettingsCell:cell];
             [self setSettingsRowIcon:cell symbol:@"testtube.2" tint:LCUpdaterTileOrangeColor()];
-            cell.textLabel.text = LCLocalized(@"Beta");
+            cell.textLabel.text = LCLocalized(@"Beta Channel");
+            cell.detailTextLabel.text =
+                LCLocalized(@"Prereleases included");
             LCSettingsSwitchInCell(cell, nil, self,
                 @selector(betaChannelToggled:), LCUpdaterBetaChannelEnabled(),
-                LCLocalized(@"Beta"));
+                LCLocalized(@"Beta Channel"));
             return cell;
         }
         if (indexPath.row == 1) {
@@ -2375,11 +2476,13 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
                 cell.backgroundColor = LCUpdaterPaperColor();
             }
             [self styleSettingsCell:cell];
-            [self setSettingsRowIcon:cell symbol:@"hammer.fill" tint:LCUpdaterTilePurpleColor()];
-            cell.textLabel.text = LCLocalized(@"Dev");
+            [self setSettingsRowIcon:cell symbol:@"hammer.fill" tint:LCUpdaterHeroGradientEndColor()];
+            cell.textLabel.text = LCLocalized(@"Dev Channel");
+            cell.detailTextLabel.text =
+                LCLocalized(@"Owner only");
             LCSettingsSwitchInCell(cell, nil, self,
                 @selector(devChannelToggled:), LCUpdaterDevChannelEnabled(),
-                LCLocalized(@"Dev"));
+                LCLocalized(@"Dev Channel"));
             return cell;
         }
         // Row 2 (only when a newer version has notes): full release notes.
@@ -2530,8 +2633,8 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
                 cell.backgroundColor = LCUpdaterPaperColor();
             }
             [self styleSettingsCell:cell];
-            [self setSettingsRowIcon:cell symbol:@"arrow.down" tint:LCUpdaterAccentColor()];
-            cell.textLabel.text = LCLocalized(@"Download Manager");
+            [self setSettingsRowIcon:cell symbol:@"arrow.down" tint:LCUpdaterTilePurpleColor()];
+            cell.textLabel.text = LCLocalized(@"Downloads & Storage");
             cell.detailTextLabel.text = LCUpdaterDownloadsCompactSummary();
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
             return cell;
@@ -2561,7 +2664,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
             cell.backgroundColor = LCUpdaterPaperColor();
         }
         [self styleSettingsCell:cell];
-        [self setSettingsRowIcon:cell symbol:@"tray.and.arrow.down" tint:LCUpdaterAccentColor()];
+        [self setSettingsRowIcon:cell symbol:@"tray.and.arrow.down" tint:LCUpdaterTileOrangeColor()];
         cell.textLabel.text = LCLocalized(@"Keep IPAs");
         NSUInteger keep = LCUpdaterAppArchiveKeepCount();
         cell.detailTextLabel.text = keep == 0
@@ -2578,7 +2681,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
             cell.backgroundColor = LCUpdaterPaperColor();
         }
         [self styleSettingsCell:cell];
-        [self setSettingsRowIcon:cell symbol:@"arrow.down" tint:LCUpdaterAccentColor()];
+        [self setSettingsRowIcon:cell symbol:@"rectangle.3.group" tint:LCUpdaterSecondaryTextColor()];
         cell.textLabel.text = LCLocalized(@"Entry Mode");
         NSString *entryLabel =
             LCUpdaterEntryModeLabel(LCUpdaterEntryModeGet());
@@ -2605,7 +2708,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
             cell.backgroundColor = LCUpdaterPaperColor();
         }
         [self styleSettingsCell:cell];
-        [self setSettingsRowIcon:cell symbol:@"character.book.closed" tint:LCUpdaterAccentColor()];
+        [self setSettingsRowIcon:cell symbol:@"character.book.closed" tint:LCUpdaterTileBlueColor()];
         cell.textLabel.text = LCLocalized(@"Translation");
         cell.detailTextLabel.text =
             _cachedTranslationEntrySummary;
@@ -2613,26 +2716,33 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         return cell;
     }
     if (indexPath.section == 11) {
-        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"language"];
+        // Main page entry: subtitle scope line (prototype);
+        // inside, Language row with right-side value.
+        BOOL entryRow = _settingsPage == 0;
+        NSString *identifier = entryRow
+            ? @"interfaceentry" : @"language";
+        UITableViewCell *cell = [tableView
+            dequeueReusableCellWithIdentifier:identifier];
         cell.backgroundColor = LCUpdaterPaperColor();
         if (!cell) {
-            cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"language"];
+            cell = [[UITableViewCell alloc]
+                initWithStyle:entryRow
+                    ? UITableViewCellStyleSubtitle
+                    : UITableViewCellStyleValue1
+              reuseIdentifier:identifier];
             cell.backgroundColor = LCUpdaterPaperColor();
         }
         [self styleSettingsCell:cell];
-        // Main page: entry row named for the subpage it
-        // opens (Interface: Entry Mode + Language), no
-        // summary — a lone language value ("System") read
-        // as the whole subpage's state (Hui 2026-12-26).
-        // Inside, the row itself is Language with its value.
-        BOOL entryRow = _settingsPage == 0;
         [self setSettingsRowIcon:cell
                           symbol:entryRow ? @"paintpalette" : @"globe"
-                            tint:LCUpdaterAccentColor()];
+                            tint:entryRow
+                                ? LCUpdaterSecondaryTextColor()
+                                : LCUpdaterAccentColor()];
         cell.textLabel.text = LCLocalized(
             entryRow ? @"Interface" : @"Language");
         if (entryRow) {
-            cell.detailTextLabel.text = nil;
+            cell.detailTextLabel.text =
+                LCLocalized(@"Language · Entry Mode");
         } else {
             NSString *override =
                 [[NSUserDefaults standardUserDefaults]
@@ -2657,7 +2767,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         [self styleSettingsCell:cell];
         LCUpdaterGistSync *sync = [LCUpdaterGistSync sharedSync];
         BOOL syncFailed = sync.enabled && sync.lastErrorText.length > 0;
-        [self setSettingsRowIcon:cell symbol:@"icloud" tint:syncFailed ? LCUpdaterDangerColor() : LCUpdaterAccentColor()];
+        [self setSettingsRowIcon:cell symbol:@"icloud" tint:syncFailed ? LCUpdaterDangerColor() : LCUpdaterTileBlueColor()];
         // Main entry named for its subpage scope
         // (Cloud Sync + Back Up + Restore).
         cell.textLabel.text = LCLocalized(
@@ -2700,19 +2810,20 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
             cell.backgroundColor = LCUpdaterPaperColor();
         }
         [self styleSettingsCell:cell];
-        [self setSettingsRowIcon:cell symbol:@"bell.badge" tint:LCUpdaterTileOrangeColor()];
-        cell.textLabel.text = LCLocalized(@"Update Alerts");
+        [self setSettingsRowIcon:cell symbol:@"bell.badge" tint:LCUpdaterDangerColor()];
+        cell.textLabel.text = LCLocalized(@"Alerts");
         BOOL notifyEnabled = LCUpdaterNotifyUpdatesEnabled();
         BOOL notifyUnauthorized = notifyEnabled &&
             _notifyAuthorizationKnown && !_notifyAuthorized;
         cell.detailTextLabel.text = notifyUnauthorized
-            ? LCLocalized(@"Notifications Are Off") : nil;
+            ? LCLocalized(@"Notifications Are Off")
+            : LCLocalized(@"Update notifications");
         // ON-but-unauthorized shows OFF: turning it on re-requests
         // permission instead of silently staying enabled-but-dead.
         UISwitch *notifySwitch = LCSettingsSwitchInCell(cell, nil, self,
             @selector(notifyUpdatesToggled:),
             notifyEnabled && !notifyUnauthorized,
-            LCLocalized(@"Update Alerts"));
+            LCLocalized(@"Alerts"));
         // Reconfigure must not re-enable the switch while a
         // permission request is in flight (the helper resets
         // enabled=YES for reuse).
@@ -2763,8 +2874,8 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
             cell.backgroundColor = LCUpdaterPaperColor();
         }
         [self styleSettingsCell:cell];
-        [self setSettingsRowIcon:cell symbol:@"timer" tint:LCUpdaterAccentColor()];
-        cell.textLabel.text = LCLocalized(@"Check Interval");
+        [self setSettingsRowIcon:cell symbol:@"clock" tint:LCUpdaterSecondaryTextColor()];
+        cell.textLabel.text = LCLocalized(@"Auto Check");
         cell.detailTextLabel.text = [self autoCheckIntervalLabel:LCUpdaterAutoCheckInterval()];
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         return cell;
@@ -2782,27 +2893,30 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         // (Hui 2026-12-27, 140 MB).
         BOOL entryRow = _settingsPage == 0 && isStorage;
         NSString *identifier = isLog ? @"log"
-            : (entryRow ? @"diagnosticsentry"
+            : (entryRow ? @"diagnosticsentry2"
                 : (isStorage ? @"storage" : @"diagnostics"));
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:identifier];
         cell.backgroundColor = LCUpdaterPaperColor();
         if (!cell) {
             cell = [[UITableViewCell alloc]
                 initWithStyle:entryRow
-                    ? UITableViewCellStyleValue1
+                    ? UITableViewCellStyleSubtitle
                     : UITableViewCellStyleDefault
               reuseIdentifier:identifier];
         }
         [self styleSettingsCell:cell];
         if (entryRow) {
-            cell.detailTextLabel.text = nil;
+            cell.detailTextLabel.text =
+                LCLocalized(@"Storage · Log · Export");
         }
         [self setSettingsRowIcon:cell
                           symbol:isLog ? @"doc.text.magnifyingglass"
                               : (entryRow ? @"stethoscope"
                                   : (isStorage ? @"internaldrive"
                                                : @"stethoscope"))
-                            tint:LCUpdaterAccentColor()];
+                            tint:entryRow
+                                ? LCUpdaterTileBlueColor()
+                                : LCUpdaterAccentColor()];
         cell.textLabel.text = LCLocalized(isLog ? @"View Log"
             : (entryRow ? @"Diagnostics"
                 : (isStorage ? @"Storage"
@@ -2841,6 +2955,17 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
             ? @"self" : NSStringFromClass(
                 [self.navigationController.topViewController class]),
         self.transitionCoordinator ? @"yes" : @"no");
+    if (indexPath.section == 23) {
+        LCUpdaterSelfUpdateInfo *info =
+            [LCUpdaterSelfUpdate sharedUpdater].latestInfo;
+        if (_checkingUpdate) return;
+        if (info.isNewer) {
+            [self installPluginUpdate];
+        } else {
+            [self checkPluginUpdate];
+        }
+        return;
+    }
     if (indexPath.section == 20) { [self pushSettingsPage:1]; return; }
     if (indexPath.section == 22) { [self pushSettingsPage:4]; return; }
     if (_settingsPage == 0 && indexPath.section == 11) {

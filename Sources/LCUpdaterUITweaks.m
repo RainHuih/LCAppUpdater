@@ -556,10 +556,9 @@ static void LCUpdaterSetLabelColor(UILabel *label, UIColor *color) {
     _titleLabel.font = LCScaledFont(
         size >= 44 ? kLCDensityLargeName : kLCDensitySmallName,
         UIFontWeightSemibold);
-    // Small tier row 40 (hard rule): padding 4/4 and no
-    // stack spacing — iOS lineHeight already carries the
-    // leading (name14 ~17 + detail12 ~14.5 + 8 = ~39.5).
-    // Large tier keeps padding 8/8, spacing 4, row 60.
+    // Full-large row 60: padding 8/8, spacing 4. The
+    // size<44 branch is retained only for any legacy
+    // small tile call; density constants now alias 44.
     BOOL large = size >= 44;
     _textTopConstraint.constant = large ? kCellPaddingY : 4;
     _textBottomConstraint.constant = large ? -kCellPaddingY : -4;
@@ -2930,15 +2929,13 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     // fits 40, tile 28 / switch 44x28 centered). Dynamic
     // Type growth past the tier still wins via max(), so
     // larger categories grow instead of clipping.
-    BOOL folder = [self isFolderPage];
     CGFloat title = LCScaledFont(
-        folder ? kLCDensitySmallName : kLCDensityLargeName,
+        kLCDensityLargeName,
         UIFontWeightSemibold).lineHeight;
     CGFloat detail = LCScaledFont(12, UIFontWeightRegular).lineHeight;
-    CGFloat computed = ceil((folder ? 4 : kCellPaddingY) * 2
-        + title + (folder ? 0 : 4) + detail);
-    _cachedRowHeight = MAX(computed,
-        folder ? kLCDensitySmallRow : kLCDensityLargeRow);
+    CGFloat computed = ceil(kCellPaddingY * 2
+        + title + 4 + detail);
+    _cachedRowHeight = MAX(computed, kLCDensityLargeRow);
     _cachedFolderRowHeight = _cachedRowHeight;
     _cachedRowHeightCategory = category;
     _cachedRowHeightBold = bold;
@@ -4355,10 +4352,8 @@ typedef NS_ENUM(NSInteger, LCTweakSectionKind) {
                          size:[self isFolderPage]
                              ? kLCDensitySmallIcon
                              : kLCDensityLargeIcon];
-    // Switch density: large 52x32 (system), small 44x28.
-    cell.enableSwitch.transform = [self isFolderPage]
-        ? CGAffineTransformMakeScale(44.0 / 52.0, 28.0 / 32.0)
-        : CGAffineTransformIdentity;
+    // Switch full-large 52x32 system size everywhere.
+    cell.enableSwitch.transform = CGAffineTransformIdentity;
     LCUpdaterSetLabelText(cell.titleLabel, cleanedName);
     LCUpdaterSetLabelColor(cell.titleLabel,
         dimmed ? LCUpdaterSecondaryTextColor() : LCUpdaterInkColor());

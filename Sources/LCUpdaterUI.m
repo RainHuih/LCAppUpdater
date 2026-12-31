@@ -2338,8 +2338,9 @@ UIView *LCUpdaterGroupedIconCapsule(NSArray<UIView *> *buttons) {
 /// count + toolbar row on Installed/Sources (Hui 2026-12-17).
 
 UIImage *LCUpdaterIconTileImage(NSString *symbol, UIColor *tint) {
+    // Full-large tile 44 r12 (Hui 2026-12-31).
     return LCUpdaterIconTileImageSized(symbol, tint,
-        [UIColor whiteColor], 28, 7);
+        [UIColor whiteColor], kLCDensityLargeIcon, 12);
 }
 /// Sized tile (batch3 Tweaks large tier 44/r12, folder
 /// page small 28/r8): background + glyph colors explicit
@@ -2427,14 +2428,17 @@ void LCUpdaterSetCellIconTile(UITableViewCell *cell,
         [NSLayoutConstraint activateConstraints:@[
             [tile.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:16],
             [tile.centerYAnchor constraintEqualToAnchor:cell.contentView.centerYAnchor],
-            [tile.widthAnchor constraintEqualToConstant:28],
-            [tile.heightAnchor constraintEqualToConstant:28],
+            [tile.widthAnchor
+                constraintEqualToConstant:kLCDensitySmallIcon],
+            [tile.heightAnchor
+                constraintEqualToConstant:kLCDensitySmallIcon],
         ]];
     }
     tile.hidden = NO;
     tile.image = LCUpdaterIconTileImage(symbol, tint ?: LCUpdaterAccentColor());
     UIEdgeInsets margins = cell.contentView.layoutMargins;
-    margins.left = 16 + 28 + 10;
+    // Text column x=72 (16 margin + 44 tile + 12 gap).
+    margins.left = 16 + kLCDensityLargeIcon + 12;
     cell.contentView.layoutMargins = margins;
     cell.separatorInset = UIEdgeInsetsMake(0, 16, 0, 16);
     cell.backgroundColor = LCUpdaterPaperColor();
@@ -2457,8 +2461,8 @@ void LCUpdaterStyleSettingsCell(UITableViewCell *cell) {
     cell.preservesSuperviewLayoutMargins = NO;
     cell.contentView.preservesSuperviewLayoutMargins = NO;
     UIEdgeInsets margins = cell.contentView.layoutMargins;
-    margins.top = 4;
-    margins.bottom = 4;
+    margins.top = 8;
+    margins.bottom = 8;
     // Left/right must be explicit: with preservesSuperview-
     // LayoutMargins off, inherited margins are the plain-view
     // default (~8pt), so row icons sat ~8pt from the card's
@@ -2473,9 +2477,11 @@ void LCUpdaterStyleSettingsCell(UITableViewCell *cell) {
     cell.contentView.layoutMargins = margins;
     margins.right = cell.layoutMargins.right;
     cell.layoutMargins = margins;
-    cell.textLabel.font = LCScaledFont(14, UIFontWeightRegular);
+    cell.textLabel.font = LCScaledFont(
+        kLCDensitySmallName, UIFontWeightRegular);
     cell.textLabel.adjustsFontForContentSizeCategory = YES;
-    cell.detailTextLabel.font = LCScaledFont(12, UIFontWeightRegular);
+    cell.detailTextLabel.font = LCScaledFont(
+        kLCDensitySmallSub, UIFontWeightRegular);
     cell.detailTextLabel.adjustsFontForContentSizeCategory = YES;
     cell.detailTextLabel.textColor = LCUpdaterSecondaryTextColor();
     cell.detailTextLabel.numberOfLines = 2;
@@ -2483,8 +2489,8 @@ void LCUpdaterStyleSettingsCell(UITableViewCell *cell) {
         // Right-side value (1 hour / 0) sat below the title:
         // 12pt detail baseline-aligns low. Larger value font
         // plus an explicit centerY pin centers it.
-        cell.detailTextLabel.font =
-            LCScaledFont(15, UIFontWeightRegular);
+        cell.detailTextLabel.font = LCScaledFont(
+            kLCDensitySmallName, UIFontWeightRegular);
         cell.detailTextLabel.numberOfLines = 1;
     }
     cell.imageView.image = nil; // callers that want an icon set it below
@@ -5443,19 +5449,27 @@ const CGFloat kLCDensityLargeName = 16;
 const CGFloat kLCDensityLargeRound = 36;
 const CGFloat kLCDensityLargeTitle = 28;
 const CGFloat kLCDensityLargeRow = 60;
-const CGFloat kLCDensitySmallIcon = 28;
-const CGFloat kLCDensitySmallName = 14;
+// One tier only (Hui 2026-12-31 A full-large): the
+// former small-tier names alias the large values so
+// every existing call site (folder page, Settings,
+// secondary shared cells) renders large; new code
+// should use the Large names.
+const CGFloat kLCDensitySmallIcon = 44;
+const CGFloat kLCDensitySmallName = 16;
 const CGFloat kLCDensitySmallSub = 12;
-const CGFloat kLCDensitySmallRound = 32;
-const CGFloat kLCDensitySmallTitle = 24;
-const CGFloat kLCDensitySmallRow = 40;
-const CGFloat kLCDensitySmallSearch = 36;
+const CGFloat kLCDensitySmallRound = 36;
+const CGFloat kLCDensitySmallTitle = 28;
+const CGFloat kLCDensitySmallRow = 60;
+const CGFloat kLCDensitySmallSearch = 40;
 const CGFloat kLCPageMargin = 16;
 
 UIView *LCUpdaterSectionHeaderView(NSString *title) {
     if (!title.length) { return nil; }
     UIView *header = [[UIView alloc] init];
-    header.backgroundColor = [UIColor clearColor];
+    // Opaque paper, own bounds only: plain-style sticky
+    // headers otherwise get the system frosted material
+    // over the previous row (Hui 2026-12-31, mask deleted).
+    header.backgroundColor = LCUpdaterPaperColor();
     UILabel *label = [[UILabel alloc] init];
     label.translatesAutoresizingMaskIntoConstraints = NO;
     label.text = title;
@@ -5490,7 +5504,7 @@ UIView *LCUpdaterSectionHeaderViewWithTrailing(
         return LCUpdaterSectionHeaderView(title);
     }
     UIView *header = [[UIView alloc] init];
-    header.backgroundColor = [UIColor clearColor];
+    header.backgroundColor = LCUpdaterPaperColor();
     UILabel *label = [[UILabel alloc] init];
     label.translatesAutoresizingMaskIntoConstraints = NO;
     label.text = title;
@@ -5571,10 +5585,9 @@ UIView *LCUpdaterPageHeaderView(NSString *kicker,
     return LCUpdaterPageHeaderViewWithInsets(
         kicker, title, meta, 12, 4);
 }
-/// Small-tier header for secondary pages: title 24
-/// (kLCDensitySmallTitle) instead of large-tier 28;
-/// kicker/meta/margins identical. Folder page uses it
-/// now; other secondary pages adopt in batch 5.
+/// Former small-tier header; full-large unification
+/// (Hui 2026-12-31) makes it identical to the large
+/// header (title 28 via the aliased constant).
 UIView *LCUpdaterPageHeaderViewSmall(NSString *kicker,
                                      NSString *title,
                                      NSString *meta) {
@@ -5774,6 +5787,23 @@ UIButton *LCUpdaterMakeRoundActionButtonWithSize(CGFloat size) {
     return button;
 }
 
+void LCUpdaterStyleRoundActionButtonWithSymbol(
+        UIButton *button, NSString *symbol,
+        LCPillStyle style) {
+    UIImageSymbolConfiguration *config =
+        [UIImageSymbolConfiguration
+            configurationWithPointSize:15
+                                weight:UIImageSymbolWeightSemibold];
+    [button setImage:[UIImage systemImageNamed:symbol
+                             withConfiguration:config]
+            forState:UIControlStateNormal];
+    [button setTitle:nil forState:UIControlStateNormal];
+    UIColor *background = nil;
+    UIColor *foreground = nil;
+    LCUpdaterPillColors(style, &background, &foreground);
+    button.backgroundColor = background;
+    button.tintColor = foreground;
+}
 void LCUpdaterStyleRoundActionButton(UIButton *button,
                                      NSString *title,
                                      LCPillStyle style) {
@@ -5793,20 +5823,9 @@ void LCUpdaterStyleRoundActionButton(UIButton *button,
         // (Hui 2026-12-31, was ellipsis).
         symbol = @"checkmark";
     }
-    UIImageSymbolConfiguration *config =
-        [UIImageSymbolConfiguration
-            configurationWithPointSize:15
-                                weight:UIImageSymbolWeightSemibold];
-    [button setImage:[UIImage systemImageNamed:symbol
-                             withConfiguration:config]
-            forState:UIControlStateNormal];
-    [button setTitle:nil forState:UIControlStateNormal];
-    UIColor *background = nil;
-    UIColor *foreground = nil;
-    LCUpdaterPillColors(style, &background, &foreground);
-    button.backgroundColor = background;
-    button.tintColor = foreground;
-    // Radius owned by the maker (36 main / 32 secondary).
+    // Radius owned by the maker (36 full-large).
+    LCUpdaterStyleRoundActionButtonWithSymbol(
+        button, symbol, style);
 }
 
 UIButton *LCMakeSizedPill(NSString *title, LCPillStyle style, CGFloat width, CGFloat height, CGFloat radius) {

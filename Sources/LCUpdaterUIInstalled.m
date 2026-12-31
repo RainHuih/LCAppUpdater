@@ -3004,7 +3004,13 @@ static NSString *LCUpdaterMetaPartWithoutIPAFileName(
                          : LCLocalized(@"Manage")
                      actionStyle:info.isNewer
                          ? LCPillStylePrimary
-                         : LCPillStyleSecondary];
+                         : LCPillStyleNeutral];
+        if (!info.isNewer) {
+            // Self check action (Hui 2026-12-31):
+            // arrow.clockwise 36 neutral fill, not check.
+            [selfCell applyActionSymbol:@"arrow.clockwise"
+                                  style:LCPillStyleNeutral];
+        }
         [selfCell setBetaBadgeVisible:info.isPrerelease];
         __weak typeof(self) weakSelf = self;
         selfCell.actionHandler = ^{ [weakSelf tapSelfRow]; };
@@ -3105,8 +3111,25 @@ static NSString *LCUpdaterMetaPartWithoutIPAFileName(
             [weakSelf showManagePageForApp:installed match:match];
         };
     }
+    BOOL unmatched = indexPath.section >= 0 &&
+        indexPath.section < (NSInteger)_sectionKinds.count &&
+        _sectionKinds[(NSUInteger)indexPath.section]
+                .integerValue ==
+            LCUpdaterInstalledSectionUnmatched;
+    if (unmatched && !canUpdate) {
+        // Unmatched bind action (Hui 2026-12-31): link
+        // 36 neutral fill, tap opens Manage/bind.
+        [cell applyActionSymbol:@"link"
+                          style:LCPillStyleNeutral];
+        cell.actionButton.accessibilityHint =
+            LCLocalized(@"Bind to track");
+    }
     [cell setActionAccessibilityLabel:
-        model[@"actionAccessibilityLabel"]];
+        unmatched && !canUpdate
+            ? [NSString stringWithFormat:@"%@ %@",
+                  LCLocalized(@"Bind to track"),
+                  installed.displayName ?: @""]
+            : model[@"actionAccessibilityLabel"]];
     cell.accessibilityLabel = model[@"accessibilityLabel"];
     cell.accessibilityHint =
         LCLocalized(@"Shows version history and app details");
