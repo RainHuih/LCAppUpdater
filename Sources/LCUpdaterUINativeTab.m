@@ -1595,9 +1595,11 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
     }
     CGFloat width = LCUpdaterTabCapsuleSegmentWidth(
         (NSUInteger)selected, selected, count, switcherWidth);
-    // Prototype selected span is 44x36 centered in its
-    // slot, not the full segment width.
-    CGFloat pillWidth = MIN(width, 44);
+    // Selected pill 40x36 centered in its 47 slot
+    // (44 read as a wide ellipse on device,
+    // Hui 2026-12-31; prototype span 44 in a 48 slot
+    // with gap, ours is a 47 slot without gap).
+    CGFloat pillWidth = MIN(width, 40);
     CGRect frame = CGRectMake(
         x + (width - pillWidth) / 2, 4, pillWidth,
         (CGFloat)LCUpdaterTabCapsuleHeight - 8);
@@ -4146,7 +4148,7 @@ static void *LCUpdaterPluginTabsKVOContext =
     UIView *pill = [[UIView alloc] init];
     pill.backgroundColor =
         LCUpdaterTabCapsuleSelectedPillColor();
-    pill.layer.cornerRadius = 20;
+    pill.layer.cornerRadius = 18;
     pill.layer.cornerCurve = kCACornerCurveContinuous;
     pill.userInteractionEnabled = NO;
     pill.accessibilityElementsHidden = YES;
@@ -4211,7 +4213,7 @@ static void *LCUpdaterPluginTabsKVOContext =
     NSLayoutConstraint *capsuleWidth = [capsule.widthAnchor
         constraintEqualToConstant:
             (CGFloat)LCUpdaterTabCapsuleWidth(titles.count)];
-    capsuleWidth.priority = 999;
+    capsuleWidth.priority = UILayoutPriorityRequired;
     NSLayoutConstraint *capsuleHeight = [capsule.heightAnchor
         constraintEqualToConstant:
             (CGFloat)LCUpdaterTabCapsuleHeight];

@@ -5658,9 +5658,12 @@ void LCUpdaterStyleSearchBar(UISearchBar *bar) {
     field.adjustsFontForContentSizeCategory = NO;
     field.maximumContentSizeCategory =
         UIContentSizeCategoryLarge;
-    field.translatesAutoresizingMaskIntoConstraints = NO;
-    [field.heightAnchor constraintEqualToConstant:40]
-        .active = YES;
+    // No constraints on the field itself: it is frame-
+    // managed inside UISearchBar, and pinning its height
+    // with autoresizing off collapsed it to invisible on
+    // device (Hui 2026-12-31, Updates/Discover search
+    // gone, only "+" left). Bar height 40 is pinned at
+    // the call sites / search row; font locked above.
 }
 
 /// Single source for action-pill colors. Alpha tints over the
@@ -5752,7 +5755,10 @@ void LCUpdaterStyleRoundActionButton(UIButton *button,
         // arrow.clockwise is check/refresh/sync/retry only.
         symbol = @"arrow.down";
     } else if ([title isEqualToString:LCLocalized(@"Manage")]) {
-        symbol = @"ellipsis";
+        // Prototype Installed row: soft check = up to
+        // date; Manage stays on long-press / row tap
+        // (Hui 2026-12-31, was ellipsis).
+        symbol = @"checkmark";
     }
     UIImageSymbolConfiguration *config =
         [UIImageSymbolConfiguration

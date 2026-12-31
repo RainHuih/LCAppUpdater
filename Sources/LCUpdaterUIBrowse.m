@@ -1242,7 +1242,7 @@ static NSUInteger LCUpdaterBrowseKeysHash(
     CGFloat spacing = 12 * (CGFloat)(columns - 1);
     CGFloat itemWidth = floor((available - spacing) / (CGFloat)columns);
     flow.itemSize = CGSizeMake(MAX(itemWidth, 1),
-        LCUpdaterGridCellHeight(MAX(itemWidth, 1)));
+        LCUpdaterGridCellHeightLocked(MAX(itemWidth, 1)));
     if (_sourcesFooterHeight > 0) {
         flow.footerReferenceSize =
             CGSizeMake(width, _sourcesFooterHeight);
@@ -1635,13 +1635,11 @@ static NSUInteger LCUpdaterBrowseKeysHash(
     });
 }
 - (void)refreshWarningHeader {
-    LCUpdaterUpdatePageHeader(_pageHeader,
-        LCLocalizedFormat(@"%lu apps · %lu sources",
-            (unsigned long)_entries.count,
-            (unsigned long)(_snapshot.jsonStatuses.count +
-                            _snapshot.gitHubStatuses.count)),
-        LCLocalized(@"Discover"),
-        LCLocalized(@"Browse"));
+    // Header counts/meta single-sourced in
+    // refreshDiscoverHeader: this used to overwrite it
+    // with _entries.count (0 before first filter) and
+    // meta "Browse" only (Hui 2026-12-31: "0 APPS").
+    [self refreshDiscoverHeader];
     [self scheduleSourceWarningToast];
     CGFloat width = MAX(self.view.bounds.size.width, 1.0);
     // Same-value skip: every apply tore the header down

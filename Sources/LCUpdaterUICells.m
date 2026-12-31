@@ -1423,20 +1423,22 @@ CGFloat LCUpdaterGridCellHeightLocked(CGFloat cellWidth) {
         _updateDot.hidden = YES;
         _updateDot.translatesAutoresizingMaskIntoConstraints = NO;
         _nameLabel = [[UILabel alloc] init];
-        _nameLabel.font = LCScaledFont(12, UIFontWeightSemibold);
+        _nameLabel.font = [UIFont systemFontOfSize:12
+                                            weight:UIFontWeightSemibold];
         _nameLabel.textColor = LCUpdaterInkColor();
         _nameLabel.textAlignment = NSTextAlignmentCenter;
         _nameLabel.numberOfLines = 1;
         _nameLabel.lineBreakMode = NSLineBreakByTruncatingTail;
-        _nameLabel.adjustsFontForContentSizeCategory = YES;
+        _nameLabel.adjustsFontForContentSizeCategory = NO;
         _nameLabel.translatesAutoresizingMaskIntoConstraints = NO;
         _metaLabel = [[UILabel alloc] init];
-        _metaLabel.font = LCScaledFont(12, UIFontWeightRegular);
+        _metaLabel.font = [UIFont systemFontOfSize:12
+                                            weight:UIFontWeightRegular];
         _metaLabel.textColor = LCUpdaterSecondaryTextColor();
         _metaLabel.textAlignment = NSTextAlignmentCenter;
         _metaLabel.numberOfLines = 1;
         _metaLabel.lineBreakMode = NSLineBreakByTruncatingTail;
-        _metaLabel.adjustsFontForContentSizeCategory = YES;
+        _metaLabel.adjustsFontForContentSizeCategory = NO;
         _metaLabel.translatesAutoresizingMaskIntoConstraints = NO;
         UIStackView *text = [[UIStackView alloc]
             initWithArrangedSubviews:@[_nameLabel, _metaLabel]];

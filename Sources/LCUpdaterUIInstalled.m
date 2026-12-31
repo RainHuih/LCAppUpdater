@@ -404,8 +404,9 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
         field.adjustsFontForContentSizeCategory = NO;
         field.maximumContentSizeCategory =
             UIContentSizeCategoryLarge;
-        [field.heightAnchor constraintEqualToConstant:40]
-            .active = YES;
+        // Field height is NOT pinned: frame-managed inside
+        // UISearchBar, pinning collapsed it invisible
+        // (2026-12-31). Bar/row height 40 governs.
     }
     // Search bar and inline title stay fixed: the native large-title/
     // search collapse (hidesSearchBarWhenScrolling + content scroll
