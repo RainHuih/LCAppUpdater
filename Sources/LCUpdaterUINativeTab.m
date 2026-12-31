@@ -970,6 +970,13 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
 /// badge-driven syncs do not re-render segment images.
 @property (nonatomic, copy, nullable)
     NSString *tabCapsuleContentSignature;
+/// Signature of the last CapsuleCal report logged, so the
+/// calibration diagnostic logs unconditionally (early
+/// returns and no-change passes included) without
+/// spamming the log on every sync/layout pass: only a
+/// changed report is written.
+@property (nonatomic, copy, nullable)
+    NSString *tabCapsuleCalSignature;
 @property (nonatomic, assign) CGSize tabCapsuleShadowSize;
 @property (nonatomic, strong, nullable)
     NSLayoutConstraint *tabCapsuleBottomConstraint;
@@ -1760,15 +1767,48 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
 /// on a real delta, capped, so layout passes cannot
 /// oscillate. Falls back to the measured -1.5 group
 /// shift if the private segment hierarchy is not
-/// recognizable, and logs the frames either way.
+/// recognizable. Every pass logs a CapsuleCal report --
+/// early returns and no-change passes included, since a
+/// silent pass is indistinguishable from calibration
+/// never running (Hui log 2026-12-31: no CapsuleCal line
+/// at all) -- deduped by report signature so repeated
+/// sync/layout passes with identical frames stay quiet.
+- (void)logTabCapsuleCalReport:(NSString *)report {
+    if ([report isEqualToString:_tabCapsuleCalSignature]) {
+        return;
+    }
+    _tabCapsuleCalSignature = report;
+    LCLogInfo(@"%@", report);
+}
 - (void)calibrateTabCapsuleIconCenters {
     if (!_pageSwitcher || !_tabCapsuleView ||
         CGRectGetWidth(_tabCapsuleView.bounds) < 1) {
+        [self logTabCapsuleCalReport:[NSString
+            stringWithFormat:
+                @"CapsuleCal early-return reason=%@ "
+                @"capsule=%@ switcher=%@ changed=0",
+                !_pageSwitcher ? @"no-switcher"
+                : !_tabCapsuleView ? @"no-capsule"
+                                   : @"capsule-width<1",
+                _tabCapsuleView
+                    ? NSStringFromCGRect(
+                          _tabCapsuleView.frame)
+                    : @"nil",
+                _pageSwitcher
+                    ? NSStringFromCGRect(
+                          _pageSwitcher.frame)
+                    : @"nil"]];
         return;
     }
     NSUInteger count =
         (NSUInteger)MAX(_pageSwitcher.numberOfSegments, 0);
     if (count == 0) {
+        [self logTabCapsuleCalReport:[NSString
+            stringWithFormat:
+                @"CapsuleCal early-return reason=no-segments "
+                @"capsule=%@ switcher=%@ changed=0",
+                NSStringFromCGRect(_tabCapsuleView.frame),
+                NSStringFromCGRect(_pageSwitcher.frame)]];
         return;
     }
     [_pageSwitcher layoutIfNeeded];
@@ -1792,10 +1832,12 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
         }];
     BOOL recognized = segments.count == count;
     NSMutableString *report = [NSMutableString stringWithFormat:
-        @"CapsuleCal capsule=%@ switcher=%@ recognized=%d",
+        @"CapsuleCal capsule=%@ switcher=%@ switcherTx=%.2f "
+        @"recognized=%d segments=%lu",
         NSStringFromCGRect(_tabCapsuleView.frame),
         NSStringFromCGRect(_pageSwitcher.frame),
-        recognized];
+        _pageSwitcher.transform.tx, recognized,
+        (unsigned long)segments.count];
     BOOL changed = NO;
     CGFloat deltaSum = 0;
     for (NSUInteger i = 0; i < count; i++) {
@@ -1827,10 +1869,16 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
             }
             delta = center - desired;
             [report appendFormat:
-                @" [%lu seg=%@ center=%.2f desired=%.0f]",
+                @" [%lu seg=%@ center=%.2f desired=%.0f "
+                @"delta=%.2f icon=%d]",
                 (unsigned long)i,
                 NSStringFromCGRect(segInCapsule), center,
-                desired];
+                desired, delta, icon != nil];
+        } else {
+            [report appendFormat:
+                @" [%lu center=unknown desired=%.0f "
+                @"delta=%.2f-fallback]",
+                (unsigned long)i, desired, delta];
         }
         // contentPositionAdjustment left the public
         // UISegmentedControl interface in the current
@@ -1882,9 +1930,8 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
             }
         }
     }
-    if (changed) {
-        LCLogInfo(@"%@", report);
-    }
+    [report appendFormat:@" changed=%d", changed];
+    [self logTabCapsuleCalReport:report];
 }
 - (void)applyTabCapsuleSegmentContent {
     if (!_pageSwitcher) {
