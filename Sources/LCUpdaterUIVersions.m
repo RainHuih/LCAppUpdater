@@ -45,6 +45,98 @@ static BOOL LCNotesExceedsLines(NSString *text,
         (CGFloat)lines;
 }
 
+
+/// Expanded-notes box (Hui 2026-12-31 scheme A): inline
+/// expansion capped at 40% of screen height, long text
+/// scrolls inside the box, Less collapses. Neutral fill,
+/// radius 16, padding 12; cap rounded down to a multiple
+/// of 4. Shared by What's New / version notes / About.
+@interface LCUpdaterNotesBoxView : UIView
+- (void)configureWithAttributedText:(NSAttributedString *)text
+                              width:(CGFloat)width;
+- (void)clear;
+@end
+@implementation LCUpdaterNotesBoxView {
+    UITextView *_textView;
+    NSLayoutConstraint *_heightConstraint;
+    CGFloat _configuredWidth;
+}
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.backgroundColor = LCUpdaterNeutralFillColor();
+        self.layer.cornerRadius = 16;
+        self.layer.cornerCurve = kCACornerCurveContinuous;
+        self.clipsToBounds = YES;
+        self.translatesAutoresizingMaskIntoConstraints = NO;
+        _textView = [[UITextView alloc] init];
+        _textView.editable = NO;
+        _textView.selectable = YES;
+        _textView.backgroundColor = [UIColor clearColor];
+        _textView.textContainerInset = UIEdgeInsetsZero;
+        _textView.textContainer.lineFragmentPadding = 0;
+        _textView.showsVerticalScrollIndicator = YES;
+        _textView.translatesAutoresizingMaskIntoConstraints = NO;
+        [self addSubview:_textView];
+        _heightConstraint =
+            [self.heightAnchor constraintEqualToConstant:48];
+        [NSLayoutConstraint activateConstraints:@[
+            _heightConstraint,
+            [_textView.leadingAnchor
+                constraintEqualToAnchor:self.leadingAnchor
+                               constant:12],
+            [_textView.trailingAnchor
+                constraintEqualToAnchor:self.trailingAnchor
+                               constant:-12],
+            [_textView.topAnchor
+                constraintEqualToAnchor:self.topAnchor
+                               constant:12],
+            [_textView.bottomAnchor
+                constraintEqualToAnchor:self.bottomAnchor
+                               constant:-12],
+        ]];
+    }
+    return self;
+}
+- (void)configureWithAttributedText:(NSAttributedString *)text
+                              width:(CGFloat)width {
+    if (![_textView.attributedText
+            isEqualToAttributedString:text ?: 
+                [[NSAttributedString alloc] init]]) {
+        _textView.attributedText = text;
+        _configuredWidth = 0;
+    }
+    [self updateHeightForWidth:width > 0 ? width
+                                         : self.bounds.size.width];
+}
+- (void)clear {
+    _textView.attributedText = nil;
+    _configuredWidth = 0;
+}
+- (void)updateHeightForWidth:(CGFloat)width {
+    if (width < 48 ||
+        fabs(width - _configuredWidth) < 0.5) {
+        return;
+    }
+    _configuredWidth = width;
+    CGSize fit = [_textView sizeThatFits:
+        CGSizeMake(width - 24, CGFLOAT_MAX)];
+    CGFloat contentHeight = ceil(fit.height / 4) * 4 + 24;
+    CGFloat cap = floor(UIScreen.mainScreen.bounds.size.height
+                        * 0.4 / 4) * 4;
+    _heightConstraint.constant =
+        MIN(contentHeight, MAX(cap, 48));
+    _textView.scrollEnabled = contentHeight > cap;
+    if (!_textView.scrollEnabled) {
+        _textView.contentOffset = CGPointZero;
+    }
+}
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    [self updateHeightForWidth:self.bounds.size.width];
+}
+@end
+
 #pragma mark - Version history cell
 
 @interface LCUpdaterVersionCell : UITableViewCell
@@ -58,6 +150,7 @@ static BOOL LCNotesExceedsLines(NSString *text,
 @property (nonatomic, strong) UIButton *expandButton;
 @property (nonatomic, strong) UIButton *translateButton;
 @property (nonatomic, strong) UIStackView *notesActionsStack;
+@property (nonatomic, strong) LCUpdaterNotesBoxView *notesBox;
 @property (nonatomic, copy) void (^actionHandler)(void);
 @property (nonatomic, copy) void (^expandHandler)(void);
 @property (nonatomic, copy) void (^translateHandler)(void);
@@ -137,7 +230,7 @@ static BOOL LCNotesExceedsLines(NSString *text,
         _metaLabel.font = LCScaledFont(12, UIFontWeightRegular);
         _metaLabel.textColor = LCUpdaterSecondaryTextColor();
         _metaLabel.numberOfLines = 1;
-        _metaLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+        _metaLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
         _metaLabel.adjustsFontForContentSizeCategory = YES;
         _metaLabel.translatesAutoresizingMaskIntoConstraints = NO;
         _notesLabel = [[UILabel alloc] init];
@@ -183,7 +276,9 @@ static BOOL LCNotesExceedsLines(NSString *text,
         [_versionLabel setContentHuggingPriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
         [_versionLabel setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
         [self.contentView addSubview:header];
-        UIStackView *body = [[UIStackView alloc] initWithArrangedSubviews:@[_metaLabel, _notesLabel, notesActions]];
+        _notesBox = [[LCUpdaterNotesBoxView alloc] init];
+        _notesBox.hidden = YES;
+        UIStackView *body = [[UIStackView alloc] initWithArrangedSubviews:@[_metaLabel, _notesLabel, _notesBox, notesActions]];
         body.axis = UILayoutConstraintAxisVertical;
         body.alignment = UIStackViewAlignmentLeading;
         body.spacing = 4;
@@ -208,7 +303,8 @@ static BOOL LCNotesExceedsLines(NSString *text,
             [body.topAnchor constraintEqualToAnchor:header.bottomAnchor constant:4],
             [body.bottomAnchor constraintEqualToAnchor:self.contentView.bottomAnchor constant:-kCellPaddingY],
             [_metaLabel.widthAnchor constraintEqualToAnchor:body.widthAnchor],
-            [_notesLabel.widthAnchor constraintEqualToAnchor:body.widthAnchor]
+            [_notesLabel.widthAnchor constraintEqualToAnchor:body.widthAnchor],
+            [_notesBox.widthAnchor constraintEqualToAnchor:body.widthAnchor]
         ]];
     }
     return self;
@@ -351,6 +447,8 @@ static BOOL LCNotesExceedsLines(NSString *text,
     self.actionHandler = nil;
     self.expandHandler = nil;
     self.translateHandler = nil;
+    self.notesBox.hidden = YES;
+    [self.notesBox clear];
     [self setTranslateTitle:nil];
     [self setNotesExpanded:NO hasMore:NO];
     self.actionButton.transform = CGAffineTransformIdentity;
@@ -369,6 +467,7 @@ static BOOL LCNotesExceedsLines(NSString *text,
 @property (nonatomic, strong) UIButton *expandButton;
 @property (nonatomic, strong) UIButton *translateButton;
 @property (nonatomic, strong) UIStackView *actionsStack;
+@property (nonatomic, strong) LCUpdaterNotesBoxView *notesBox;
 @property (nonatomic, copy) void (^expandHandler)(void);
 @property (nonatomic, copy) void (^translateHandler)(void);
 @end
@@ -413,8 +512,11 @@ static BOOL LCNotesExceedsLines(NSString *text,
         _actionsStack.axis = UILayoutConstraintAxisHorizontal;
         _actionsStack.spacing = 16;
         _actionsStack.translatesAutoresizingMaskIntoConstraints = NO;
+        _notesBox = [[LCUpdaterNotesBoxView alloc] init];
+        _notesBox.hidden = YES;
         UIStackView *body = [[UIStackView alloc]
             initWithArrangedSubviews:@[_notesLabel,
+                                       _notesBox,
                                        _actionsStack]];
         body.axis = UILayoutConstraintAxisVertical;
         body.alignment = UIStackViewAlignmentLeading;
@@ -435,6 +537,8 @@ static BOOL LCNotesExceedsLines(NSString *text,
                 constraintEqualToAnchor:self.contentView.bottomAnchor
                                constant:-8],
             [_notesLabel.widthAnchor
+                constraintEqualToAnchor:body.widthAnchor],
+            [_notesBox.widthAnchor
                 constraintEqualToAnchor:body.widthAnchor],
         ]];
     }
@@ -464,6 +568,8 @@ static BOOL LCNotesExceedsLines(NSString *text,
     self.translateHandler = nil;
     self.notesLabel.attributedText = nil;
     self.notesLabel.text = nil;
+    self.notesBox.hidden = YES;
+    [self.notesBox clear];
     self.expandButton.hidden = YES;
     self.translateButton.hidden = YES;
 }
@@ -1997,7 +2103,41 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
         });
     });
 }
+- (NSString *)expansionKeyForVersion:(LCSourceVersion *)version {
+    return [NSString stringWithFormat:@"%@\n%@\n%@",
+        version.version ?: @"",
+        version.downloadURL.absoluteString ?: @"",
+        version.assetName ?: @""];
+}
 - (void)applySnapshotModel:(LCUpdaterSnapshot *)snapshot {
+    // Capture expansion identity before the list swap:
+    // snapshot publishes must not auto-collapse expanded
+    // notes (Hui 2026-12-31). Only Less / row tap /
+    // another version / leaving the page collapses.
+    NSMutableSet<NSString *> *expandedKeys =
+        [NSMutableSet set];
+    NSMutableSet<NSString *> *fullKeys = [NSMutableSet set];
+    for (NSNumber *row in _expandedRows) {
+        if (row.integerValue >= 0 &&
+            row.integerValue < (NSInteger)_versions.count) {
+            [expandedKeys addObject:[self
+                expansionKeyForVersion:
+                    _versions[(NSUInteger)row.integerValue]]];
+        }
+    }
+    for (NSNumber *row in _fullNotesRows) {
+        if (row.integerValue >= 0 &&
+            row.integerValue < (NSInteger)_versions.count) {
+            [fullKeys addObject:[self
+                expansionKeyForVersion:
+                    _versions[(NSUInteger)row.integerValue]]];
+        }
+    }
+    NSString *whatsNewKey = _whatsNewExpanded &&
+            _versions.count
+        ? [self expansionKeyForVersion:_versions.firstObject]
+        : nil;
+    BOOL wasShowAll = _showAllVersions;
     // Record what the model now reflects, for the
     // snapshotDidRefresh: dedupe above.
     _lastAppliedSnapshot = snapshot;
@@ -2121,13 +2261,22 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     }
     [_expandedRows removeAllObjects];
     [_fullNotesRows removeAllObjects];
-    _whatsNewExpanded = NO;
+    for (NSUInteger i = 0; i < _versions.count; i++) {
+        NSString *key =
+            [self expansionKeyForVersion:_versions[i]];
+        if ([expandedKeys containsObject:key]) {
+            [_expandedRows addObject:@(i)];
+        }
+        if ([fullKeys containsObject:key]) {
+            [_fullNotesRows addObject:@(i)];
+        }
+    }
+    _whatsNewExpanded = whatsNewKey.length &&
+        _versions.count &&
+        [whatsNewKey isEqualToString:[self
+            expansionKeyForVersion:_versions.firstObject]];
     [self clearRowTranslationState];
-    // Expanded/translated row state resets with the swapped
-    // list; the show-all expansion does too, or a source-gone
-    // (or shrunken) list stays fully expanded against rows
-    // the user never asked to expand.
-    _showAllVersions = NO;
+    _showAllVersions = wasShowAll && _versions.count > 0;
     _collapsedVersionIndexes = nil;
     _pinScanToken++;
     // Archive sizes survive a snapshot apply (same bundle);
@@ -4768,6 +4917,16 @@ typedef struct {
 /// target flag/language/display-map identity). Cell
 /// configuration re-formatted the date/size and re-derived
 /// the canonical source identity on every dequeue.
+- (BOOL)versionHasDuplicate:(LCSourceVersion *)version {
+    NSUInteger count = 0;
+    for (LCSourceVersion *candidate in _versions) {
+        if ([candidate.version isEqualToString:
+                version.version] && ++count > 1) {
+            return YES;
+        }
+    }
+    return NO;
+}
 - (NSDictionary *)metaModelForVersion:(LCSourceVersion *)version
                            resolution:
     (LCUpdaterTargetResolution *)rowResolution
@@ -4792,6 +4951,8 @@ typedef struct {
          [cached[@"size"] isEqual:displaySize]) &&
         [cached[@"asset"] isEqualToString:
             version.assetName ?: @""] &&
+        [cached[@"dup"] boolValue] ==
+            [self versionHasDuplicate:version] &&
         [cached[@"source"] isEqualToString:
             version.sourceURL.absoluteString ?: @""]) {
         return cached;
@@ -4808,9 +4969,19 @@ typedef struct {
     LCUpdaterSourceDisplayIdentity *identity =
         LCUpdaterDisplayIdentityForVersion(version, _displayMap);
     // Prototype vr is date - size only; source identity
-    // stays in the row accessibility label, asset name
-    // in the copy context. (Meta cache validation still
-    // keys on both fields.)
+    // stays in the row accessibility label. Same-version
+    // multi-asset rows add the asset name so variants are
+    // distinguishable (middle-truncated in the cell).
+    NSUInteger sameVersionCount = 0;
+    for (LCSourceVersion *candidate in _versions) {
+        if ([candidate.version isEqualToString:
+                version.version]) {
+            sameVersionCount++;
+        }
+    }
+    if (sameVersionCount > 1 && version.assetName.length) {
+        [meta addObject:version.assetName];
+    }
     if (rowResolution.state ==
             LCUpdaterTargetStateDownloadUnavailable) {
         [meta addObject:LCLocalized(@"Download unavailable")];
@@ -4831,6 +5002,7 @@ typedef struct {
             timeIntervalSinceReferenceDate]),
         @"size": displaySize ?: [NSNull null],
         @"asset": version.assetName ?: @"",
+        @"dup": @([self versionHasDuplicate:version]),
         @"source": version.sourceURL.absoluteString ?: @"",
         @"meta": [meta componentsJoinedByString:@" \u00b7 "],
         @"identity": identity ?: [NSNull null],
@@ -4971,6 +5143,9 @@ typedef struct {
             cell.notesLabel.text =
                 LCLocalized(@"No release notes");
             cell.notesLabel.numberOfLines = 1;
+            cell.notesLabel.hidden = NO;
+            cell.notesBox.hidden = YES;
+            [cell.notesBox clear];
             cell.expandButton.hidden = YES;
             cell.translateButton.hidden = YES;
             cell.actionsStack.hidden = YES;
@@ -4987,8 +5162,15 @@ typedef struct {
                                                  - 32];
         LCSetLabelAttributedIfChanged(cell.notesLabel,
                                       presentation[@"attributed"]);
-        cell.notesLabel.numberOfLines =
-            _whatsNewExpanded ? 0 : 3;
+        cell.notesLabel.numberOfLines = 3;
+        // Scheme A: expanded text in capped scroll box.
+        cell.notesLabel.hidden = _whatsNewExpanded;
+        cell.notesBox.hidden = !_whatsNewExpanded;
+        if (_whatsNewExpanded) {
+            [cell.notesBox configureWithAttributedText:
+                presentation[@"attributed"]
+                width:self.tableView.bounds.size.width - 32];
+        }
         BOOL hasMore = [presentation[@"hasMore"] boolValue];
         cell.expandButton.hidden = !hasMore;
         if (hasMore) {
@@ -5170,6 +5352,28 @@ typedef struct {
             toggle.accessoryType = UITableViewCellAccessoryNone;
             return toggle;
         }
+        if (_descriptionExpanded &&
+            [self descriptionIsLong]) {
+            // About expanded: scheme-A capped scroll box.
+            LCUpdaterWhatsNewCell *boxCell = [tableView
+                dequeueReusableCellWithIdentifier:@"whatsnew"
+                                     forIndexPath:indexPath];
+            boxCell.backgroundColor = LCUpdaterPaperColor();
+            boxCell.notesLabel.hidden = YES;
+            boxCell.notesBox.hidden = NO;
+            [boxCell.notesBox configureWithAttributedText:
+                [self attributedDescriptionForText:
+                    _descriptionTranslator.displayDescription]
+                width:self.tableView.bounds.size.width - 32];
+            boxCell.expandButton.hidden = YES;
+            boxCell.translateButton.hidden = YES;
+            boxCell.actionsStack.hidden = YES;
+            boxCell.expandHandler = nil;
+            boxCell.translateHandler = nil;
+            boxCell.selectionStyle =
+                UITableViewCellSelectionStyleNone;
+            return boxCell;
+        }
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"desc"];
         cell.backgroundColor = LCUpdaterPaperColor();
         if (!cell) {
@@ -5342,6 +5546,8 @@ typedef struct {
         cell.metaLabel.hidden = YES;
         cell.notesLabel.attributedText = nil;
         cell.notesLabel.hidden = YES;
+        cell.notesBox.hidden = YES;
+        [cell.notesBox clear];
         [cell setNotesExpanded:NO hasMore:NO];
         [cell setTranslateTitle:nil];
         cell.actionButton.hidden = YES;
@@ -5366,7 +5572,31 @@ typedef struct {
         versionIndex != 0;
     LCSetLabelTextIfChanged(cell.versionLabel,
                             [version displayVersion]);
-    BOOL latest = versionIndex == 0 && !current;
+    // Same-version multi-asset: Latest rides the target
+    // row, row 0 gets no Latest (Cyanide Terminus bug).
+    BOOL sameVersionAsFirst = _versions.count &&
+        [version.version isEqualToString:
+            _versions.firstObject.version];
+    BOOL targetIsVariant = NO;
+    if (_resolution.hasAllowedDownload &&
+        _resolution.targetIdentity.length &&
+        _versions.count) {
+        for (NSUInteger i = 1; i < _versions.count; i++) {
+            LCSourceVersion *candidate = _versions[i];
+            if ([candidate.version isEqualToString:
+                    _versions.firstObject.version] &&
+                [[self rowResolutionForVersion:candidate]
+                    .targetIdentity isEqualToString:
+                        _resolution.targetIdentity]) {
+                targetIsVariant = YES;
+                break;
+            }
+        }
+    }
+    BOOL latest = !current &&
+        ((versionIndex == 0 && !targetIsVariant) ||
+         (targetNotFirst && sameVersionAsFirst));
+    BOOL targetBadge = targetNotFirst && !sameVersionAsFirst;
     BOOL ignoredRow = _match.ignored && _match.hasUpdate &&
         [version.version isEqualToString:
             _match.targetResolution.targetCandidate.version];
@@ -5391,7 +5621,7 @@ typedef struct {
         [cell setTileSymbol:@"arrow.down"
                        tint:LCUpdaterSecondaryTextColor()];
     }
-    cell.badgeLabel.hidden = !(targetNotFirst || current || latest || ignoredRow);
+    cell.badgeLabel.hidden = !(targetBadge || current || latest || ignoredRow);
     if (current) {
         cell.badgeLabel.backgroundColor = LCUpdaterSuccessFillColor();
         cell.badgeLabel.textColor = LCUpdaterSuccessTextColor();
@@ -5408,13 +5638,13 @@ typedef struct {
     LCSetLabelTextIfChanged(cell.badgeLabel,
         ignoredRow ? LCLocalized(@"Ignored")
         : (current ? LCLocalized(@"Current")
-        : (targetNotFirst ? LCLocalized(@"Target") : LCLocalized(@"Latest"))));
+        : (targetBadge ? LCLocalized(@"Target") : LCLocalized(@"Latest"))));
     // Per-version Beta marker, same rule the list rows
     // summarize as target||latest prerelease.
     cell.betaBadgeLabel.hidden = !version.prerelease;
     NSDictionary *metaModel = [self metaModelForVersion:version
                                              resolution:rowResolution
-                                         targetNotFirst:targetNotFirst];
+                                         targetNotFirst:targetBadge];
     id identityValue = metaModel[@"identity"];
     LCUpdaterSourceDisplayIdentity *sourceIdentity =
         identityValue == [NSNull null] ? nil
@@ -5441,8 +5671,14 @@ typedef struct {
                                                  - 88];
         LCSetLabelAttributedIfChanged(cell.notesLabel,
                                       presentation[@"attributed"]);
-        cell.notesLabel.hidden =
+        cell.notesLabel.hidden = notesFull ||
             [presentation[@"attributed"] length] == 0;
+        cell.notesBox.hidden = !notesFull;
+        if (notesFull) {
+            [cell.notesBox configureWithAttributedText:
+                presentation[@"attributed"]
+                width:self.tableView.bounds.size.width - 88];
+        }
         [cell setNotesExpanded:notesFull
                        hasMore:[presentation[@"hasMore"]
                                    boolValue]];
@@ -5482,6 +5718,8 @@ typedef struct {
     } else {
         cell.notesLabel.attributedText = nil;
         cell.notesLabel.hidden = YES;
+        cell.notesBox.hidden = YES;
+        [cell.notesBox clear];
         [cell setNotesExpanded:NO hasMore:NO];
         cell.expandHandler = nil;
         [cell setTranslateTitle:nil];
