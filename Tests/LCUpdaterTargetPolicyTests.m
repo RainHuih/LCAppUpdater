@@ -661,7 +661,7 @@ int main(void) {
                 LCUpdaterResolveSourceTarget(multi,
                                              @"beta-7", nil);
             failures += LCCheck(
-                res.state == LCUpdaterTargetStateUpdate &&
+                res.hasAllowedDownload &&
                 [res.targetCandidate.downloadURL
                     .absoluteString isEqualToString:plain],
                 @"same-tag multi-asset target is plain asset");
