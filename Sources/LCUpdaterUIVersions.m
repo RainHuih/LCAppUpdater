@@ -28,6 +28,23 @@ static BOOL LCDescriptionExceedsCollapsedLines(
     return ceil(CGRectGetHeight(rect) / font.lineHeight) > 6;
 }
 
+static BOOL LCNotesExceedsLines(NSString *text,
+                                CGFloat width,
+                                NSUInteger lines) {
+    if (!text.length || width < 1.0) {
+        return text.length > 180;
+    }
+    UIFont *font = LCScaledFont(13, UIFontWeightRegular);
+    CGRect rect = [text boundingRectWithSize:
+        CGSizeMake(width, CGFLOAT_MAX)
+        options:NSStringDrawingUsesLineFragmentOrigin |
+                NSStringDrawingUsesFontLeading
+        attributes:@{NSFontAttributeName: font}
+        context:nil];
+    return ceil(CGRectGetHeight(rect) / font.lineHeight) >
+        (CGFloat)lines;
+}
+
 #pragma mark - Version history cell
 
 @interface LCUpdaterVersionCell : UITableViewCell
@@ -40,6 +57,7 @@ static BOOL LCDescriptionExceedsCollapsedLines(
 @property (nonatomic, strong) UIButton *actionButton;
 @property (nonatomic, strong) UIButton *expandButton;
 @property (nonatomic, strong) UIButton *translateButton;
+@property (nonatomic, strong) UIStackView *notesActionsStack;
 @property (nonatomic, copy) void (^actionHandler)(void);
 @property (nonatomic, copy) void (^expandHandler)(void);
 @property (nonatomic, copy) void (^translateHandler)(void);
@@ -136,7 +154,7 @@ static BOOL LCDescriptionExceedsCollapsedLines(
         UIButtonConfiguration *expandConfig = [UIButtonConfiguration plainButtonConfiguration];
         expandConfig.contentInsets = NSDirectionalEdgeInsetsMake(4, 0, 4, 8);
         expandConfig.baseForegroundColor = LCUpdaterAccentColor();
-        expandConfig.title = LCLocalized(@"Expand");
+        expandConfig.title = LCLocalized(@"More");
         _expandButton.configuration = expandConfig;
         _expandButton.titleLabel.font = LCScaledFont(13, UIFontWeightSemibold);
         _expandButton.hidden = YES;
@@ -153,6 +171,7 @@ static BOOL LCDescriptionExceedsCollapsedLines(
         _translateButton.hidden = YES;
         [_translateButton addTarget:self action:@selector(handleTranslate) forControlEvents:UIControlEventTouchUpInside];
         UIStackView *notesActions = [[UIStackView alloc] initWithArrangedSubviews:@[_expandButton, _translateButton]];
+        _notesActionsStack = notesActions;
         notesActions.axis = UILayoutConstraintAxisHorizontal;
         notesActions.spacing = 16;
         notesActions.translatesAutoresizingMaskIntoConstraints = NO;
@@ -303,7 +322,7 @@ static BOOL LCDescriptionExceedsCollapsedLines(
     _notesLabel.numberOfLines = expanded ? 0 : 3;
     _expandButton.hidden = !hasMore;
     UIButtonConfiguration *config = _expandButton.configuration;
-    config.title = expanded ? LCLocalized(@"Collapse") : LCLocalized(@"Expand");
+    config.title = expanded ? LCLocalized(@"Less") : LCLocalized(@"More");
     _expandButton.configuration = config;
     _expandButton.accessibilityLabel = config.title;
 }
@@ -340,6 +359,115 @@ static BOOL LCDescriptionExceedsCollapsedLines(
 }
 @end
 
+
+
+/// What's New body cell (prototype p10): latest-version
+/// notes, 3-line default, More/Less + Translate actions
+/// at the 16 left line, 13pt secondary text.
+@interface LCUpdaterWhatsNewCell : UITableViewCell
+@property (nonatomic, strong) UILabel *notesLabel;
+@property (nonatomic, strong) UIButton *expandButton;
+@property (nonatomic, strong) UIButton *translateButton;
+@property (nonatomic, strong) UIStackView *actionsStack;
+@property (nonatomic, copy) void (^expandHandler)(void);
+@property (nonatomic, copy) void (^translateHandler)(void);
+@end
+@implementation LCUpdaterWhatsNewCell
+- (instancetype)initWithStyle:(UITableViewCellStyle)style reuseIdentifier:(NSString *)reuseIdentifier {
+    self = [super initWithStyle:style reuseIdentifier:reuseIdentifier];
+    if (self) {
+        self.selectionStyle = UITableViewCellSelectionStyleNone;
+        self.backgroundColor = LCUpdaterPaperColor();
+        _notesLabel = [[UILabel alloc] init];
+        _notesLabel.font = LCScaledFont(13, UIFontWeightRegular);
+        _notesLabel.textColor = LCUpdaterSecondaryTextColor();
+        _notesLabel.numberOfLines = 3;
+        _notesLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+        _notesLabel.adjustsFontForContentSizeCategory = YES;
+        _notesLabel.translatesAutoresizingMaskIntoConstraints = NO;
+        _expandButton = [LCUpdaterExpandedHitButton buttonWithType:UIButtonTypeSystem];
+        _translateButton = [LCUpdaterExpandedHitButton buttonWithType:UIButtonTypeSystem];
+        for (UIButton *button in @[_expandButton, _translateButton]) {
+            button.translatesAutoresizingMaskIntoConstraints = NO;
+            button.contentHorizontalAlignment =
+                UIControlContentHorizontalAlignmentLeading;
+            UIButtonConfiguration *config =
+                [UIButtonConfiguration plainButtonConfiguration];
+            config.contentInsets =
+                NSDirectionalEdgeInsetsMake(4, 0, 4, 8);
+            config.baseForegroundColor = LCUpdaterAccentColor();
+            button.configuration = config;
+            button.titleLabel.font =
+                LCScaledFont(13, UIFontWeightSemibold);
+            button.hidden = YES;
+        }
+        [_expandButton addTarget:self
+                          action:@selector(handleExpand)
+                forControlEvents:UIControlEventTouchUpInside];
+        [_translateButton addTarget:self
+                             action:@selector(handleTranslate)
+                   forControlEvents:UIControlEventTouchUpInside];
+        _actionsStack = [[UIStackView alloc]
+            initWithArrangedSubviews:@[_expandButton,
+                                       _translateButton]];
+        _actionsStack.axis = UILayoutConstraintAxisHorizontal;
+        _actionsStack.spacing = 16;
+        _actionsStack.translatesAutoresizingMaskIntoConstraints = NO;
+        UIStackView *body = [[UIStackView alloc]
+            initWithArrangedSubviews:@[_notesLabel,
+                                       _actionsStack]];
+        body.axis = UILayoutConstraintAxisVertical;
+        body.alignment = UIStackViewAlignmentLeading;
+        body.spacing = 4;
+        body.translatesAutoresizingMaskIntoConstraints = NO;
+        [self.contentView addSubview:body];
+        [NSLayoutConstraint activateConstraints:@[
+            [body.leadingAnchor
+                constraintEqualToAnchor:self.contentView.leadingAnchor
+                               constant:16],
+            [body.trailingAnchor
+                constraintEqualToAnchor:self.contentView.trailingAnchor
+                               constant:-16],
+            [body.topAnchor
+                constraintEqualToAnchor:self.contentView.topAnchor
+                               constant:4],
+            [body.bottomAnchor
+                constraintEqualToAnchor:self.contentView.bottomAnchor
+                               constant:-8],
+            [_notesLabel.widthAnchor
+                constraintEqualToAnchor:body.widthAnchor],
+        ]];
+    }
+    return self;
+}
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGFloat width = _notesLabel.bounds.size.width;
+    if (width > 1.0 &&
+        fabs(_notesLabel.preferredMaxLayoutWidth - width) > 0.5) {
+        _notesLabel.preferredMaxLayoutWidth = width;
+    }
+}
+- (void)handleExpand {
+    if (self.expandHandler) {
+        self.expandHandler();
+    }
+}
+- (void)handleTranslate {
+    if (self.translateHandler) {
+        self.translateHandler();
+    }
+}
+- (void)prepareForReuse {
+    [super prepareForReuse];
+    self.expandHandler = nil;
+    self.translateHandler = nil;
+    self.notesLabel.attributedText = nil;
+    self.notesLabel.text = nil;
+    self.expandButton.hidden = YES;
+    self.translateButton.hidden = YES;
+}
+@end
 
 /// Detail hero card (prototype p10): gradient r24,
 /// purple base from frame one (cold-start rule).
@@ -441,7 +569,8 @@ static BOOL LCBundledIDMatchesNormalized(NSString *candidate,
 }
 
 typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
-    LCUpdaterVersionsSectionSources = 0,
+    LCUpdaterVersionsSectionWhatsNew = 0,
+    LCUpdaterVersionsSectionSources,
     LCUpdaterVersionsSectionVersions,
     LCUpdaterVersionsSectionDescription,
     LCUpdaterVersionsSectionCopy,
@@ -471,6 +600,15 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
 @interface LCUpdaterVersionsViewController ()
     <UITableViewDataSourcePrefetching>
 - (LCUpdaterVersionsSectionKind)sectionKindAtIndex:(NSInteger)section;
+- (void)translateNotesForRow:(NSInteger)versionIndex
+                     version:(LCSourceVersion *)version
+                      manual:(BOOL)manual;
+- (void)reloadVersionRow:(NSInteger)versionIndex
+                animated:(BOOL)animated;
+- (BOOL)tableCountsMatchCachedCounts;
+- (BOOL)coalescedReloadCanRunAllowingTracking:(BOOL)allowTracking;
+- (LCUpdaterTargetResolution *)rowResolutionForVersion:
+    (LCSourceVersion *)version;
 @end
 
 @implementation LCUpdaterVersionsViewController {
@@ -484,6 +622,8 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     NSDictionary<NSString *, LCUpdaterSourceDisplayIdentity *> *_displayMap;
     BOOL _directSource;
     NSMutableSet<NSNumber *> *_expandedRows;
+    NSMutableSet<NSNumber *> *_fullNotesRows;
+    BOOL _whatsNewExpanded;
     NSMutableDictionary<NSNumber *, NSString *> *_translatedNotes;
     /// LRU order for _translatedNotes (oldest first), capped
     /// by count and total characters in storeTranslatedNotes:
@@ -782,6 +922,10 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
         // top display delay, 2026-12-25).
         self.title = _pageTitle.length ? _pageTitle
             : LCLocalized(@"Version History");
+        // Prototype p10: kicker + big title in the header,
+        // nav bar carries only back + menu/gear.
+        self.navigationItem.title = @"";
+        self.navigationItem.backButtonTitle = _pageTitle;
         self.navigationItem.largeTitleDisplayMode =
             UINavigationItemLargeTitleDisplayModeNever;
         _installed = installed;
@@ -795,6 +939,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
                 ? installed.bundleIdentifier : bundleIdentifier) copy];
         _iconURL = iconURL;
         _expandedRows = [NSMutableSet set];
+        _fullNotesRows = [NSMutableSet set];
         _translatedNotes = [NSMutableDictionary dictionary];
         _translatedNotesOrder = [NSMutableArray array];
         _translationHidden = [NSMutableSet set];
@@ -825,6 +970,8 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     }
     [self logDetailTiming:@"viewDidLoad-super"];
     self.title = _pageTitle.length ? _pageTitle : LCLocalized(@"Version History");
+    self.navigationItem.title = @"";
+    self.navigationItem.backButtonTitle = _pageTitle;
     self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
     // Navigation buttons (Follow claim scan over the whole
     // snapshot) are deferred to viewDidAppear: they are not
@@ -834,6 +981,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     self.tableView.estimatedRowHeight = 128;
     LCApplyCardSectionInset(self.tableView);
     [self.tableView registerClass:[LCUpdaterVersionCell class] forCellReuseIdentifier:@"ver"];
+    [self.tableView registerClass:[LCUpdaterWhatsNewCell class] forCellReuseIdentifier:@"whatsnew"];
     [self.tableView registerClass:[LCUpdaterEmptyCell class] forCellReuseIdentifier:@"empty"];
     self.tableView.prefetchDataSource = self;
     _displayMap = self.sourceDisplayMap ?:
@@ -1449,6 +1597,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     // so a content-identical staged apply may skip its
     // reload only when none of that state was on screen.
     BOOL rowStateClean = !_expandedRows.count &&
+        !_fullNotesRows.count && !_whatsNewExpanded &&
         !_translatedNotes.count && !_showAllVersions;
     if (staged) {
         NSTimeInterval applyStart =
@@ -1488,6 +1637,10 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
                 [paths addObject:[NSIndexPath
                     indexPathForRow:row inSection:section]];
             }
+        }
+        if ([rowReloads containsObject:@0]) {
+            [paths addObject:[NSIndexPath
+                indexPathForRow:0 inSection:0]];
         }
         if (paths.count) {
             [UIView performWithoutAnimation:^{
@@ -1967,6 +2120,8 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
             @[], _installed.version, _installed.buildVersion);
     }
     [_expandedRows removeAllObjects];
+    [_fullNotesRows removeAllObjects];
+    _whatsNewExpanded = NO;
     [self clearRowTranslationState];
     // Expanded/translated row state resets with the swapped
     // list; the show-all expansion does too, or a source-gone
@@ -2200,6 +2355,49 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
                                 }]];
                 }
             }
+            // Current-version reinstall lives here (the
+            // Current row carries no download button).
+            NSUInteger reinstallScan = 0;
+            for (LCSourceVersion *version in
+                     controller->_versions) {
+                if (++reinstallScan > 20) {
+                    break;
+                }
+                LCUpdaterTargetResolution *rowResolution =
+                    [controller rowResolutionForVersion:version];
+                if (rowResolution.state !=
+                        LCUpdaterTargetStateCurrent ||
+                    !rowResolution.hasAllowedDownload) {
+                    continue;
+                }
+                LCSourceVersion *picked = version;
+                LCUpdaterSourceDisplayIdentity *identity =
+                    LCUpdaterDisplayIdentityForVersion(
+                        version, controller->_displayMap);
+                [actions addObject:[UIAction
+                    actionWithTitle:LCLocalized(@"Reinstall")
+                              image:[UIImage
+                                  systemImageNamed:@"arrow.down"]
+                         identifier:nil
+                            handler:^(__unused UIAction *action) {
+                    LCUpdaterVersionsViewController *c =
+                        weakSelf;
+                    if (!c) {
+                        return;
+                    }
+                    LCUpdaterDownloadThenInstallWithSourceIdentity(
+                        c,
+                        c->_installed.displayName.length
+                            ? c->_installed.displayName
+                            : c->_pageTitle,
+                        c->_installed.version,
+                        picked.displayVersion, picked,
+                        c->_bundleIdentifier,
+                        LCLocalized(@"Reinstall"), identity,
+                        c->_iconURL, c->_installed.icon);
+                }]];
+                break;
+            }
             if (actions.count) {
                 UIBarButtonItem *menu = [[UIBarButtonItem alloc]
                     initWithImage:[UIImage systemImageNamed:@"ellipsis.circle"]
@@ -2306,7 +2504,16 @@ typedef struct {
 }
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
-    LCUpdaterInstallSecondaryPageHeader(self);
+    // No LCUpdaterInstallSecondaryPageHeader here: this
+    // page owns its detail header (kicker/meta/hero).
+    // viewDidLoad can run at width < 1, where
+    // LCSizeTableHeader installs nothing; the generic
+    // title-only header then landed first in willAppear
+    // and the metrics-signature + header-signature skips
+    // stranded it for the page's life (device 50e380b:
+    // big title only, no kicker/meta/hero). The
+    // headerNeedsRefresh rebuild below installs the real
+    // header instead.
     [self logDetailTiming:@"viewWillAppear"];
     // Transition-complete evidence: will->did spans ~520ms
     // in device logs while tap/viewDidLoad are single-digit
@@ -2863,6 +3070,8 @@ typedef struct {
     self.appDescription = app.appDescription;
     self.appSubtitle = app.subtitle;
     [_expandedRows removeAllObjects];
+    [_fullNotesRows removeAllObjects];
+    _whatsNewExpanded = NO;
     [self clearRowTranslationState];
     _showAllVersions = NO;
     _collapsedVersionIndexes = nil;
@@ -3716,7 +3925,6 @@ typedef struct {
             self.tableView, self.tableView.bounds.size.width)) {
         return NO;
     }
-    _headerSignature = headerSignature;
     // Primary action is the header pill (color-coded);
     // no sticky bottom CTA (Hui 2026-12-25: it distracts).
     (void)latestLine;
@@ -3726,6 +3934,11 @@ typedef struct {
                                             primaryResolution:primaryResolution
                                                primaryHandler:primaryHandler
                                                  fileSizeLine:fileSizeLine]);
+    // LCSizeTableHeader no-ops at width < 1: only record
+    // the signature once a header is actually installed,
+    // or the skip above strands a missing/generic header.
+    _headerSignature = self.tableView.tableHeaderView
+        ? headerSignature : nil;
     return YES;
 }
 // 1.5.20 section layout: versions first, then the optional introduction,
@@ -3761,10 +3974,10 @@ typedef struct {
         ? LCUpdaterTargetVersionForResolution(_resolution) : nil;
 }
 - (BOOL)hasCopySection {
-    // Prototype Info: Copy IPA Link + Description row.
-    return [self latestDownloadableVersion] != nil ||
-        [self hasAppDescription] ||
-        _bundleIdentifier.length > 0;
+    // Prototype Info always shows: Copy IPA Link (or
+    // bundle fallback) + Description row, the latter
+    // even with no description (No description state).
+    return YES;
 }
 - (BOOL)hasAppDescription {
     // Whitespace-only metadata must not produce a blank 简介 section.
@@ -3946,6 +4159,10 @@ typedef struct {
     // body below.
     NSInteger index = section;
     if (index == 0) {
+        return LCUpdaterVersionsSectionWhatsNew;
+    }
+    index--;
+    if (index == 0) {
         return LCUpdaterVersionsSectionVersions;
     }
     index--;
@@ -3984,7 +4201,7 @@ typedef struct {
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
     (void)tableView;
-    NSInteger count = 1;
+    NSInteger count = 2;
     if ([self hasSourcePicker]) {
         count++;
     }
@@ -3998,6 +4215,8 @@ typedef struct {
 }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     switch ([self sectionKindAtIndex:section]) {
+        case LCUpdaterVersionsSectionWhatsNew:
+            return 1;
         case LCUpdaterVersionsSectionSources:
             return (NSInteger)_sourceApps.count;
         case LCUpdaterVersionsSectionDescription:
@@ -4007,12 +4226,9 @@ typedef struct {
             // Copy IPA (bundle ID fallback only when no
             // IPA) + Description row; bundle copy stays
             // in the version-row long-press menu.
-            NSInteger rows = 0;
+            NSInteger rows = 1; // Description, always
             if ([self latestDownloadableVersion] ||
                 _bundleIdentifier.length > 0) {
-                rows++;
-            }
-            if ([self hasAppDescription]) {
                 rows++;
             }
             return rows;
@@ -4024,6 +4240,8 @@ typedef struct {
 }
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
     switch ([self sectionKindAtIndex:section]) {
+        case LCUpdaterVersionsSectionWhatsNew:
+            return LCLocalized(@"What's New");
         case LCUpdaterVersionsSectionSources:
             return LCLocalized(@"Sources");
         case LCUpdaterVersionsSectionDescription:
@@ -4045,6 +4263,22 @@ typedef struct {
 }
 - (UIView *)tableView:(UITableView *)tableView
     viewForHeaderInSection:(NSInteger)section {
+    if ([self sectionKindAtIndex:section] ==
+            LCUpdaterVersionsSectionWhatsNew) {
+        LCSourceVersion *latest = _versions.firstObject;
+        NSMutableArray<NSString *> *parts =
+            [NSMutableArray array];
+        if (latest.displayVersion.length) {
+            [parts addObject:latest.displayVersion];
+        }
+        NSString *date = LCFormatDate(latest.releaseDate);
+        if (date.length) {
+            [parts addObject:date];
+        }
+        return LCUpdaterSectionHeaderViewWithTrailing(
+            LCLocalized(@"What's New"),
+            [parts componentsJoinedByString:@" \u00b7 "]);
+    }
     if ([self sectionKindAtIndex:section] ==
             LCUpdaterVersionsSectionVersions) {
         // Prototype .sec trailing: "Latest 3" while
@@ -4203,6 +4437,14 @@ typedef struct {
     hash *= 1099511628211ULL;
     hash ^= _descriptionExpanded ? 1 : 0;
     hash *= 1099511628211ULL;
+    hash ^= _whatsNewExpanded ? 1 : 0;
+    hash *= 1099511628211ULL;
+    for (NSNumber *row in _fullNotesRows) {
+        hash ^= (uint64_t)(row.unsignedIntegerValue + 1) *
+            0x9e3779b97f4a7c15ULL;
+        hash *= 1099511628211ULL;
+    }
+    hash *= 1099511628211ULL;
     hash ^= LCUpdaterUsesEnglish() ? 1 : 0;
     hash *= 1099511628211ULL;
     return hash;
@@ -4241,7 +4483,10 @@ typedef struct {
 - (CGFloat)tableView:(UITableView *)tableView
     heightForRowAtIndexPath:(NSIndexPath *)indexPath {
     (void)tableView;
-    if ([self isExpandedVersionIndexPath:indexPath]) {
+    if ([self isExpandedVersionIndexPath:indexPath] ||
+        ([self sectionKindAtIndex:indexPath.section] ==
+             LCUpdaterVersionsSectionWhatsNew &&
+         _whatsNewExpanded)) {
         return UITableViewAutomaticDimension;
     }
     NSNumber *cached = [self cachedHeightForIndexPath:indexPath];
@@ -4270,7 +4515,10 @@ typedef struct {
     // (bypasses the cache; a recorded collapsed height
     // would poison the collapse direction too).
     if (_rowAnimationInFlight ||
-        [self isExpandedVersionIndexPath:indexPath]) {
+        [self isExpandedVersionIndexPath:indexPath] ||
+        ([self sectionKindAtIndex:indexPath.section] ==
+             LCUpdaterVersionsSectionWhatsNew &&
+         _whatsNewExpanded)) {
         return;
     }
     uint64_t stamp = [self rowHeightStampHash];
@@ -4301,6 +4549,8 @@ typedef struct {
         return cached.doubleValue;
     }
     switch ([self sectionKindAtIndex:indexPath.section]) {
+        case LCUpdaterVersionsSectionWhatsNew:
+            return LCScaledValue(_whatsNewExpanded ? 320 : 80);
         case LCUpdaterVersionsSectionSources:
         case LCUpdaterVersionsSectionCopy:
             return LCScaledValue(60);
@@ -4443,7 +4693,7 @@ typedef struct {
         [self attributedNotesForText:
                   showingTranslation ? translated
                                      : version.localizedDescription
-                            expanded:[_expandedRows
+                            expanded:[_fullNotesRows
                                          containsObject:
                                              @(versionIndex)]
                            truncated:NULL];
@@ -4591,9 +4841,203 @@ typedef struct {
     _metaCache[key] = model;
     return model;
 }
+
+/// Shared notes presentation for the What's New cell
+/// (latest version) and an expanded version row: same
+/// translation state, same 3-line preview / full render.
+- (NSDictionary *)notesPresentationForVersionIndex:
+        (NSInteger)versionIndex
+    version:(LCSourceVersion *)version
+       full:(BOOL)full
+      width:(CGFloat)width {
+    [self refreshTranslationSnapshotIfStale];
+    NSString *translated =
+        [self translatedNotesForKey:@(versionIndex)];
+    BOOL showingTranslation = _translationSnapshotEnabled &&
+        translated.length &&
+        ![_translationHidden containsObject:@(versionIndex)];
+    NSString *notesText = showingTranslation ? translated
+        : version.localizedDescription;
+    BOOL previewTruncated = NO;
+    NSAttributedString *notes =
+        [self attributedNotesForText:notesText
+                            expanded:full
+                           truncated:&previewTruncated];
+    BOOL needsTranslation = [self needsTranslationForText:
+        version.localizedDescription
+        target:_translationSnapshotTarget];
+    NSString *translateTitle = nil;
+    if (_translationSnapshotEnabled &&
+        version.localizedDescription.length &&
+        (needsTranslation || showingTranslation ||
+         [_translatingRows containsObject:@(versionIndex)])) {
+        translateTitle =
+            [_translatingRows containsObject:@(versionIndex)]
+            ? LCLocalized(@"Translating…")
+            : (showingTranslation
+                   ? LCLocalized(@"Show Original")
+                   : LCLocalized(@"Translate"));
+    }
+    return @{
+        @"text": notesText ?: @"",
+        @"attributed": notes ?: [[NSAttributedString alloc] init],
+        @"hasMore": @(previewTruncated ||
+                      LCNotesExceedsLines(notesText,
+                                          width, 3)),
+        @"showingTranslation": @(showingTranslation),
+        @"needsTranslation": @(needsTranslation),
+        @"translated": translated ?: @"",
+        @"translateTitle": translateTitle ?: [NSNull null],
+    };
+}
+/// Auto-translate once per row per page visit (old
+/// behaviour, restored with the notes): key configured +
+/// language differs, no manual tap needed; failure keeps
+/// the manual Translate button, retry stamp gates loops.
+- (void)maybeAutoTranslateVersionIndex:(NSInteger)versionIndex
+                               version:(LCSourceVersion *)version
+                          presentation:(NSDictionary *)presentation {
+    if (![presentation[@"needsTranslation"] boolValue] ||
+        [presentation[@"showingTranslation"] boolValue] ||
+        [presentation[@"translated"] length] ||
+        [_translatingRows containsObject:@(versionIndex)] ||
+        [_autoTranslateAttempted containsObject:@(versionIndex)] ||
+        !_translationSnapshotHasKey || !_viewAppeared) {
+        return;
+    }
+    NSDate *autoRetryAfter =
+        _autoTranslateRetryAfter[@(versionIndex)];
+    BOOL autoRetryReady = !autoRetryAfter ||
+        [[NSDate date] compare:autoRetryAfter] !=
+            NSOrderedAscending;
+    if (!autoRetryReady) {
+        return;
+    }
+    if (autoRetryAfter) {
+        [_autoTranslateRetryAfter
+            removeObjectForKey:@(versionIndex)];
+    }
+    [_autoTranslateAttempted addObject:@(versionIndex)];
+    NSUInteger generation = _translationGeneration;
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        LCUpdaterVersionsViewController *controller = weakSelf;
+        if (!controller ||
+            controller->_translationGeneration != generation) {
+            return;
+        }
+        if (!controller->_viewAppeared) {
+            [controller->_autoTranslateAttempted
+                removeObject:@(versionIndex)];
+            return;
+        }
+        [controller translateNotesForRow:versionIndex
+                                 version:version
+                                  manual:NO];
+    });
+}
+/// Reload the What's New row (section 0) with the same
+/// counts/gate discipline as reloadVersionRow:.
+- (void)reloadWhatsNewRowAnimated:(BOOL)animated {
+    if (!self.isViewLoaded ||
+        ![self tableCountsMatchCachedCounts] ||
+        ![self coalescedReloadCanRunAllowingTracking:animated]) {
+        [self scheduleCoalescedReloadData:YES header:NO];
+        return;
+    }
+    [self.tableView reloadRowsAtIndexPaths:
+        @[[NSIndexPath indexPathForRow:0 inSection:0]]
+        withRowAnimation:animated
+            ? UITableViewRowAnimationAutomatic
+            : UITableViewRowAnimationNone];
+}
 - (UITableViewCell *)detailCellForRowAtIndexPath:(NSIndexPath *)indexPath
                                        tableView:(UITableView *)tableView {
     LCUpdaterVersionsSectionKind kind = [self sectionKindAtIndex:indexPath.section];
+    if (kind == LCUpdaterVersionsSectionWhatsNew) {
+        LCUpdaterWhatsNewCell *cell = [tableView
+            dequeueReusableCellWithIdentifier:@"whatsnew"
+                                 forIndexPath:indexPath];
+        cell.backgroundColor = LCUpdaterPaperColor();
+        LCSourceVersion *latest = _versions.firstObject;
+        NSString *rawNotes = latest.localizedDescription;
+        BOOL hasNotes = [rawNotes
+            stringByTrimmingCharactersInSet:
+                [NSCharacterSet
+                    whitespaceAndNewlineCharacterSet]].length > 0;
+        if (!hasNotes) {
+            // Empty state stays visible (never hide).
+            cell.notesLabel.attributedText = nil;
+            cell.notesLabel.text =
+                LCLocalized(@"No release notes");
+            cell.notesLabel.numberOfLines = 1;
+            cell.expandButton.hidden = YES;
+            cell.translateButton.hidden = YES;
+            cell.actionsStack.hidden = YES;
+            cell.expandHandler = nil;
+            cell.translateHandler = nil;
+            return cell;
+        }
+        NSDictionary *presentation =
+            [self notesPresentationForVersionIndex:0
+                                           version:latest
+                                              full:_whatsNewExpanded
+                                             width:self.tableView
+                                                 .bounds.size.width
+                                                 - 32];
+        LCSetLabelAttributedIfChanged(cell.notesLabel,
+                                      presentation[@"attributed"]);
+        cell.notesLabel.numberOfLines =
+            _whatsNewExpanded ? 0 : 3;
+        BOOL hasMore = [presentation[@"hasMore"] boolValue];
+        cell.expandButton.hidden = !hasMore;
+        if (hasMore) {
+            UIButtonConfiguration *config =
+                cell.expandButton.configuration;
+            config.title = _whatsNewExpanded
+                ? LCLocalized(@"Less") : LCLocalized(@"More");
+            cell.expandButton.configuration = config;
+            cell.expandButton.accessibilityLabel = config.title;
+        }
+        id translateTitle = presentation[@"translateTitle"];
+        cell.translateButton.hidden =
+            translateTitle == [NSNull null];
+        if (translateTitle != [NSNull null]) {
+            UIButtonConfiguration *config =
+                cell.translateButton.configuration;
+            config.title = translateTitle;
+            cell.translateButton.configuration = config;
+            cell.translateButton.accessibilityLabel =
+                translateTitle;
+            cell.translateButton.enabled =
+                ![translateTitle isEqualToString:
+                    LCLocalized(@"Translating…")];
+        }
+        cell.actionsStack.hidden =
+            cell.expandButton.hidden &&
+            cell.translateButton.hidden;
+        __weak typeof(self) weakSelf = self;
+        cell.expandHandler = ^{
+            LCUpdaterVersionsViewController *controller =
+                weakSelf;
+            if (!controller) {
+                return;
+            }
+            controller->_whatsNewExpanded =
+                !controller->_whatsNewExpanded;
+            [controller reloadWhatsNewRowAnimated:YES];
+        };
+        LCSourceVersion *translateVersion = latest;
+        cell.translateHandler = ^{
+            [weakSelf translateNotesForRow:0
+                                   version:translateVersion
+                                    manual:YES];
+        };
+        [self maybeAutoTranslateVersionIndex:0
+                                     version:latest
+                                presentation:presentation];
+        return cell;
+    }
     if (kind == LCUpdaterVersionsSectionSources) {
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"source"];
         cell.backgroundColor = LCUpdaterPaperColor();
@@ -4770,7 +5214,7 @@ typedef struct {
         BOOL hasDesc = [self hasAppDescription];
         NSInteger firstRows = (hasIPA ||
             _bundleIdentifier.length > 0) ? 1 : 0;
-        BOOL descRow = hasDesc && indexPath.row >= firstRows;
+        BOOL descRow = indexPath.row >= firstRows;
         BOOL bundleRow = !descRow && !hasIPA;
         LCUpdaterStyleSettingsCell(cell);
         LCUpdaterSetCellIconTile(cell,
@@ -4818,7 +5262,7 @@ typedef struct {
                     constraintEqualToConstant:36],
             ]];
         }
-        copyButton.hidden = NO;
+        copyButton.hidden = descRow && !hasDesc;
         UIImageView *roundGlyph =
             copyButton.subviews.firstObject;
         roundGlyph.image = [UIImage
@@ -4832,12 +5276,18 @@ typedef struct {
         UIEdgeInsets copyMargins = cell.contentView.layoutMargins;
         copyMargins.right = 64;
         cell.contentView.layoutMargins = copyMargins;
+        cell.selectionStyle =
+            UITableViewCellSelectionStyleDefault;
         if (descRow) {
             cell.textLabel.text = LCLocalized(@"Description");
-            cell.detailTextLabel.text = [NSString
-                stringWithFormat:@"%@ \u00b7 %@",
-                    LCLocalized(@"Release Notes"),
-                    LCLocalized(@"Translate")];
+            cell.detailTextLabel.text = hasDesc
+                ? [NSString stringWithFormat:@"%@ \u00b7 %@",
+                      LCLocalized(@"About"),
+                      LCLocalized(@"Translate")]
+                : LCLocalized(@"No description");
+            cell.selectionStyle = hasDesc
+                ? UITableViewCellSelectionStyleDefault
+                : UITableViewCellSelectionStyleNone;
             cell.accessibilityLabel = cell.textLabel.text;
         } else if (bundleRow) {
             cell.textLabel.text = LCLocalized(@"Copy bundle ID");
@@ -4972,19 +5422,81 @@ typedef struct {
     NSString *metaText = metaModel[@"meta"];
     LCSetLabelTextIfChanged(cell.metaLabel, metaText);
     cell.metaLabel.hidden = metaText.length == 0;
-    // Prototype p10 compact version rows: no inline
-    // notes/Expand/Translate; notes live behind the
-    // Info Description row.
-    cell.notesLabel.attributedText = nil;
-    cell.notesLabel.hidden = YES;
-    [cell setNotesExpanded:NO hasMore:NO];
-    cell.expandHandler = nil;
-    [cell setTranslateTitle:nil];
-    cell.translateHandler = nil;
+    // Compact 60 default; tapping the row expands that
+    // version's notes (3 lines + More/Less + Translate),
+    // one version at a time. Latest defaults collapsed:
+    // What's New already shows its notes.
+    BOOL notesShown =
+        [_expandedRows containsObject:@(versionIndex)];
+    BOOL notesFull =
+        [_fullNotesRows containsObject:@(versionIndex)];
+    if (notesShown &&
+        version.localizedDescription.length) {
+        NSDictionary *presentation =
+            [self notesPresentationForVersionIndex:versionIndex
+                                           version:version
+                                              full:notesFull
+                                             width:self.tableView
+                                                 .bounds.size.width
+                                                 - 88];
+        LCSetLabelAttributedIfChanged(cell.notesLabel,
+                                      presentation[@"attributed"]);
+        cell.notesLabel.hidden =
+            [presentation[@"attributed"] length] == 0;
+        [cell setNotesExpanded:notesFull
+                       hasMore:[presentation[@"hasMore"]
+                                   boolValue]];
+        __weak typeof(self) weakSelfForExpand = self;
+        NSInteger expandRow = versionIndex;
+        cell.expandHandler = ^{
+            LCUpdaterVersionsViewController *controller =
+                weakSelfForExpand;
+            if (!controller) {
+                return;
+            }
+            if ([controller->_fullNotesRows
+                    containsObject:@(expandRow)]) {
+                [controller->_fullNotesRows
+                    removeObject:@(expandRow)];
+            } else {
+                [controller->_fullNotesRows
+                    addObject:@(expandRow)];
+            }
+            [controller reloadVersionRow:expandRow
+                                animated:YES];
+        };
+        id translateTitle = presentation[@"translateTitle"];
+        [cell setTranslateTitle:
+            translateTitle == [NSNull null]
+                ? nil : translateTitle];
+        LCSourceVersion *translateVersion = version;
+        cell.translateHandler = ^{
+            [weakSelfForExpand
+                translateNotesForRow:expandRow
+                             version:translateVersion
+                              manual:YES];
+        };
+        [self maybeAutoTranslateVersionIndex:versionIndex
+                                     version:version
+                                presentation:presentation];
+    } else {
+        cell.notesLabel.attributedText = nil;
+        cell.notesLabel.hidden = YES;
+        [cell setNotesExpanded:NO hasMore:NO];
+        cell.expandHandler = nil;
+        [cell setTranslateTitle:nil];
+        cell.translateHandler = nil;
+    }
+    cell.notesActionsStack.hidden =
+        cell.expandButton.hidden &&
+        cell.translateButton.hidden;
     LCSourceApp *rowLockedApp = [self lockedSourceAppForVersion:version];
     BOOL needsUnlock = !rowResolution.hasAllowedDownload &&
         rowLockedApp != nil;
-    BOOL hasAction = rowResolution.hasAllowedDownload || needsUnlock;
+    // Current row: no download button (reinstall lives
+    // in the nav ... menu), never an orange down-arrow.
+    BOOL hasAction = (rowResolution.hasAllowedDownload &&
+                      !current) || needsUnlock;
     cell.actionButton.hidden = !hasAction;
     cell.actionButton.enabled = hasAction;
     cell.actionButton.accessibilityElementsHidden = !hasAction;
@@ -5153,8 +5665,15 @@ typedef struct {
         LCLogDebug(@"ExpandDiag reloadRows executed "
                      @"section=%ld row=%ld",
                      (long)section, (long)row);
-        [self.tableView reloadRowsAtIndexPaths:
-            @[[NSIndexPath indexPathForRow:row inSection:section]]
+        NSMutableArray<NSIndexPath *> *paths =
+            [NSMutableArray arrayWithObject:
+                [NSIndexPath indexPathForRow:row
+                                   inSection:section]];
+        if (versionIndex == 0) {
+            [paths addObject:[NSIndexPath
+                indexPathForRow:0 inSection:0]];
+        }
+        [self.tableView reloadRowsAtIndexPaths:paths
                               withRowAnimation:
                                   UITableViewRowAnimationAutomatic];
         [CATransaction commit];
@@ -5199,8 +5718,13 @@ typedef struct {
         if ([_translationHidden containsObject:key]) {
             [_translationHidden removeObject:key];
             // Manual toggle only (auto entry returned above):
-            // showing a translation the user asked for expands.
-            [_expandedRows addObject:key];
+            // showing a translation the user asked for expands
+            // (one version at a time; What's New shares row 0).
+            if (key.integerValue != 0) {
+                [_expandedRows removeAllObjects];
+                [_fullNotesRows removeAllObjects];
+                [_expandedRows addObject:key];
+            }
         } else {
             [_translationHidden addObject:key];
         }
@@ -5320,7 +5844,9 @@ typedef struct {
             // was a height-change storm. The translated
             // preview shows collapsed; manual Translate /
             // Expand taps still expand.
-            if (manual) {
+            if (manual && key.integerValue != 0) {
+                [controller->_expandedRows removeAllObjects];
+                [controller->_fullNotesRows removeAllObjects];
                 [controller->_expandedRows addObject:key];
             }
         } else if (manual &&
@@ -5363,9 +5889,11 @@ typedef struct {
     }
     NSNumber *key = @(versionIndex);
     BOOL wasExpanded = [_expandedRows containsObject:key];
-    if (wasExpanded) {
-        [_expandedRows removeObject:key];
-    } else {
+    NSNumber *previouslyExpanded =
+        _expandedRows.anyObject;
+    [_expandedRows removeAllObjects];
+    [_fullNotesRows removeAllObjects];
+    if (!wasExpanded) {
         [_expandedRows addObject:key];
     }
     NSInteger section = [self versionsSectionIndex];
@@ -5389,6 +5917,11 @@ typedef struct {
                  (long)section, (long)versionIndex,
                  wasExpanded, !wasExpanded, heightBefore);
     [self reloadVersionRow:versionIndex animated:YES];
+    if (previouslyExpanded &&
+        previouslyExpanded.integerValue != versionIndex) {
+        [self reloadVersionRow:previouslyExpanded.integerValue
+                      animated:YES];
+    }
     if (section >= 0 && self.isViewLoaded) {
         NSInteger displayRow = versionIndex;
         if ([self versionsCollapsed]) {
@@ -5417,7 +5950,18 @@ typedef struct {
     if ([self sectionKindAtIndex:indexPath.section] == LCUpdaterVersionsSectionVersions &&
         indexPath.row >= 0 &&
         indexPath.row < [self visibleVersionCount]) {
-        return; // compact rows: tap does nothing
+        // Tap row (download button is its own control):
+        // expand/collapse that version's notes, one at
+        // a time. No notes = nothing to expand.
+        NSInteger versionIndex =
+            [self versionIndexForDisplayRow:indexPath.row];
+        if (versionIndex >= 0 &&
+            versionIndex < (NSInteger)_versions.count &&
+            _versions[(NSUInteger)versionIndex]
+                .localizedDescription.length) {
+            [self toggleNotesExpandedForRow:versionIndex];
+        }
+        return;
     }
     if ([self sectionKindAtIndex:indexPath.section] == LCUpdaterVersionsSectionDescription) {
         if (indexPath.row == 1 && [self descriptionIsLong]) {
@@ -5444,8 +5988,10 @@ typedef struct {
     BOOL hasIPA = [self latestDownloadableVersion] != nil;
     NSInteger firstRows = (hasIPA ||
         _bundleIdentifier.length > 0) ? 1 : 0;
-    if ([self hasAppDescription] &&
-        indexPath.row >= firstRows) {
+    if (indexPath.row >= firstRows) {
+        if (![self hasAppDescription]) {
+            return; // No description row: not tappable
+        }
         _descriptionRevealed = !_descriptionRevealed;
         [self scheduleCoalescedReloadData:YES header:NO];
         return;
