@@ -988,73 +988,58 @@ static void LCUpdaterPresentFolderChoiceSheet(
         void (^onChoose)(NSString *folder),
         void (^onNewFolderCreated)(NSString *relativePath),
         void (^ _Nullable onDismissWithoutChoice)(void)) {
+    // Bottom sheet form (popup-system, Hui 2026-12-31):
+    // rows 60 / tile44 / left16, Cancel row; title/message
+    // ride as the first row's sub context via a11y only.
+    (void)title; (void)message;
     LCUpdaterTweakManager *manager = [LCUpdaterTweakManager sharedManager];
     BOOL newHost = LCUpdaterHostTabAPIPresent();
-    void (^dismissHandler)(UIAlertAction *) =
-        onDismissWithoutChoice
-            ? ^(__unused UIAlertAction *action) {
-                  onDismissWithoutChoice();
-              }
-            : nil;
-    void (^present)(UIAlertController *) =
-        ^(UIAlertController *alert) {
-        if (onDismissWithoutChoice) {
-            LCUpdaterResolveOnInteractiveDismiss(
-                alert, ^{ onDismissWithoutChoice(); });
-            LCUpdaterPresentFromHostWithResolution(
-                presenter, alert, ^(BOOL presented) {
-                    if (!presented) { onDismissWithoutChoice(); }
-                });
-        } else {
-            LCUpdaterPresentFromHost(presenter, alert);
-        }
-    };
-    UIAlertController *sheet = [UIAlertController
-        alertControllerWithTitle:title
-        message:message
-        preferredStyle:UIAlertControllerStyleActionSheet];
-    void (^addChoice)(NSString *, NSString *) = ^(NSString *choiceTitle, NSString *folder) {
+    NSMutableArray *items = [NSMutableArray array];
+    void (^addChoice)(NSString *, NSString *, NSString *) =
+        ^(NSString *choiceTitle, NSString *folder, NSString *sub) {
         BOOL marked = [(markedFolder ?: @"").lowercaseString
             isEqualToString:(folder ?: @"").lowercaseString];
-        UIAlertAction *action = [UIAlertAction
-            actionWithTitle:marked
-                ? [NSString stringWithFormat:@"✓ %@", choiceTitle] : choiceTitle
-            style:UIAlertActionStyleDefault
-            handler:^(__unused UIAlertAction *a) {
-                onChoose(folder);
-            }];
-        action.enabled = !disableMarked || !marked;
-        [sheet addAction:action];
+        BOOL disabled = disableMarked && marked;
+        [items addObject:@{
+            @"title": choiceTitle,
+            @"sub": marked ? LCLocalized(@"Current")
+                           : (sub ?: @""),
+            @"symbol": marked ? @"checkmark" : @"folder",
+            @"handler": disabled
+                ? ^{ if (onDismissWithoutChoice) {
+                          onDismissWithoutChoice(); } }
+                : ^{ onChoose(folder); },
+        }];
     };
-    // Global is global/ on new LC (root dylibs never
-    // load there), the Tweaks root on old LC.
-    addChoice(LCLocalized(@"Global Tweaks"), globalFolder);
+    addChoice(LCLocalized(@"Global Tweaks"), globalFolder, nil);
     for (LCUpdaterTweakItem *folderItem in folders) {
         if ([folderItem.relativePath.lowercaseString
                 isEqualToString:@"uiaddons"] ||
             (newHost && LCUpdaterIsGlobalTweakFolderName(
                 folderItem.relativePath))) {
-            // UIAddOns is added separately below; on new
-            // LC global is the Global Tweaks row above,
-            // never a duplicate folder row. On old LC a
-            // plain "global" folder is an ordinary folder
-            // and must stay reachable (route-C m22).
             continue;
         }
         NSUInteger count =
             counts[folderItem.relativePath].unsignedIntegerValue;
-        addChoice(LCLocalizedFormat(@"%@ (Tweaks: %lu)",
-                      folderItem.displayName, (unsigned long)count),
-                  folderItem.relativePath);
+        addChoice(folderItem.displayName,
+                  folderItem.relativePath,
+                  LCLocalizedFormat(@"Tweaks: %lu",
+                      (unsigned long)count));
     }
-    // UIAddOns separate, with warning marker. The folder
-    // is created by the move/install when missing;
-    // installing there loads as a host plugin after restart.
-    addChoice([NSString stringWithFormat:@"⚠ UIAddOns"], @"UIAddOns");
-    [sheet addAction:[UIAlertAction
-        actionWithTitle:LCLocalized(@"New Folder…")
-        style:UIAlertActionStyleDefault
-        handler:^(__unused UIAlertAction *a) {
+    addChoice(@"UIAddOns", @"UIAddOns",
+              LCLocalized(@"Warning"));
+    __weak UIViewController *weakPresenter = presenter;
+    [items addObject:@{
+        @"title": LCLocalized(@"New Folder…"),
+        @"symbol": @"folder.badge.plus",
+        @"handler": ^{
+            UIViewController *host = weakPresenter;
+            if (!host) {
+                if (onDismissWithoutChoice) {
+                    onDismissWithoutChoice();
+                }
+                return;
+            }
             UIAlertController *alert = [UIAlertController
                 alertControllerWithTitle:LCLocalized(@"New Folder")
                 message:LCLocalized(@"Folder names cannot contain / and cannot start with .")
@@ -1064,6 +1049,12 @@ static void LCUpdaterPresentFolderChoiceSheet(
                 textField.clearButtonMode = UITextFieldViewModeWhileEditing;
                 textField.autocapitalizationType = UITextAutocapitalizationTypeNone;
             }];
+            void (^dismissHandler)(UIAlertAction *) =
+                onDismissWithoutChoice
+                    ? ^(__unused UIAlertAction *action) {
+                          onDismissWithoutChoice();
+                      }
+                    : nil;
             [alert addAction:[UIAlertAction
                 actionWithTitle:LCLocalized(@"Cancel")
                 style:UIAlertActionStyleCancel
@@ -1085,21 +1076,16 @@ static void LCUpdaterPresentFolderChoiceSheet(
                             actionWithTitle:LCLocalized(@"OK")
                             style:UIAlertActionStyleDefault
                             handler:dismissHandler]];
-                        present(fail);
+                        LCUpdaterPresentFromHost(host, fail);
                         return;
                     }
                     onNewFolderCreated(created.relativePath);
                 }]];
-            present(alert);
-        }]];
-    [sheet addAction:[UIAlertAction actionWithTitle:LCLocalized(@"Cancel")
-        style:UIAlertActionStyleCancel
-        handler:dismissHandler]];
-    sheet.popoverPresentationController.sourceView = presenter.view;
-    sheet.popoverPresentationController.sourceRect =
-        CGRectMake(CGRectGetMidX(presenter.view.bounds),
-                   CGRectGetMidY(presenter.view.bounds), 1, 1);
-    present(sheet);
+            LCUpdaterPresentFromHost(host, alert);
+        },
+    }];
+    LCUpdaterPresentPlusSheetWithCancel(presenter, items,
+        onDismissWithoutChoice);
 }
 
 static void LCUpdaterPresentTweakMovePicker(UIViewController *host,
@@ -1496,47 +1482,6 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
         self.title = [repo lastPathComponent];
     }
     return self;
-}
-- (void)presentPlusSheet {
-    __weak typeof(self) weakSelf = self;
-    NSMutableArray *items = [NSMutableArray array];
-    if (![self isFolderPage]) {
-        [items addObject:@{@"title": LCLocalized(@"Check for Updates"),
-            @"symbol": @"arrow.clockwise",
-            @"handler": ^{ [weakSelf checkAllTapped]; }}];
-        [items addObject:@{@"title": LCLocalized(@"New Folder"),
-            @"symbol": @"folder",
-            @"handler": ^{ [weakSelf createFolderTapped]; }}];
-    }
-    [items addObjectsFromArray:@[
-        @{@"title": LCLocalized(@"Import from Files"),
-          @"symbol": @"square.and.arrow.down",
-          @"handler": ^{ [weakSelf importFromFileTapped]; }},
-        @{@"title": LCLocalized(@"Import from URL"),
-          @"symbol": @"link",
-          @"handler": ^{ [weakSelf importFromURLTapped]; }},
-        @{@"title": LCLocalized(@"Search / Import from GitHub"),
-          @"symbol": @"magnifyingglass",
-          @"handler": ^{ [weakSelf importFromGitHubTapped]; }},
-    ]];
-    if ([self hasSelectableTweaks]) {
-        [items addObject:@{@"title":
-            LCLocalized(@"Select to Enable/Disable…"),
-            @"symbol": @"checkmark.circle",
-            @"handler": ^{ [weakSelf beginBatchSelect]; }}];
-    }
-    [items addObjectsFromArray:@[
-        @{@"title": LCLocalized(@"Back Up All Tweaks"),
-          @"symbol": @"archivebox",
-          @"handler": ^{ [weakSelf backupAllTweaks]; }},
-        @{@"title": LCLocalized(@"Restore from Backup…"),
-          @"symbol": @"arrow.counterclockwise",
-          @"handler": ^{ [weakSelf restoreFromBackup]; }},
-        @{@"title": LCLocalized(@"Sign Current Folder"),
-          @"symbol": @"signature",
-          @"handler": ^{ [weakSelf signAllTapped]; }},
-    ]];
-    LCUpdaterPresentPlusSheet(self, items);
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
@@ -2493,6 +2438,47 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     BOOL enabled = !self.isEditing && !_checkingAll && !_backingUp;
     _menuItem.enabled = enabled;
     _searchPlusButton.enabled = enabled;
+}
+- (void)presentPlusSheet {
+    __weak typeof(self) weakSelf = self;
+    NSMutableArray *items = [NSMutableArray array];
+    if (![self isFolderPage]) {
+        [items addObject:@{@"title": LCLocalized(@"Check for Updates"),
+            @"symbol": @"arrow.clockwise",
+            @"handler": ^{ [weakSelf checkAllTapped]; }}];
+        [items addObject:@{@"title": LCLocalized(@"New Folder"),
+            @"symbol": @"folder",
+            @"handler": ^{ [weakSelf createFolderTapped]; }}];
+    }
+    [items addObjectsFromArray:@[
+        @{@"title": LCLocalized(@"Import from Files"),
+          @"symbol": @"square.and.arrow.down",
+          @"handler": ^{ [weakSelf importFromFileTapped]; }},
+        @{@"title": LCLocalized(@"Import from URL"),
+          @"symbol": @"link",
+          @"handler": ^{ [weakSelf importFromURLTapped]; }},
+        @{@"title": LCLocalized(@"Search / Import from GitHub"),
+          @"symbol": @"magnifyingglass",
+          @"handler": ^{ [weakSelf importFromGitHubTapped]; }},
+    ]];
+    if ([self hasSelectableTweaks]) {
+        [items addObject:@{@"title":
+            LCLocalized(@"Select to Enable/Disable…"),
+            @"symbol": @"checkmark.circle",
+            @"handler": ^{ [weakSelf beginBatchSelect]; }}];
+    }
+    [items addObjectsFromArray:@[
+        @{@"title": LCLocalized(@"Back Up All Tweaks"),
+          @"symbol": @"archivebox",
+          @"handler": ^{ [weakSelf backupAllTweaks]; }},
+        @{@"title": LCLocalized(@"Restore from Backup…"),
+          @"symbol": @"arrow.counterclockwise",
+          @"handler": ^{ [weakSelf restoreFromBackup]; }},
+        @{@"title": LCLocalized(@"Sign Current Folder"),
+          @"symbol": @"signature",
+          @"handler": ^{ [weakSelf signAllTapped]; }},
+    ]];
+    LCUpdaterPresentPlusSheet(self, items);
 }
 - (void)viewDidLoad {
     [super viewDidLoad];

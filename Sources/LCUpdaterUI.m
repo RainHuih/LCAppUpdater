@@ -694,6 +694,10 @@ NSString *LCUpdaterFittingCacheKey(
         buttons.axis = UILayoutConstraintAxisVertical;
     }
     [self.view addSubview:buttons];
+    NSLayoutConstraint *scrollHug = [scroll.heightAnchor
+        constraintEqualToAnchor:stack.heightAnchor];
+    scrollHug.priority = UILayoutPriorityDefaultHigh;
+    scrollHug.active = YES;
     UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
     // Action row capped at 340 and centered (wide sheets / iPad
     // no longer stretch buttons edge to edge); the 750-priority
@@ -2482,6 +2486,7 @@ void LCUpdaterHideCellIconTile(UITableViewCell *cell) {
 /// Plus-menu sheet VC: scrim + floating glass sheet.
 @interface LCUpdaterPlusSheetViewController : UIViewController
 @property (nonatomic, copy) NSArray<NSDictionary<NSString *, id> *> *items;
+@property (nonatomic, copy, nullable) void (^onCancel)(void);
 @end
 @implementation LCUpdaterPlusSheetViewController {
     UIView *_sheet;
@@ -2513,10 +2518,14 @@ void LCUpdaterHideCellIconTile(UITableViewCell *cell) {
     grab.backgroundColor = LCUpdaterSwitchOffColor();
     grab.layer.cornerRadius = 2;
     [_sheet addSubview:grab];
+    UIScrollView *scroll = [[UIScrollView alloc] init];
+    scroll.translatesAutoresizingMaskIntoConstraints = NO;
+    scroll.showsVerticalScrollIndicator = NO;
+    [_sheet addSubview:scroll];
     UIStackView *stack = [[UIStackView alloc] init];
     stack.axis = UILayoutConstraintAxisVertical;
     stack.translatesAutoresizingMaskIntoConstraints = NO;
-    [_sheet addSubview:stack];
+    [scroll addSubview:stack];
     NSUInteger i = 0;
     for (NSDictionary *item in self.items) {
         UIButton *row = [UIButton buttonWithType:UIButtonTypeCustom];
@@ -2620,10 +2629,16 @@ void LCUpdaterHideCellIconTile(UITableViewCell *cell) {
         [grab.centerXAnchor constraintEqualToAnchor:_sheet.centerXAnchor],
         [grab.widthAnchor constraintEqualToConstant:36],
         [grab.heightAnchor constraintEqualToConstant:4],
-        [stack.topAnchor constraintEqualToAnchor:grab.bottomAnchor constant:16],
-        [stack.leadingAnchor constraintEqualToAnchor:_sheet.leadingAnchor constant:16],
-        [stack.trailingAnchor constraintEqualToAnchor:_sheet.trailingAnchor constant:-16],
-        [cancel.topAnchor constraintEqualToAnchor:stack.bottomAnchor constant:12],
+        [scroll.topAnchor constraintEqualToAnchor:grab.bottomAnchor constant:16],
+        [scroll.leadingAnchor constraintEqualToAnchor:_sheet.leadingAnchor constant:16],
+        [scroll.trailingAnchor constraintEqualToAnchor:_sheet.trailingAnchor constant:-16],
+        [scroll.heightAnchor constraintLessThanOrEqualToConstant:420],
+        [stack.topAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.topAnchor],
+        [stack.bottomAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.bottomAnchor],
+        [stack.leadingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.leadingAnchor],
+        [stack.trailingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.trailingAnchor],
+        [stack.widthAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.widthAnchor],
+        [cancel.topAnchor constraintEqualToAnchor:scroll.bottomAnchor constant:12],
         [cancel.leadingAnchor constraintEqualToAnchor:_sheet.leadingAnchor constant:16],
         [cancel.trailingAnchor constraintEqualToAnchor:_sheet.trailingAnchor constant:-16],
         [cancel.heightAnchor constraintEqualToConstant:48],
@@ -2632,7 +2647,10 @@ void LCUpdaterHideCellIconTile(UITableViewCell *cell) {
 }
 - (void)sheetTapped {}
 - (void)dismissSheet {
-    [self dismissViewControllerAnimated:YES completion:nil];
+    void (^onCancel)(void) = self.onCancel;
+    [self dismissViewControllerAnimated:YES completion:^{
+        if (onCancel) { onCancel(); }
+    }];
 }
 - (void)rowTapped:(UIButton *)row {
     void (^handler)(void) = self.items[(NSUInteger)row.tag][@"handler"];
@@ -2643,10 +2661,19 @@ void LCUpdaterHideCellIconTile(UITableViewCell *cell) {
 @end
 void LCUpdaterPresentPlusSheet(UIViewController *host,
     NSArray<NSDictionary<NSString *, id> *> *items) {
-    if (!host || !items.count) { return; }
+    LCUpdaterPresentPlusSheetWithCancel(host, items, nil);
+}
+void LCUpdaterPresentPlusSheetWithCancel(UIViewController *host,
+    NSArray<NSDictionary<NSString *, id> *> *items,
+    void (^onCancel)(void)) {
+    if (!host || !items.count) {
+        if (onCancel) { onCancel(); }
+        return;
+    }
     LCUpdaterPlusSheetViewController *sheet =
         [[LCUpdaterPlusSheetViewController alloc] init];
     sheet.items = items;
+    sheet.onCancel = onCancel;
     sheet.modalPresentationStyle = UIModalPresentationOverFullScreen;
     sheet.modalTransitionStyle = UIModalTransitionStyleCrossDissolve;
     [host presentViewController:sheet animated:YES completion:nil];
@@ -14901,7 +14928,7 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
                 LCScaledFont(13, UIFontWeightSemibold)}].width) + 16;
     }
     config.contentInsets = NSDirectionalEdgeInsetsMake(
-        8, 12, 8, 12 + actionWidth);
+        12, 16, 12, 16 + actionWidth);
     // Opaque dark capsule, white text, style shown by the
     // icon tint only. The old translucent tinted
     // wash let underlying text bleed through (Hui
@@ -14918,7 +14945,7 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
             NSMutableDictionary<NSAttributedStringKey, id> *updated =
                 [attributes mutableCopy];
             updated[NSFontAttributeName] =
-                LCScaledFont(12, UIFontWeightSemibold);
+                LCScaledFont(14, UIFontWeightRegular);
             return updated;
         };
     toast.configuration = config;
@@ -14945,8 +14972,8 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
     // White frosted in light mode, deep surface in
     // dark (Hui 2026-12-31: no ink toast fill).
     toast.backgroundColor = [LCUpdaterSurfaceColor()
-        colorWithAlphaComponent:0.96];
-    toast.layer.cornerRadius = 16;
+        colorWithAlphaComponent:0.92];
+    toast.layer.cornerRadius = 24;
     toast.layer.cornerCurve = kCACornerCurveContinuous;
     // No colored border: the icon carries the style color.
     // Hairline only, so the dark pill still separates from
@@ -14955,9 +14982,9 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
     toast.layer.borderColor =
         LCUpdaterSeparatorColor().CGColor;
     toast.layer.shadowColor = [UIColor blackColor].CGColor;
-    toast.layer.shadowOpacity = 0.22;
-    toast.layer.shadowRadius = 10;
-    toast.layer.shadowOffset = CGSizeMake(0, 4);
+    toast.layer.shadowOpacity = 0.12;
+    toast.layer.shadowRadius = 24;
+    toast.layer.shadowOffset = CGSizeMake(0, 8);
     toast.accessibilityLabel = text;
     toast.accessibilityHint = LCLocalized(@"Tap to dismiss");
     toast.accessibilityTraits |= UIAccessibilityTraitButton;

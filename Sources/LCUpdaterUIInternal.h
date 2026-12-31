@@ -1325,6 +1325,9 @@ void LCUpdaterHideCellIconTile(UITableViewCell *cell);
 /// handler(block). Same sheet for every "+" entry.
 void LCUpdaterPresentPlusSheet(UIViewController *host,
     NSArray<NSDictionary<NSString *, id> *> *items);
+void LCUpdaterPresentPlusSheetWithCancel(UIViewController *host,
+    NSArray<NSDictionary<NSString *, id> *> *items,
+    void (^ _Nullable onCancel)(void));
 /// Shared iOS-Settings row styling: compact margins, 16pt
 /// title / 13pt detail, no stock image, tile hidden, separator
 /// aligned to the text column. Call before LCUpdaterSetCellIconTile.
