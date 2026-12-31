@@ -278,11 +278,28 @@ static BOOL LCNotesExceedsLines(NSString *text,
         [self.contentView addSubview:header];
         _notesBox = [[LCUpdaterNotesBoxView alloc] init];
         _notesBox.hidden = YES;
-        UIStackView *body = [[UIStackView alloc] initWithArrangedSubviews:@[_metaLabel, _notesLabel, _notesBox, notesActions]];
+        // Expanded box full width left16 (Hui 2026-12-31
+        // A); meta/notes/actions keep text column x72 via
+        // 56pt stack margins (72-16).
+        UIStackView *textStack = [[UIStackView alloc]
+            initWithArrangedSubviews:@[_metaLabel,
+                                       _notesLabel]];
+        textStack.axis = UILayoutConstraintAxisVertical;
+        textStack.alignment = UIStackViewAlignmentLeading;
+        textStack.spacing = 4;
+        textStack.layoutMargins =
+            UIEdgeInsetsMake(0, 56, 0, 0);
+        textStack.layoutMarginsRelativeArrangement = YES;
+        textStack.translatesAutoresizingMaskIntoConstraints = NO;
+        notesActions.layoutMargins =
+            UIEdgeInsetsMake(0, 56, 0, 0);
+        notesActions.layoutMarginsRelativeArrangement = YES;
+        UIStackView *body = [[UIStackView alloc] initWithArrangedSubviews:@[textStack, _notesBox, notesActions]];
         body.axis = UILayoutConstraintAxisVertical;
         body.alignment = UIStackViewAlignmentLeading;
         body.spacing = 4;
         body.translatesAutoresizingMaskIntoConstraints = NO;
+        self.contentView.clipsToBounds = YES;
         [self.contentView addSubview:body];
         [self.contentView addSubview:_actionButton];
         [NSLayoutConstraint activateConstraints:@[
@@ -298,13 +315,15 @@ static BOOL LCNotesExceedsLines(NSString *text,
             [header.heightAnchor constraintGreaterThanOrEqualToConstant:20],
             [_actionButton.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-kCellMargin],
             [_actionButton.centerYAnchor constraintEqualToAnchor:header.centerYAnchor],
-            [body.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor constant:72],
+            [body.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor constant:kCellMargin],
             [body.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-kCellMargin],
             [body.topAnchor constraintEqualToAnchor:header.bottomAnchor constant:4],
             [body.bottomAnchor constraintEqualToAnchor:self.contentView.bottomAnchor constant:-kCellPaddingY],
-            [_metaLabel.widthAnchor constraintEqualToAnchor:body.widthAnchor],
-            [_notesLabel.widthAnchor constraintEqualToAnchor:body.widthAnchor],
-            [_notesBox.widthAnchor constraintEqualToAnchor:body.widthAnchor]
+            [textStack.widthAnchor constraintEqualToAnchor:body.widthAnchor],
+            [_metaLabel.widthAnchor constraintEqualToAnchor:body.widthAnchor constant:-56],
+            [_notesLabel.widthAnchor constraintEqualToAnchor:body.widthAnchor constant:-56],
+            [_notesBox.widthAnchor constraintEqualToAnchor:body.widthAnchor],
+            [notesActions.widthAnchor constraintEqualToAnchor:body.widthAnchor]
         ]];
     }
     return self;
@@ -4917,6 +4936,33 @@ typedef struct {
 /// target flag/language/display-map identity). Cell
 /// configuration re-formatted the date/size and re-derived
 /// the canonical source identity on every dequeue.
+- (NSString *)variantSegmentForVersion:(LCSourceVersion *)version {
+    // Duplicate-version rows: show only the part of the
+    // asset name that differs (common prefix stripped),
+    // so the variant suffix is never truncated away.
+    NSString *asset = version.assetName ?: @"";
+    NSString *prefix = asset;
+    for (LCSourceVersion *candidate in _versions) {
+        if ([candidate.version isEqualToString:
+                version.version] &&
+            candidate.assetName.length) {
+            prefix = [prefix commonPrefixWithString:
+                candidate.assetName options:0];
+        }
+    }
+    NSString *rest = [asset substringFromIndex:
+        MIN(prefix.length, asset.length)];
+    rest = [rest stringByTrimmingCharactersInSet:
+        [NSCharacterSet characterSetWithCharactersInString:
+            @"-_. "]];
+    if ([rest hasSuffix:@".ipa"]) {
+        rest = [rest substringToIndex:rest.length - 4];
+    }
+    rest = [rest stringByTrimmingCharactersInSet:
+        [NSCharacterSet characterSetWithCharactersInString:
+            @"-_. "]];
+    return rest.length ? rest : @"IPA";
+}
 - (BOOL)versionHasDuplicate:(LCSourceVersion *)version {
     NSUInteger count = 0;
     for (LCSourceVersion *candidate in _versions) {
@@ -4980,7 +5026,8 @@ typedef struct {
         }
     }
     if (sameVersionCount > 1 && version.assetName.length) {
-        [meta addObject:version.assetName];
+        [meta addObject:
+            [self variantSegmentForVersion:version]];
     }
     if (rowResolution.state ==
             LCUpdaterTargetStateDownloadUnavailable) {
@@ -5117,11 +5164,38 @@ typedef struct {
         [self scheduleCoalescedReloadData:YES header:NO];
         return;
     }
-    [self.tableView reloadRowsAtIndexPaths:
-        @[[NSIndexPath indexPathForRow:0 inSection:0]]
-        withRowAnimation:animated
-            ? UITableViewRowAnimationAutomatic
-            : UITableViewRowAnimationNone];
+    NSIndexPath *path =
+        [NSIndexPath indexPathForRow:0 inSection:0];
+    [UIView performWithoutAnimation:^{
+        [self.tableView reloadRowsAtIndexPaths:@[path]
+                              withRowAnimation:
+                                  UITableViewRowAnimationNone];
+        [self.tableView layoutIfNeeded];
+    }];
+    if (animated) {
+        UITableViewCell *cell =
+            [self.tableView cellForRowAtIndexPath:path];
+        cell.contentView.clipsToBounds = YES;
+        if ([cell isKindOfClass:
+                [LCUpdaterWhatsNewCell class]]) {
+            LCUpdaterWhatsNewCell *whatsCell =
+                (LCUpdaterWhatsNewCell *)cell;
+            UIView *fade = whatsCell.notesBox.hidden
+                ? (UIView *)whatsCell.notesLabel
+                : (UIView *)whatsCell.notesBox;
+            if (!fade.hidden) {
+                fade.alpha = 0;
+                [UIView animateWithDuration:0.15
+                                      delay:0
+                                    options:
+                    UIViewAnimationOptionCurveEaseOut |
+                    UIViewAnimationOptionBeginFromCurrentState
+                                 animations:^{
+                    fade.alpha = 1;
+                } completion:nil];
+            }
+        }
+    }
 }
 - (UITableViewCell *)detailCellForRowAtIndexPath:(NSIndexPath *)indexPath
                                        tableView:(UITableView *)tableView {
@@ -5571,7 +5645,11 @@ typedef struct {
         [rowResolution.targetIdentity isEqualToString:_resolution.targetIdentity] &&
         versionIndex != 0;
     LCSetLabelTextIfChanged(cell.versionLabel,
-                            [version displayVersion]);
+        [self versionHasDuplicate:version]
+            ? [NSString stringWithFormat:@"%@ \u00b7 %@",
+                  version.version ?: @"?",
+                  [self variantSegmentForVersion:version]]
+            : [version displayVersion]);
     // Same-version multi-asset: Latest rides the target
     // row, row 0 gets no Latest (Cyanide Terminus bug).
     BOOL sameVersionAsFirst = _versions.count &&
@@ -5677,7 +5755,7 @@ typedef struct {
         if (notesFull) {
             [cell.notesBox configureWithAttributedText:
                 presentation[@"attributed"]
-                width:self.tableView.bounds.size.width - 88];
+                width:self.tableView.bounds.size.width - 32];
         }
         [cell setNotesExpanded:notesFull
                        hasMore:[presentation[@"hasMore"]
@@ -5900,9 +5978,6 @@ typedef struct {
                 [controller scheduleCoalescedReloadData:NO header:NO];
             }
         }];
-        LCLogDebug(@"ExpandDiag reloadRows executed "
-                     @"section=%ld row=%ld",
-                     (long)section, (long)row);
         NSMutableArray<NSIndexPath *> *paths =
             [NSMutableArray arrayWithObject:
                 [NSIndexPath indexPathForRow:row
@@ -5911,9 +5986,47 @@ typedef struct {
             [paths addObject:[NSIndexPath
                 indexPathForRow:0 inSection:0]];
         }
-        [self.tableView reloadRowsAtIndexPaths:paths
-                              withRowAnimation:
-                                  UITableViewRowAnimationAutomatic];
+        // No reloadRows height animation (overlap/ghost
+        // frames, Hui video): instant layout in one
+        // transaction, notes fade in 150ms.
+        [UIView performWithoutAnimation:^{
+            [self.tableView reloadRowsAtIndexPaths:paths
+                                  withRowAnimation:
+                                      UITableViewRowAnimationNone];
+            [self.tableView layoutIfNeeded];
+        }];
+        for (NSIndexPath *path in paths) {
+            UITableViewCell *cell =
+                [self.tableView cellForRowAtIndexPath:path];
+            cell.contentView.clipsToBounds = YES;
+            UIView *fade = nil;
+            if ([cell isKindOfClass:
+                    [LCUpdaterVersionCell class]]) {
+                LCUpdaterVersionCell *versionCell =
+                    (LCUpdaterVersionCell *)cell;
+                fade = versionCell.notesBox.hidden
+                    ? (UIView *)versionCell.notesLabel
+                    : (UIView *)versionCell.notesBox;
+            } else if ([cell isKindOfClass:
+                           [LCUpdaterWhatsNewCell class]]) {
+                LCUpdaterWhatsNewCell *whatsCell =
+                    (LCUpdaterWhatsNewCell *)cell;
+                fade = whatsCell.notesBox.hidden
+                    ? (UIView *)whatsCell.notesLabel
+                    : (UIView *)whatsCell.notesBox;
+            }
+            if (fade && !fade.hidden) {
+                fade.alpha = 0;
+                [UIView animateWithDuration:0.15
+                                      delay:0
+                                    options:
+                    UIViewAnimationOptionCurveEaseOut |
+                    UIViewAnimationOptionBeginFromCurrentState
+                                 animations:^{
+                    fade.alpha = 1;
+                } completion:nil];
+            }
+        }
         [CATransaction commit];
     } else {
         // Translation start/finish landings are unanimated
