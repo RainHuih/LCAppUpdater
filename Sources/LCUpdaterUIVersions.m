@@ -530,6 +530,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     LCUpdaterDescriptionTranslator *_descriptionTranslator;
     BOOL _showAllVersions;
     BOOL _descriptionExpanded;
+    BOOL _descriptionRevealed;
     /// Long-description verdict cache (text identity +
     /// width + category): numberOfRows asks repeatedly
     /// and measuring up to 20k chars per ask is the cost
@@ -3131,7 +3132,8 @@ typedef struct {
     NSMutableArray<NSString *> *metaParts = [NSMutableArray array];
     if (_installed.version.length &&
         metaVersion.displayVersion.length &&
-        heroState) {
+        ![_installed.version isEqualToString:
+            metaVersion.version ?: @""]) {
         [metaParts addObject:[NSString stringWithFormat:
             @"%@ \u2192 %@", _installed.version,
             metaVersion.displayVersion]];
@@ -3177,7 +3179,7 @@ typedef struct {
     tagline.lineBreakMode = NSLineBreakByTruncatingTail;
     tagline.adjustsFontForContentSizeCategory = YES;
     tagline.text = _descriptionTranslator.displaySubtitle;
-    tagline.hidden = tagline.text.length == 0;
+    tagline.hidden = YES; // prototype p10: no tagline row
     UILabel *status = [[UILabel alloc] init];
     status.translatesAutoresizingMaskIntoConstraints = NO;
     status.font = LCScaledFont(12, UIFontWeightSemibold);
@@ -3190,13 +3192,14 @@ typedef struct {
     status.text = showStatus
         ? LCUpdaterResolutionHeaderStatus(_resolution, _installed)
         : nil;
-    status.hidden = !showStatus || status.text.length == 0;
+    status.hidden = YES; // prototype p10: meta+hero carry status
     UIStackView *text = [[UIStackView alloc]
         initWithArrangedSubviews:@[kicker, title, meta,
                                    tagline, status]];
     text.axis = UILayoutConstraintAxisVertical;
     text.spacing = 4;
     text.translatesAutoresizingMaskIntoConstraints = NO;
+    icon.hidden = YES; // prototype p10 head has no icon
     [wrap addSubview:icon];
     [wrap addSubview:text];
     NSMutableArray<NSLayoutConstraint *> *constraints =
@@ -3213,7 +3216,7 @@ typedef struct {
                 constraintEqualToConstant:kLCDensityLargeIcon],
             [text.leadingAnchor
                 constraintEqualToAnchor:wrap.leadingAnchor
-                               constant:72],
+                               constant:16],
             [text.topAnchor
                 constraintEqualToAnchor:wrap.topAnchor
                                constant:12],
@@ -3472,9 +3475,6 @@ typedef struct {
                 constraintEqualToAnchor:wrap.trailingAnchor
                                constant:-16],
             [hero.topAnchor
-                constraintGreaterThanOrEqualToAnchor:
-                    icon.bottomAnchor constant:16],
-            [hero.topAnchor
                 constraintEqualToAnchor:text.bottomAnchor
                                constant:16],
             [heroTitle.leadingAnchor
@@ -3562,6 +3562,7 @@ typedef struct {
         };
     } else if (target && (_directSource ||
                    _resolution.state == LCUpdaterTargetStateUpdate ||
+                   _resolution.state == LCUpdaterTargetStateInstall ||
                    _resolution.state == LCUpdaterTargetStateCurrent)) {
         // Up-to-date aggregate detail included: header pill
         // shows Reinstall (single-resolution state Current),
@@ -3760,7 +3761,10 @@ typedef struct {
         ? LCUpdaterTargetVersionForResolution(_resolution) : nil;
 }
 - (BOOL)hasCopySection {
-    return _bundleIdentifier.length > 0 || [self latestDownloadableVersion] != nil;
+    // Prototype Info: Copy IPA Link + Description row.
+    return [self latestDownloadableVersion] != nil ||
+        [self hasAppDescription] ||
+        _bundleIdentifier.length > 0;
 }
 - (BOOL)hasAppDescription {
     // Whitespace-only metadata must not produce a blank 简介 section.
@@ -3984,7 +3988,7 @@ typedef struct {
     if ([self hasSourcePicker]) {
         count++;
     }
-    if ([self hasAppDescription]) {
+    if (_descriptionRevealed && [self hasAppDescription]) {
         count++;
     }
     if ([self hasCopySection]) {
@@ -4000,11 +4004,15 @@ typedef struct {
             return 1 + ([self descriptionIsLong] ? 1 : 0)
                 + (_descriptionTranslator.showsToggle ? 1 : 0);
         case LCUpdaterVersionsSectionCopy: {
+            // Copy IPA (bundle ID fallback only when no
+            // IPA) + Description row; bundle copy stays
+            // in the version-row long-press menu.
             NSInteger rows = 0;
-            if (_bundleIdentifier.length > 0) {
+            if ([self latestDownloadableVersion] ||
+                _bundleIdentifier.length > 0) {
                 rows++;
             }
-            if ([self latestDownloadableVersion]) {
+            if ([self hasAppDescription]) {
                 rows++;
             }
             return rows;
@@ -4041,12 +4049,37 @@ typedef struct {
             LCUpdaterVersionsSectionVersions) {
         // Prototype .sec trailing: "Latest 3" while
         // collapsed, total count once expanded.
-        return LCUpdaterSectionHeaderViewWithTrailing(
+        UIView *header = LCUpdaterSectionHeaderViewWithTrailing(
             LCLocalized(@"Versions"),
             [self versionsCollapsed]
                 ? LCLocalized(@"Latest 3")
                 : [NSString stringWithFormat:@"%lu",
                       (unsigned long)_versions.count]);
+        if ([self versionsCollapsed]) {
+            // Latest 3 is the expand entry (prototype has
+            // no blue Show All footer); invisible 44pt
+            // hit button over the trailing label.
+            UIButton *expand = [UIButton
+                buttonWithType:UIButtonTypeCustom];
+            expand.translatesAutoresizingMaskIntoConstraints = NO;
+            expand.accessibilityLabel = LCLocalizedFormat(
+                @"Show All %lu Versions",
+                (unsigned long)_versions.count);
+            [expand addTarget:self
+                       action:@selector(showAllVersionsTapped)
+             forControlEvents:UIControlEventTouchUpInside];
+            [header addSubview:expand];
+            [NSLayoutConstraint activateConstraints:@[
+                [expand.trailingAnchor
+                    constraintEqualToAnchor:header.trailingAnchor],
+                [expand.topAnchor
+                    constraintEqualToAnchor:header.topAnchor],
+                [expand.bottomAnchor
+                    constraintEqualToAnchor:header.bottomAnchor],
+                [expand.widthAnchor constraintEqualToConstant:96],
+            ]];
+        }
+        return header;
     }
     return LCUpdaterSectionHeaderView(
         [self tableView:tableView
@@ -4057,15 +4090,12 @@ typedef struct {
 // next header's 16 top inset (Discover blank ~48
 // mechanism, Hui 2026-12-31).
 - (CGFloat)tableView:(UITableView *)tableView heightForFooterInSection:(NSInteger)section {
-    if ([self sectionKindAtIndex:section] != LCUpdaterVersionsSectionVersions ||
-        ![self versionsCollapsed]) {
-        return CGFLOAT_MIN;
-    }
-    return MAX(LCScaledValue(52), 44);
+    (void)tableView; (void)section;
+    return CGFLOAT_MIN; // prototype: no Show All footer
 }
 - (UIView *)tableView:(UITableView *)tableView viewForFooterInSection:(NSInteger)section {
-    if ([self sectionKindAtIndex:section] != LCUpdaterVersionsSectionVersions ||
-        ![self versionsCollapsed]) {
+    (void)tableView; (void)section;
+    if (YES) {
         return nil;
     }
     UIView *footer = [[UIView alloc] initWithFrame:
@@ -4278,7 +4308,7 @@ typedef struct {
             return LCScaledValue(indexPath.row > 0 ? 44 : 300);
         case LCUpdaterVersionsSectionVersions:
         default:
-            return LCScaledValue(120);
+            return LCScaledValue(60);
     }
 }
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
@@ -4737,11 +4767,15 @@ typedef struct {
         // (retained); soft round copy button 36 instead
         // of the disclosure chevron, ink name text.
         BOOL hasIPA = [self latestDownloadableVersion] != nil;
-        BOOL bundleRow = !hasIPA ||
-            (_bundleIdentifier.length > 0 && indexPath.row == 1);
+        BOOL hasDesc = [self hasAppDescription];
+        NSInteger firstRows = (hasIPA ||
+            _bundleIdentifier.length > 0) ? 1 : 0;
+        BOOL descRow = hasDesc && indexPath.row >= firstRows;
+        BOOL bundleRow = !descRow && !hasIPA;
         LCUpdaterStyleSettingsCell(cell);
         LCUpdaterSetCellIconTile(cell,
-            bundleRow ? @"doc.on.doc" : @"link",
+            descRow ? @"text.alignleft"
+                : (bundleRow ? @"doc.on.doc" : @"link"),
             LCUpdaterTileBlueColor());
         cell.textLabel.textColor = LCUpdaterInkColor();
         cell.detailTextLabel.numberOfLines = 1;
@@ -4757,7 +4791,7 @@ typedef struct {
             copyButton.layer.cornerCurve = kCACornerCurveContinuous;
             copyButton.userInteractionEnabled = NO;
             UIImageView *glyph = [[UIImageView alloc] initWithImage:
-                [UIImage systemImageNamed:@"doc.on.doc"
+                [UIImage systemImageNamed:@"chevron.right"
                     withConfiguration:[UIImageSymbolConfiguration
                         configurationWithPointSize:15
                             weight:UIImageSymbolWeightSemibold]]];
@@ -4785,12 +4819,27 @@ typedef struct {
             ]];
         }
         copyButton.hidden = NO;
+        UIImageView *roundGlyph =
+            copyButton.subviews.firstObject;
+        roundGlyph.image = [UIImage
+            systemImageNamed:descRow ? @"chevron.right"
+                                     : @"doc.on.doc"
+            withConfiguration:[UIImageSymbolConfiguration
+                configurationWithPointSize:15
+                    weight:UIImageSymbolWeightSemibold]];
         // Text column stops before the round button:
         // right line 16 + button 36 + gap 12.
         UIEdgeInsets copyMargins = cell.contentView.layoutMargins;
         copyMargins.right = 64;
         cell.contentView.layoutMargins = copyMargins;
-        if (bundleRow) {
+        if (descRow) {
+            cell.textLabel.text = LCLocalized(@"Description");
+            cell.detailTextLabel.text = [NSString
+                stringWithFormat:@"%@ \u00b7 %@",
+                    LCLocalized(@"Release Notes"),
+                    LCLocalized(@"Translate")];
+            cell.accessibilityLabel = cell.textLabel.text;
+        } else if (bundleRow) {
             cell.textLabel.text = LCLocalized(@"Copy bundle ID");
             cell.detailTextLabel.text = _bundleIdentifier;
             cell.accessibilityLabel = [NSString stringWithFormat:
@@ -4923,111 +4972,15 @@ typedef struct {
     NSString *metaText = metaModel[@"meta"];
     LCSetLabelTextIfChanged(cell.metaLabel, metaText);
     cell.metaLabel.hidden = metaText.length == 0;
-    [self refreshTranslationSnapshotIfStale];
-    NSString *translatedNotes =
-        [self translatedNotesForKey:@(versionIndex)];
-    BOOL showingTranslation = _translationSnapshotEnabled &&
-        translatedNotes.length &&
-        ![_translationHidden containsObject:@(versionIndex)];
-    BOOL expanded = [_expandedRows containsObject:@(versionIndex)];
-    NSString *notesText = showingTranslation ? translatedNotes
-        : version.localizedDescription;
-    // Collapsed rows render a preview only: parsing/attributing
-    // the full (up to 20k) notes for a 3-line label was the
-    // per-cell main-thread cost behind transition jank (#38).
-    // Expanded rows render the full text.
-    BOOL previewTruncated = NO;
-    NSAttributedString *notes =
-        [self attributedNotesForText:notesText
-                            expanded:expanded
-                           truncated:&previewTruncated];
-    LCSetLabelAttributedIfChanged(cell.notesLabel, notes);
-    cell.notesLabel.hidden = notes.length == 0;
-    // Compact rows: notes preview ~3 lines, expand on demand. "Has more"
-    // is approximated by length so short notes show no expand button.
-    [cell setNotesExpanded:expanded
-                   hasMore:previewTruncated || notesText.length > 180];
-    if (expanded) {
-        LCLogDebug(@"ExpandDiag configure row=%ld "
-                     @"notesLen=%lu renderedLen=%lu lines=%ld",
-                     (long)versionIndex,
-                     (unsigned long)notesText.length,
-                     (unsigned long)notes.length,
-                     (long)cell.notesLabel.numberOfLines);
-    }
-    __weak typeof(self) weakSelfForExpand = self;
-    NSInteger expandRow = versionIndex;
-    cell.expandHandler = ^{
-        [weakSelfForExpand toggleNotesExpandedForRow:expandRow];
-    };
-    BOOL needsTranslation = [self needsTranslationForText:
-        version.localizedDescription
-        target:_translationSnapshotTarget];
-    if (_translationSnapshotEnabled &&
-        version.localizedDescription.length &&
-        (needsTranslation || showingTranslation ||
-         [_translatingRows containsObject:@(versionIndex)])) {
-        [cell setTranslateTitle:[_translatingRows containsObject:@(versionIndex)]
-            ? LCLocalized(@"Translating…")
-            : (showingTranslation ? LCLocalized(@"Original")
-                                  : LCLocalized(@"Translate"))];
-        LCSourceVersion *translateVersion = version;
-        cell.translateHandler = ^{
-            [weakSelfForExpand translateNotesForRow:expandRow
-                                            version:translateVersion
-                                             manual:YES];
-        };
-        // Auto-translate: key configured + language differs, no
-        // manual tap needed. Once per row per page visit; a
-        // failure leaves the manual Translate button for retry.
-        // A queue-full / breaker rejection clears the attempt
-        // (breaker retries capped per fingerprint+text; see
-        // the completion below) but stamps a retry time:
-        // the row reload that follows the failure reconfigures
-        // this cell immediately, and without the stamp that
-        // re-auto would loop on the fail-fast rejection.
-        NSDate *autoRetryAfter =
-            _autoTranslateRetryAfter[@(versionIndex)];
-        BOOL autoRetryReady = !autoRetryAfter ||
-            [[NSDate date] compare:autoRetryAfter] !=
-                NSOrderedAscending;
-        if (autoRetryReady && autoRetryAfter) {
-            [_autoTranslateRetryAfter
-                removeObjectForKey:@(versionIndex)];
-        }
-        if (_viewAppeared && needsTranslation &&
-            !showingTranslation && autoRetryReady &&
-            !translatedNotes.length &&
-            ![_translatingRows containsObject:@(versionIndex)] &&
-            ![_autoTranslateAttempted containsObject:@(versionIndex)] &&
-            _translationSnapshotHasKey) {
-            [_autoTranslateAttempted addObject:@(versionIndex)];
-            NSUInteger generation = _translationGeneration;
-            dispatch_async(dispatch_get_main_queue(), ^{
-                LCUpdaterVersionsViewController *controller =
-                    weakSelfForExpand;
-                if (!controller ||
-                    controller->_translationGeneration != generation) {
-                    return;
-                }
-                if (!controller->_viewAppeared) {
-                    // Queued before appearance, fired before
-                    // viewDidAppear: do not start, and do not
-                    // burn the attempt — the viewDidAppear
-                    // reload reconfigures the row and retries.
-                    [controller->_autoTranslateAttempted
-                        removeObject:@(expandRow)];
-                    return;
-                }
-                [controller translateNotesForRow:expandRow
-                                         version:translateVersion
-                                          manual:NO];
-            });
-        }
-    } else {
-        [cell setTranslateTitle:nil];
-        cell.translateHandler = nil;
-    }
+    // Prototype p10 compact version rows: no inline
+    // notes/Expand/Translate; notes live behind the
+    // Info Description row.
+    cell.notesLabel.attributedText = nil;
+    cell.notesLabel.hidden = YES;
+    [cell setNotesExpanded:NO hasMore:NO];
+    cell.expandHandler = nil;
+    [cell setTranslateTitle:nil];
+    cell.translateHandler = nil;
     LCSourceApp *rowLockedApp = [self lockedSourceAppForVersion:version];
     BOOL needsUnlock = !rowResolution.hasAllowedDownload &&
         rowLockedApp != nil;
@@ -5464,10 +5417,7 @@ typedef struct {
     if ([self sectionKindAtIndex:indexPath.section] == LCUpdaterVersionsSectionVersions &&
         indexPath.row >= 0 &&
         indexPath.row < [self visibleVersionCount]) {
-        LCLogDebug(@"ExpandDiag didSelect row=%ld",
-                     (long)indexPath.row);
-        [self toggleNotesExpandedForRow:[self versionIndexForDisplayRow:indexPath.row]];
-        return;
+        return; // compact rows: tap does nothing
     }
     if ([self sectionKindAtIndex:indexPath.section] == LCUpdaterVersionsSectionDescription) {
         if (indexPath.row == 1 && [self descriptionIsLong]) {
@@ -5491,8 +5441,16 @@ typedef struct {
     if ([self sectionKindAtIndex:indexPath.section] != LCUpdaterVersionsSectionCopy) {
         return;
     }
-    BOOL bundleRow = ![self latestDownloadableVersion] ||
-        (_bundleIdentifier.length > 0 && indexPath.row == 1);
+    BOOL hasIPA = [self latestDownloadableVersion] != nil;
+    NSInteger firstRows = (hasIPA ||
+        _bundleIdentifier.length > 0) ? 1 : 0;
+    if ([self hasAppDescription] &&
+        indexPath.row >= firstRows) {
+        _descriptionRevealed = !_descriptionRevealed;
+        [self scheduleCoalescedReloadData:YES header:NO];
+        return;
+    }
+    BOOL bundleRow = !hasIPA;
     if (bundleRow) {
         [self copyText:_bundleIdentifier];
     } else {
