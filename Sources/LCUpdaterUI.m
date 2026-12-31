@@ -2338,23 +2338,34 @@ UIView *LCUpdaterGroupedIconCapsule(NSArray<UIView *> *buttons) {
 /// count + toolbar row on Installed/Sources (Hui 2026-12-17).
 
 UIImage *LCUpdaterIconTileImage(NSString *symbol, UIColor *tint) {
+    return LCUpdaterIconTileImageSized(symbol, tint,
+        [UIColor whiteColor], 28, 7);
+}
+/// Sized tile (batch3 Tweaks large tier 44/r12, folder
+/// page small 28/r8): background + glyph colors explicit
+/// so folder rows can be accent-fill + accent glyph
+/// (prototype) instead of solid + white.
+UIImage *LCUpdaterIconTileImageSized(NSString *symbol,
+                                     UIColor *tint,
+                                     UIColor *glyphColor,
+                                     CGFloat size,
+                                     CGFloat radius) {
     static NSMutableDictionary<NSString *, UIImage *> *cache;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         cache = [NSMutableDictionary dictionary];
     });
-    NSString *key = [NSString stringWithFormat:@"%@|%@", symbol, tint];
+    NSString *key = [NSString stringWithFormat:@"%@|%@|%@|%g|%g",
+        symbol, tint, glyphColor, size, radius];
     UIImage *cached = cache[key];
     if (cached) return cached;
     UIImageSymbolConfiguration *config =
         [UIImageSymbolConfiguration
-            configurationWithPointSize:15
+            configurationWithPointSize:(size >= 44 ? 20 : 15)
                                 weight:UIImageSymbolWeightSemibold];
-    UIImage *glyph = [[UIImage systemImageNamed:symbol
-                              withConfiguration:config]
-        imageWithTintColor:[UIColor whiteColor]
-             renderingMode:UIImageRenderingModeAlwaysOriginal];
-    if (!glyph) return nil;
+    UIImage *baseGlyph = [UIImage systemImageNamed:symbol
+                              withConfiguration:config];
+    if (!baseGlyph) return nil;
     UIImageAsset *asset = [[UIImageAsset alloc] init];
     for (NSNumber *styleNumber in
          @[ @(UIUserInterfaceStyleLight),
@@ -2363,28 +2374,32 @@ UIImage *LCUpdaterIconTileImage(NSString *symbol, UIColor *tint) {
             traitCollectionWithUserInterfaceStyle:
                 (UIUserInterfaceStyle)styleNumber.integerValue];
         UIColor *fill = [tint resolvedColorWithTraitCollection:traits];
+        UIImage *glyph = [baseGlyph
+            imageWithTintColor:[glyphColor
+                resolvedColorWithTraitCollection:traits]
+                 renderingMode:UIImageRenderingModeAlwaysOriginal];
         UIGraphicsImageRendererFormat *format =
             [UIGraphicsImageRendererFormat preferredFormat];
         format.opaque = NO;
         UIGraphicsImageRenderer *renderer =
             [[UIGraphicsImageRenderer alloc]
-                initWithSize:CGSizeMake(28, 28) format:format];
+                initWithSize:CGSizeMake(size, size) format:format];
         UIImage *tile = [renderer
             imageWithActions:^(__unused UIGraphicsImageRendererContext *ctx) {
                 UIBezierPath *path = [UIBezierPath
-                    bezierPathWithRoundedRect:CGRectMake(0, 0, 28, 28)
-                                 cornerRadius:7];
+                    bezierPathWithRoundedRect:CGRectMake(0, 0, size, size)
+                                 cornerRadius:radius];
                 [fill setFill];
                 [path fill];
-                CGSize size = glyph.size;
-                CGFloat scale = MIN(19.0 / MAX(size.width, 1),
-                                    19.0 / MAX(size.height, 1));
+                CGFloat glyphBox = size >= 44 ? 24 : 19;
+                CGFloat scale = MIN(glyphBox / MAX(glyph.size.width, 1),
+                                    glyphBox / MAX(glyph.size.height, 1));
                 scale = MIN(scale, 1.0);
-                CGSize fitted = CGSizeMake(size.width * scale,
-                                           size.height * scale);
+                CGSize fitted = CGSizeMake(glyph.size.width * scale,
+                                           glyph.size.height * scale);
                 [glyph drawInRect:CGRectMake(
-                    (28 - fitted.width) / 2,
-                    (28 - fitted.height) / 2,
+                    (size - fitted.width) / 2,
+                    (size - fitted.height) / 2,
                     fitted.width, fitted.height)];
             }];
         [asset registerImage:tile withTraitCollection:traits];
@@ -5556,9 +5571,27 @@ UIView *LCUpdaterPageHeaderView(NSString *kicker,
     return LCUpdaterPageHeaderViewWithInsets(
         kicker, title, meta, 12, 4);
 }
+/// Small-tier header for secondary pages: title 24
+/// (kLCDensitySmallTitle) instead of large-tier 28;
+/// kicker/meta/margins identical. Folder page uses it
+/// now; other secondary pages adopt in batch 5.
+UIView *LCUpdaterPageHeaderViewSmall(NSString *kicker,
+                                     NSString *title,
+                                     NSString *meta) {
+    return LCUpdaterPageHeaderViewWithTitleSize(
+        kicker, title, meta, 12, 4, kLCDensitySmallTitle);
+}
 UIView *LCUpdaterPageHeaderViewWithInsets(
         NSString *kicker, NSString *title, NSString *meta,
         CGFloat topInset, CGFloat bottomInset) {
+    return LCUpdaterPageHeaderViewWithTitleSize(
+        kicker, title, meta, topInset, bottomInset,
+        kLCDensityLargeTitle);
+}
+UIView *LCUpdaterPageHeaderViewWithTitleSize(
+        NSString *kicker, NSString *title, NSString *meta,
+        CGFloat topInset, CGFloat bottomInset,
+        CGFloat titleSize) {
     UIView *header = [[UIView alloc] init];
     header.backgroundColor = [UIColor clearColor];
     UILabel *k = [[UILabel alloc] init];
@@ -5570,7 +5603,7 @@ UIView *LCUpdaterPageHeaderViewWithInsets(
     k.lineBreakMode = NSLineBreakByTruncatingTail;
     UILabel *t = [[UILabel alloc] init];
     t.tag = 102;
-    t.font = [UIFont systemFontOfSize:28
+    t.font = [UIFont systemFontOfSize:titleSize
                                weight:UIFontWeightHeavy];
     t.textColor = LCUpdaterInkColor();
     t.numberOfLines = 1;

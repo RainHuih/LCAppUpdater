@@ -340,6 +340,7 @@ static void LCUpdaterSetLabelColor(UILabel *label, UIColor *color) {
 
 @interface LCUpdaterTweakCell : UITableViewCell
 @property (nonatomic, strong) UILabel *titleLabel;
+@property (nonatomic, strong) UILabel *badgeLabel;
 @property (nonatomic, strong) UILabel *detailLabel;
 @property (nonatomic, strong) UIButton *actionButton;
 @property (nonatomic, strong) UISwitch *enableSwitch;
@@ -353,6 +354,18 @@ static void LCUpdaterSetLabelColor(UILabel *label, UIColor *color) {
 - (void)applyIconTileSymbol:(NSString *)symbol
                       color:(UIColor *)color
                      dimmed:(BOOL)dimmed;
+/// Batch3 density tiers: large 44/r12 name16 (Tweaks
+/// root), small 28/r8 name14 (folder page). Glyph color
+/// explicit for accent-fill folder tiles.
+- (void)applyIconTileSymbol:(NSString *)symbol
+                      color:(UIColor *)color
+                 glyphColor:(UIColor *)glyphColor
+                     dimmed:(BOOL)dimmed
+                       size:(CGFloat)size;
+- (void)setBadgeText:(NSString *)text;
+/// success=green Self/Current badge, else warning-orange
+/// Update badge (prototype b-g / b-o).
+- (void)setBadgeText:(NSString *)text success:(BOOL)success;
 /// Pill style with same-value gate (title + style + content
 /// size category); configure always calls this before display.
 - (void)applyPillTitle:(NSString *)title style:(LCPillStyle)style;
@@ -360,8 +373,16 @@ static void LCUpdaterSetLabelColor(UILabel *label, UIColor *color) {
 
 @implementation LCUpdaterTweakCell {
     NSLayoutConstraint *_textLeadingConstraint;
+    NSLayoutConstraint *_textTopConstraint;
+    NSLayoutConstraint *_textBottomConstraint;
+    UIStackView *_textStack;
+    UIImageView *_tileView;
+    NSLayoutConstraint *_tileWidth;
+    NSLayoutConstraint *_tileHeight;
     NSString *_lastTileSymbol;
     UIColor *_lastTileColor;
+    UIColor *_lastTileGlyphColor;
+    CGFloat _lastTileSize;
     BOOL _lastTileDimmed;
     BOOL _tileApplied;
     NSString *_lastPillTitle;
@@ -397,7 +418,30 @@ static void LCUpdaterSetLabelColor(UILabel *label, UIColor *color) {
         _enableSwitch = [[UISwitch alloc] init];
         LCUpdaterStyleSwitch(_enableSwitch);
         [_enableSwitch addTarget:self action:@selector(handleSwitch) forControlEvents:UIControlEventValueChanged];
-        UIStackView *text = [[UIStackView alloc] initWithArrangedSubviews:@[_titleLabel, _detailLabel]];
+        _badgeLabel = [[UILabel alloc] init];
+        _badgeLabel.font = [UIFont systemFontOfSize:11
+                                             weight:UIFontWeightSemibold];
+        _badgeLabel.textColor = LCUpdaterAccentColor();
+        _badgeLabel.backgroundColor = LCUpdaterAccentFillColor();
+        _badgeLabel.textAlignment = NSTextAlignmentCenter;
+        _badgeLabel.layer.cornerRadius = 8;
+        _badgeLabel.layer.cornerCurve = kCACornerCurveContinuous;
+        _badgeLabel.clipsToBounds = YES;
+        _badgeLabel.hidden = YES;
+        _badgeLabel.translatesAutoresizingMaskIntoConstraints = NO;
+        [_badgeLabel.widthAnchor
+            constraintGreaterThanOrEqualToConstant:36].active = YES;
+        [_badgeLabel.heightAnchor
+            constraintEqualToConstant:16].active = YES;
+        [_badgeLabel setContentHuggingPriority:UILayoutPriorityRequired
+                                       forAxis:UILayoutConstraintAxisHorizontal];
+        UIStackView *titleRow = [[UIStackView alloc]
+            initWithArrangedSubviews:@[_titleLabel, _badgeLabel]];
+        titleRow.axis = UILayoutConstraintAxisHorizontal;
+        titleRow.alignment = UIStackViewAlignmentCenter;
+        titleRow.spacing = 8;
+        UIStackView *text = [[UIStackView alloc] initWithArrangedSubviews:@[titleRow, _detailLabel]];
+        _textStack = text;
         text.axis = UILayoutConstraintAxisVertical;
         text.spacing = 4.0;
         text.translatesAutoresizingMaskIntoConstraints = NO;
@@ -408,14 +452,36 @@ static void LCUpdaterSetLabelColor(UILabel *label, UIColor *color) {
         right.spacing = 8.0;
         right.alignment = UIStackViewAlignmentCenter;
         right.translatesAutoresizingMaskIntoConstraints = NO;
+        _tileView = [[UIImageView alloc] init];
+        _tileView.tag = 0x4C43;
+        _tileView.translatesAutoresizingMaskIntoConstraints = NO;
+        _tileView.contentMode = UIViewContentModeScaleAspectFit;
+        _tileView.clipsToBounds = YES;
+        [self.contentView addSubview:_tileView];
         [self.contentView addSubview:text];
         [self.contentView addSubview:right];
+        _tileWidth = [_tileView.widthAnchor
+            constraintEqualToConstant:kLCDensityLargeIcon];
+        _tileHeight = [_tileView.heightAnchor
+            constraintEqualToConstant:kLCDensityLargeIcon];
+        [NSLayoutConstraint activateConstraints:@[
+            [_tileView.leadingAnchor
+                constraintEqualToAnchor:self.contentView.leadingAnchor
+                               constant:kCellMargin],
+            [_tileView.centerYAnchor
+                constraintEqualToAnchor:self.contentView.centerYAnchor],
+            _tileWidth, _tileHeight,
+        ]];
         _textLeadingConstraint =
             [text.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor constant:kCellMargin];
+        _textTopConstraint =
+            [text.topAnchor constraintEqualToAnchor:self.contentView.topAnchor constant:kCellPaddingY];
+        _textBottomConstraint =
+            [text.bottomAnchor constraintEqualToAnchor:self.contentView.bottomAnchor constant:-kCellPaddingY];
         [NSLayoutConstraint activateConstraints:@[
             _textLeadingConstraint,
-            [text.topAnchor constraintEqualToAnchor:self.contentView.topAnchor constant:kCellPaddingY],
-            [text.bottomAnchor constraintEqualToAnchor:self.contentView.bottomAnchor constant:-kCellPaddingY],
+            _textTopConstraint,
+            _textBottomConstraint,
             [text.trailingAnchor constraintEqualToAnchor:right.leadingAnchor constant:-kTextButtonGap],
             [right.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-kCellMargin],
             [right.centerYAnchor constraintEqualToAnchor:self.contentView.centerYAnchor]
@@ -455,11 +521,18 @@ static void LCUpdaterSetLabelColor(UILabel *label, UIColor *color) {
 - (void)applyIconTileSymbol:(NSString *)symbol
                       color:(UIColor *)color
                      dimmed:(BOOL)dimmed {
-    // Same-value gate: the helper rebuilds the tile image key
-    // (symbol + UIColor description) and rewrites margins /
-    // separator inset on every call. Palette colors are
-    // singletons, so pointer equality is exact.
+    [self applyIconTileSymbol:symbol color:color
+                   glyphColor:[UIColor whiteColor]
+                       dimmed:dimmed size:kLCDensityLargeIcon];
+}
+- (void)applyIconTileSymbol:(NSString *)symbol
+                      color:(UIColor *)color
+                 glyphColor:(UIColor *)glyphColor
+                     dimmed:(BOOL)dimmed
+                       size:(CGFloat)size {
     if (_tileApplied && _lastTileColor == color &&
+        _lastTileGlyphColor == glyphColor &&
+        _lastTileSize == size &&
         _lastTileDimmed == dimmed &&
         [_lastTileSymbol isEqualToString:symbol]) {
         return;
@@ -467,16 +540,45 @@ static void LCUpdaterSetLabelColor(UILabel *label, UIColor *color) {
     _tileApplied = YES;
     _lastTileSymbol = [symbol copy];
     _lastTileColor = color;
+    _lastTileGlyphColor = glyphColor;
+    _lastTileSize = size;
     _lastTileDimmed = dimmed;
-    LCUpdaterSetCellIconTile(self, symbol, color);
-    // Tile at kCellMargin, 29pt wide, 12pt gap (the helper's
-    // own geometry); shift the custom text stack to match.
-    _textLeadingConstraint.constant = kCellMargin + 28 + 12;
-    // Dim via the helper's tile view (tag 0x4C43 in
-    // LCUpdaterSetCellIconTile). If that tag ever changes the
-    // dim silently no-ops; the title color still carries the
-    // disabled state, and configure always re-applies alpha.
-    [self.contentView viewWithTag:0x4C43].alpha = dimmed ? 0.5 : 1.0;
+    _tileView.image = LCUpdaterIconTileImageSized(
+        symbol, color, glyphColor, size,
+        size >= 44 ? 12 : 8);
+    _tileView.hidden = NO;
+    _tileWidth.constant = size;
+    _tileHeight.constant = size;
+    // Text column: large x=72 (16+44+12), small x=52
+    // (16+28+8), prototype alignment lines.
+    _textLeadingConstraint.constant =
+        kCellMargin + size + (size >= 44 ? 12 : 8);
+    _titleLabel.font = LCScaledFont(
+        size >= 44 ? kLCDensityLargeName : kLCDensitySmallName,
+        UIFontWeightSemibold);
+    // Small tier row 40 (hard rule): padding 4/4 and no
+    // stack spacing — iOS lineHeight already carries the
+    // leading (name14 ~17 + detail12 ~14.5 + 8 = ~39.5).
+    // Large tier keeps padding 8/8, spacing 4, row 60.
+    BOOL large = size >= 44;
+    _textTopConstraint.constant = large ? kCellPaddingY : 4;
+    _textBottomConstraint.constant = large ? -kCellPaddingY : -4;
+    _textStack.spacing = large ? 4.0 : 0.0;
+    _tileView.alpha = dimmed ? 0.5 : 1.0;
+    self.separatorInset = UIEdgeInsetsMake(0, 16, 0, 16);
+}
+- (void)setBadgeText:(NSString *)text {
+    [self setBadgeText:text success:NO];
+}
+- (void)setBadgeText:(NSString *)text success:(BOOL)success {
+    _badgeLabel.text = text;
+    _badgeLabel.hidden = text.length == 0;
+    _badgeLabel.textColor = success
+        ? LCUpdaterSuccessTextColor()
+        : LCUpdaterWarningBadgeTextColor();
+    _badgeLabel.backgroundColor = success
+        ? LCUpdaterSuccessFillColor()
+        : LCUpdaterWarningBadgeFillColor();
 }
 - (void)prepareForReuse {
     [super prepareForReuse];
@@ -494,6 +596,7 @@ static void LCUpdaterSetLabelColor(UILabel *label, UIColor *color) {
     // prepareForReuse was a second full style per dequeue.
     [self.contentView viewWithTag:0x4C43].alpha = 1.0;
     _lastTileDimmed = NO;
+    [self setBadgeText:nil];
     self.titleLabel.text = nil;
     self.titleLabel.textColor = LCUpdaterInkColor();
     self.titleLabel.alpha = 1.0;
@@ -2144,7 +2247,13 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
 @end
 
 @implementation LCUpdaterTweaksViewController {
-    NSString *_folder; // nil = Tweaks root
+    NSString *_folder; // nil = Tweaks root (or Global folder page)
+    BOOL _isGlobalFolderPage; // Folders>Global: root tweaks as folder page
+    UIView *_pageHeader;
+    NSDictionary<NSString *, NSNumber *> *_folderEnabledCounts;
+    NSSet<NSString *> *_folderUpdatePaths;
+    NSSet<NSString *> *_folderSelfPaths;
+    NSUInteger _totalTweakCount;
     NSArray<LCUpdaterTweakItem *> *_tweaks;
     NSArray<LCUpdaterTweakItem *> *_folders;
     NSDictionary<NSString *, NSNumber *> *_folderCounts;
@@ -2256,6 +2365,12 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     }
     return self;
 }
+- (instancetype)initGlobalFolderPage {
+    self = [self initWithFolder:nil];
+    if (self) { _isGlobalFolderPage = YES; }
+    return self;
+}
+- (BOOL)isFolderPage { return _folder.length || _isGlobalFolderPage; }
 - (void)dealloc { [[NSNotificationCenter defaultCenter] removeObserver:self]; }
 /// UITableViewController's setTableView: also assigns the
 /// table to `view`. Keep our own storage so `view` stays
@@ -2338,7 +2453,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     if (_plusMenu) { return; }
     __weak typeof(self) weakSelf = self;
     UIAction *createFolderAction = nil;
-    if (!_folder.length) {
+    if (![self isFolderPage]) {
         createFolderAction = [UIAction actionWithTitle:LCLocalized(@"New Folder")
                                                  image:[UIImage systemImageNamed:@"folder"]
                                             identifier:nil
@@ -2377,7 +2492,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     if (createFolderAction) {
         [menuChildren insertObject:createFolderAction atIndex:0];
     }
-    if (!_folder.length) {
+    if (![self isFolderPage]) {
         // Native root has no toolbar check button (search row
         // + "+" only), so the plus menu carries the check
         // entry; the modal root keeps its toolbar button and
@@ -2397,13 +2512,14 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
         LCUpdaterApplyPrototypeTableStyle(
             ((UITableViewController *)self).tableView);
     }
-    self.title = _folder.length ? [_folder lastPathComponent]
+    self.title = _isGlobalFolderPage ? LCLocalized(@"Global")
+        : _folder.length ? [_folder lastPathComponent]
         : (LCUpdaterIsNativeEmbedded(self)
             ? nil : LCLocalized(@"Tweaks"));
     self.view.backgroundColor = LCUpdaterPaperColor();
     // Unify with Installed/Sources (Hui 2026-12-17): inline title.
     self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
-    if (!_folder.length && !LCUpdaterIsNativeEmbedded(self)) {
+    if (![self isFolderPage] && !LCUpdaterIsNativeEmbedded(self)) {
         self.navigationItem.leftBarButtonItem = LCSymbolBarItem(@"xmark", LCLocalized(@"Close"), self, @selector(close));
     }
     // 1.5.1: text button -> arrow.clockwise icon (same action, same
@@ -2417,7 +2533,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     _menuItem = [[UIBarButtonItem alloc]
         initWithImage:[UIImage systemImageNamed:@"plus"] menu:_plusMenu];
     _menuItem.accessibilityLabel = LCLocalized(@"Add");
-    BOOL nativeRoot = !_folder.length && LCUpdaterIsNativeEmbedded(self);
+    BOOL nativeRoot = ![self isFolderPage] && LCUpdaterIsNativeEmbedded(self);
     if (!nativeRoot) {
         self.navigationItem.rightBarButtonItems =
             @[_checkAllItem, _menuItem];
@@ -2462,8 +2578,12 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
         // the old opaque header background.
         [searchRow.heightAnchor constraintEqualToConstant:40].active = YES;
         UIView *pageHeader = LCUpdaterPageHeaderView(
-            LCLocalized(@"Tweaks"), LCLocalized(@"Tweaks"),
-            LCLocalized(@"Global"));
+            LCLocalizedFormat(@"%lu tweaks · %lu folders",
+                (unsigned long)_totalTweakCount,
+                (unsigned long)_folders.count + 1),
+            LCLocalized(@"Tweaks"),
+            LCLocalized(@"Global · UIAddOns · app folders"));
+        _pageHeader = pageHeader;
         pageHeader.translatesAutoresizingMaskIntoConstraints = NO;
         UIStackView *topStack = [[UIStackView alloc]
             initWithArrangedSubviews:@[pageHeader, searchRow]];
@@ -2499,6 +2619,14 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
         [self.view layoutIfNeeded];
         [_topCollapser registerScrollView:self.tableView];
     }
+    if ([self isFolderPage]) {
+        // Folder page header (prototype p34): kicker back
+        // link, folder title, counts meta updated on scan.
+        _pageHeader = LCUpdaterPageHeaderViewSmall(
+            [@"‹ " stringByAppendingString:LCLocalized(@"Tweaks")],
+            self.title, nil);
+        LCSizeTableHeader(self.tableView, _pageHeader);
+    }
     // Keyboard must be dismissible: drag scrolls it away
     // (was None, so only the search key resigned and the
     // keyboard trapped the list). Tap on empty table area
@@ -2520,7 +2648,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     [[NSNotificationCenter defaultCenter] addObserver:self
         selector:@selector(keyboardFrameWillChange:)
             name:UIKeyboardWillChangeFrameNotification object:nil];
-    if (!_folder.length) {
+    if (![self isFolderPage]) {
         // Orphan evaluation finishes asynchronously after
         // the scan that queued it: viewWillAppear's one
         // dispatch usually ran before the pair existed, so
@@ -2592,7 +2720,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     LCUpdaterInstallSecondaryPageHeader(self);
-    if (!_folder.length) {
+    if (![self isFolderPage]) {
         LCUpdaterSyncRootNavigationBar(self, YES, animated);
     }
     [_topCollapser expandAnimated:NO];
@@ -2604,7 +2732,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     // Orphan-binding transfer prompts queued by the
     // scan (manual move, hash did not auto-claim).
     // Root page only, one at a time, after appear.
-    if (!_folder.length) {
+    if (![self isFolderPage]) {
         __weak typeof(self) weakSelf = self;
         dispatch_async(dispatch_get_main_queue(), ^{
             [weakSelf presentNextOrphanTransferPrompt];
@@ -2613,7 +2741,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
 }
 - (void)orphanTransfersDidChange:(NSNotification *)note {
     (void)note;
-    if (_folder.length || !self.isViewLoaded ||
+    if ([self isFolderPage] || !self.isViewLoaded ||
         !self.view.window) {
         return;
     }
@@ -2622,7 +2750,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     __weak typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_main_queue(), ^{
         LCUpdaterTweaksViewController *page = weakSelf;
-        if (page && !page->_folder.length &&
+        if (page && ![page isFolderPage] &&
             page.view.window) {
             [page presentNextOrphanTransferPrompt];
         }
@@ -2796,11 +2924,21 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
         _cachedRowHeightBold == bold) {
         return _cachedRowHeight;
     }
-    CGFloat title = LCScaledFont(16, UIFontWeightSemibold).lineHeight;
+    // Density tiers: root large row 60 (padding 8/8,
+    // spacing 4), folder page small row 40 (padding 4/4,
+    // spacing 0; name14+detail12 lineHeights ~31.5 + 8
+    // fits 40, tile 28 / switch 44x28 centered). Dynamic
+    // Type growth past the tier still wins via max(), so
+    // larger categories grow instead of clipping.
+    BOOL folder = [self isFolderPage];
+    CGFloat title = LCScaledFont(
+        folder ? kLCDensitySmallName : kLCDensityLargeName,
+        UIFontWeightSemibold).lineHeight;
     CGFloat detail = LCScaledFont(12, UIFontWeightRegular).lineHeight;
-    // Vertical padding both sides + 4pt text-stack spacing
-    // (spacing scale), rounded up to whole points.
-    _cachedRowHeight = ceil(kCellPaddingY * 2 + title + 4 + detail);
+    CGFloat computed = ceil((folder ? 4 : kCellPaddingY) * 2
+        + title + (folder ? 0 : 4) + detail);
+    _cachedRowHeight = MAX(computed,
+        folder ? kLCDensitySmallRow : kLCDensityLargeRow);
     _cachedFolderRowHeight = _cachedRowHeight;
     _cachedRowHeightCategory = category;
     _cachedRowHeightBold = bold;
@@ -2810,17 +2948,13 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     heightForRowAtIndexPath:(NSIndexPath *)indexPath {
     // Empty-state row keeps automatic height; every real row
     // (tweak / folder / recommended) is the fixed height.
-    if (indexPath.section == 0 && _visibleTweaks.count == 0 &&
-        ![self isFolderSection:indexPath.section] &&
-        ![self isRecommendedSection:indexPath.section]) {
+    LCTweakSectionKind kind = [self kindForSection:indexPath.section];
+    if ((kind == LCTweakSectionRoot ||
+         kind == LCTweakSectionEnabled) &&
+        _visibleTweaks.count == 0) {
         return UITableViewAutomaticDimension;
     }
-    CGFloat height = [self tweakRowHeight];
-    if (height != UITableViewAutomaticDimension &&
-        [self isFolderSection:indexPath.section]) {
-        return _cachedFolderRowHeight;
-    }
-    return height;
+    return [self tweakRowHeight];
 }
 - (void)scrollViewDidScroll:(UIScrollView *)scrollView {
     if (scrollView != _tweaksTableView) {
@@ -2858,7 +2992,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     // Push / tab switch / close: the search keyboard must
     // not ride over the next page. Query stays.
     [_searchBar resignFirstResponder];
-    if (!_folder.length) {
+    if (![self isFolderPage]) {
         LCUpdaterSyncRootNavigationBar(self, NO, animated);
     }
     // Leaving the page (drill-down, tab switch, close) ends batch
@@ -2892,7 +3026,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     NSString *root = [manager tweaksRootPath] ?: @"";
     NSMutableString *signature = [NSMutableString stringWithFormat:
         @"%@|%@|%@|%@",
-        _folder ?: @"",
+        _isGlobalFolderPage ? @"__global__" : (_folder ?: @""),
         [[NSUserDefaults standardUserDefaults]
             stringForKey:LCUpdaterLanguageDefaultsKey] ?: @"",
         LCUpdaterUILocale().localeIdentifier ?: @"",
@@ -3044,12 +3178,35 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     NSArray<LCUpdaterTweakItem *> *tweaks;
     NSArray<LCUpdaterTweakItem *> *folders;
     NSDictionary<NSString *, NSNumber *> *folderCounts;
+    NSDictionary<NSString *, NSNumber *> *folderEnabledCounts;
+    NSSet<NSString *> *folderUpdatePaths;
+    NSSet<NSString *> *folderSelfPaths;
+    NSUInteger totalTweakCount = 0;
     NSSet<NSString *> *installedRepos;
     NSSet<NSString *> *claimedRepos;
-    if (folder.length) {
+    if (_isGlobalFolderPage) {
+        NSMutableArray<LCUpdaterTweakItem *> *rootOnly =
+            [NSMutableArray array];
+        for (LCUpdaterTweakItem *item in [manager scanRootItems]) {
+            if (!item.isFolder) { [rootOnly addObject:item]; }
+        }
+        tweaks = rootOnly;
+        folders = @[];
+        folderCounts = @{};
+        folderEnabledCounts = @{};
+        folderUpdatePaths = [NSSet set];
+        folderSelfPaths = [NSSet set];
+        totalTweakCount = tweaks.count;
+        installedRepos = [NSSet set];
+        claimedRepos = [NSSet set];
+    } else if (folder.length) {
         tweaks = [manager scanFolderItems:folder];
         folders = @[];
         folderCounts = @{};
+        folderEnabledCounts = @{};
+        folderUpdatePaths = [NSSet set];
+        folderSelfPaths = [NSSet set];
+        totalTweakCount = tweaks.count;
         installedRepos = [NSSet set];
         claimedRepos = [NSSet set];
     } else {
@@ -3069,6 +3226,10 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
         folders = rootFolders;
         NSMutableDictionary<NSString *, NSNumber *> *counts =
             [NSMutableDictionary dictionary];
+        NSMutableDictionary<NSString *, NSNumber *> *enabledCounts =
+            [NSMutableDictionary dictionary];
+        NSMutableSet<NSString *> *updatePaths = [NSMutableSet set];
+        NSMutableSet<NSString *> *selfPaths = [NSMutableSet set];
         // Recommended installed state covers folder tweaks
         // too; reuse the per-folder scans the counts need
         // instead of scanning the disk a second time.
@@ -3078,9 +3239,28 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
             NSArray<LCUpdaterTweakItem *> *folderItems =
                 [manager scanFolderItems:subfolder.relativePath];
             counts[subfolder.relativePath] = @(folderItems.count);
+            NSUInteger enabled = 0;
+            for (LCUpdaterTweakItem *folderItem in folderItems) {
+                if (folderItem.isEnabled) { enabled++; }
+                if (folderItem.isSelfPlugin) {
+                    [selfPaths addObject:subfolder.relativePath];
+                }
+                LCUpdaterTweakUpdateInfo *info =
+                    folderItem.isSelfPlugin
+                    ? [manager selfPluginUpdateInfo]
+                    : updateResults[folderItem.relativePath];
+                if (info && info.available) {
+                    [updatePaths addObject:subfolder.relativePath];
+                }
+            }
+            enabledCounts[subfolder.relativePath] = @(enabled);
             [allTweaks addObjectsFromArray:folderItems];
         }
         folderCounts = counts;
+        folderEnabledCounts = enabledCounts;
+        folderUpdatePaths = updatePaths;
+        folderSelfPaths = selfPaths;
+        totalTweakCount = allTweaks.count;
         NSDictionary<NSString *, NSSet<NSString *> *> *states =
             LCUpdaterRecommendedRepoStates(allTweaks);
         installedRepos = states[@"bound"];
@@ -3104,6 +3284,10 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
         @"tweaks": tweaks ?: @[],
         @"folders": folders ?: @[],
         @"folderCounts": folderCounts ?: @{},
+        @"folderEnabledCounts": folderEnabledCounts ?: @{},
+        @"folderUpdatePaths": folderUpdatePaths ?: [NSSet set],
+        @"folderSelfPaths": folderSelfPaths ?: [NSSet set],
+        @"totalTweakCount": @(totalTweakCount),
         @"installedRepos": installedRepos ?: [NSSet set],
         @"claimedRepos": claimedRepos ?: [NSSet set],
         @"sameNameCounts": same,
@@ -3153,6 +3337,11 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     _tweaks = state[@"tweaks"];
     _folders = state[@"folders"];
     _folderCounts = state[@"folderCounts"];
+    _folderEnabledCounts = state[@"folderEnabledCounts"];
+    _folderUpdatePaths = state[@"folderUpdatePaths"];
+    _folderSelfPaths = state[@"folderSelfPaths"];
+    _totalTweakCount = [state[@"totalTweakCount"] unsignedIntegerValue];
+    [self updatePageHeaderCounts];
     _installedRecommendedRepos = state[@"installedRepos"];
     _claimedRecommendedRepos = state[@"claimedRepos"];
     _sameNameCounts = state[@"sameNameCounts"];
@@ -3499,24 +3688,20 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     _selectAction.attributes = [self hasSelectableTweaks]
         ? 0 : UIMenuElementAttributesDisabled;
 }
-/// Recommended section: root page only (installing from a
-/// folder page would land in that folder), after the installed
-/// tweaks and folders so the user's own list stays primary,
-/// and hidden while searching so results stay installed-only.
-/// Rows are the curated repos, then the merged Search /
-/// Import from GitHub entry.
+/// Recommended section: root page only, hidden while
+/// searching so results stay installed-only.
 - (BOOL)showsRecommendedSection {
     NSString *query = [_searchQuery stringByTrimmingCharactersInSet:
         [NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    return _hasLoadedOnce && !_folder.length && !query.length;
+    return _hasLoadedOnce && ![self isFolderPage] && !query.length;
 }
-/// Conflicts grouping (prototype final): same-name copies
-/// gathered in their own section after Global, before
-/// Grouped by App. Rows mirror the Global rows (tap opens
-/// Manage; switch/update stay on the Global row so batch
-/// selection and toggles have one owner).
+- (BOOL)isSearching {
+    return [_searchQuery stringByTrimmingCharactersInSet:
+        [NSCharacterSet whitespaceAndNewlineCharacterSet]].length > 0;
+}
+/// Same-name copies on the root page (Conflicts section).
 - (NSArray<LCUpdaterTweakItem *> *)conflictItems {
-    if (_folder.length) { return @[]; }
+    if ([self isFolderPage]) { return @[]; }
     NSMutableArray<LCUpdaterTweakItem *> *items =
         [NSMutableArray array];
     for (LCUpdaterTweakItem *item in _visibleTweaks) {
@@ -3528,79 +3713,181 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     return items;
 }
 - (BOOL)hasConflicts {
-    if (_folder.length) { return NO; }
-    for (LCUpdaterTweakItem *item in _visibleTweaks) {
-        if ([_sameNameCounts[item.displayName.lowercaseString]
-                unsignedIntegerValue] > 1) {
-            return YES;
+    return [self conflictItems].count > 0;
+}
+/// Batch3 section kinds. Root order (prototype):
+/// Folders, Root Tweaks, Conflicts, Recommended,
+/// Back Up All. Folder page: Enabled, Disabled, Folder.
+/// Every indexPath consumer goes through kind/item
+/// helpers; no section==0 assumptions remain.
+typedef NS_ENUM(NSInteger, LCTweakSectionKind) {
+    LCTweakSectionFolders = 0,
+    LCTweakSectionRoot,
+    LCTweakSectionConflicts,
+    LCTweakSectionRecommended,
+    LCTweakSectionBackupAll,
+    LCTweakSectionEnabled,
+    LCTweakSectionDisabled,
+    LCTweakSectionFolderActions,
+};
+- (BOOL)showsGlobalFolderRow {
+    if ([self isFolderPage]) { return NO; }
+    if (![self isSearching]) { return YES; }
+    return [LCLocalized(@"Global").lowercaseString
+        containsString:_searchQuery.lowercaseString] ||
+        [@"global" containsString:_searchQuery.lowercaseString];
+}
+- (NSArray<NSNumber *> *)sectionKinds {
+    NSMutableArray<NSNumber *> *kinds = [NSMutableArray array];
+    if ([self isFolderPage]) {
+        // No empty Enabled header when every visible tweak
+        // is disabled (or search matched only disabled);
+        // keep it for the empty-state row.
+        if ([self enabledItems].count > 0 ||
+            _visibleTweaks.count == 0) {
+            [kinds addObject:@(LCTweakSectionEnabled)];
         }
+        if ([self disabledItems].count > 0) {
+            [kinds addObject:@(LCTweakSectionDisabled)];
+        }
+        [kinds addObject:@(LCTweakSectionFolderActions)];
+        return kinds;
     }
-    return NO;
-}
-- (BOOL)isConflictSection:(NSInteger)section {
-    return section == 1 && [self hasConflicts];
-}
-- (NSInteger)recommendedSection {
-    if (![self showsRecommendedSection]) {
-        return -1;
+    if ([self showsGlobalFolderRow] || _visibleFolders.count > 0) {
+        [kinds addObject:@(LCTweakSectionFolders)];
     }
-    return 1 + ([self hasConflicts] ? 1 : 0) +
-        (_visibleFolders.count > 0 ? 1 : 0);
-}
-- (BOOL)isRecommendedSection:(NSInteger)section {
-    return section >= 0 && section == [self recommendedSection];
-}
-- (BOOL)isFolderSection:(NSInteger)section {
-    return !_folder.length &&
-        section == 1 + ([self hasConflicts] ? 1 : 0) &&
-        _visibleFolders.count > 0;
-}
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
-    if (_folder.length) {
-        return 1;
-    }
-    NSInteger sections = 1;
+    [kinds addObject:@(LCTweakSectionRoot)];
     if ([self hasConflicts]) {
-        sections++;
-    }
-    if (_visibleFolders.count > 0) {
-        sections++;
+        [kinds addObject:@(LCTweakSectionConflicts)];
     }
     if ([self showsRecommendedSection]) {
-        sections++;
+        [kinds addObject:@(LCTweakSectionRecommended)];
     }
-    return sections;
+    if (_hasLoadedOnce && ![self isSearching]) {
+        [kinds addObject:@(LCTweakSectionBackupAll)];
+    }
+    return kinds;
+}
+- (LCTweakSectionKind)kindForSection:(NSInteger)section {
+    NSArray<NSNumber *> *kinds = [self sectionKinds];
+    if (section < 0 || section >= (NSInteger)kinds.count) {
+        return LCTweakSectionRoot;
+    }
+    return (LCTweakSectionKind)kinds[(NSUInteger)section].integerValue;
+}
+- (BOOL)isFolderSection:(NSInteger)section {
+    return [self kindForSection:section] == LCTweakSectionFolders;
+}
+- (BOOL)isConflictSection:(NSInteger)section {
+    return [self kindForSection:section] == LCTweakSectionConflicts;
+}
+- (BOOL)isRecommendedSection:(NSInteger)section {
+    return [self kindForSection:section] == LCTweakSectionRecommended;
+}
+- (NSArray<LCUpdaterTweakItem *> *)enabledItems {
+    NSMutableArray<LCUpdaterTweakItem *> *items = [NSMutableArray array];
+    for (LCUpdaterTweakItem *item in _visibleTweaks) {
+        if (item.isEnabled) { [items addObject:item]; }
+    }
+    return items;
+}
+- (NSArray<LCUpdaterTweakItem *> *)disabledItems {
+    NSMutableArray<LCUpdaterTweakItem *> *items = [NSMutableArray array];
+    for (LCUpdaterTweakItem *> *item in _visibleTweaks) {
+        if (!item.isEnabled) { [items addObject:item]; }
+    }
+    return items;
+}
+/// Tweak item behind a row, nil for folder/action/
+/// recommended/backup/empty rows. Conflicts summary row
+/// resolves to the first conflict item (tap opens it).
+- (LCUpdaterTweakItem *)tweakItemAtIndexPath:(NSIndexPath *)indexPath {
+    NSArray<LCUpdaterTweakItem *> *items = nil;
+    switch ([self kindForSection:indexPath.section]) {
+        case LCTweakSectionRoot: items = _visibleTweaks; break;
+        case LCTweakSectionEnabled: items = [self enabledItems]; break;
+        case LCTweakSectionDisabled: items = [self disabledItems]; break;
+        case LCTweakSectionConflicts: items = [self conflictItems]; break;
+        default: return nil;
+    }
+    if (indexPath.row < 0 ||
+        indexPath.row >= (NSInteger)items.count) {
+        return nil;
+    }
+    return items[(NSUInteger)indexPath.row];
+}
+- (void)updatePageHeaderCounts {
+    if (!_pageHeader) { return; }
+    if ([self isFolderPage]) {
+        NSUInteger enabled = 0;
+        for (LCUpdaterTweakItem *item in _tweaks) {
+            if (item.isEnabled) { enabled++; }
+        }
+        NSString *meta = _isGlobalFolderPage
+            ? LCLocalizedFormat(
+                @"%lu tweaks · %lu enabled · applies to all apps",
+                (unsigned long)_tweaks.count,
+                (unsigned long)enabled)
+            : LCLocalizedFormat(@"%lu tweaks · %lu enabled",
+                (unsigned long)_tweaks.count,
+                (unsigned long)enabled);
+        LCUpdaterUpdatePageHeader(_pageHeader,
+            [@"‹ " stringByAppendingString:LCLocalized(@"Tweaks")],
+            self.title, meta);
+        if (self.tableView.tableHeaderView == _pageHeader) {
+            LCSizeTableHeader(self.tableView, _pageHeader);
+        }
+        return;
+    }
+    LCUpdaterUpdatePageHeader(_pageHeader,
+        LCLocalizedFormat(@"%lu tweaks · %lu folders",
+            (unsigned long)_totalTweakCount,
+            (unsigned long)_folders.count + 1),
+        LCLocalized(@"Tweaks"),
+        LCLocalized(@"Global · UIAddOns · app folders"));
+}
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
+    return (NSInteger)[self sectionKinds].count;
 }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    if ([self isRecommendedSection:section]) {
-        // Curated repos + merged Search / Import from GitHub.
-        return (NSInteger)(_recommendedEntries ?: LCUpdaterRecommendedTweaks()).count + 1;
+    switch ([self kindForSection:section]) {
+        case LCTweakSectionFolders:
+            return (NSInteger)_visibleFolders.count +
+                ([self showsGlobalFolderRow] ? 1 : 0);
+        case LCTweakSectionConflicts:
+            return 1; // summary row (prototype)
+        case LCTweakSectionRecommended:
+            return (NSInteger)(_recommendedEntries ?:
+                LCUpdaterRecommendedTweaks()).count + 1;
+        case LCTweakSectionBackupAll:
+        case LCTweakSectionFolderActions:
+            return [self kindForSection:section] ==
+                LCTweakSectionFolderActions ? 2 : 1;
+        case LCTweakSectionEnabled:
+            if (_visibleTweaks.count == 0) {
+                return _hasLoadedOnce ? 1 : 0;
+            }
+            return (NSInteger)[self enabledItems].count;
+        case LCTweakSectionDisabled:
+            return (NSInteger)[self disabledItems].count;
+        case LCTweakSectionRoot:
+        default:
+            if (_visibleTweaks.count == 0) {
+                return _hasLoadedOnce ? 1 : 0;
+            }
+            return (NSInteger)_visibleTweaks.count;
     }
-    if ([self isFolderSection:section]) {
-        return (NSInteger)_visibleFolders.count;
-    }
-    if ([self isConflictSection:section]) {
-        return (NSInteger)[self conflictItems].count;
-    }
-    if (_visibleTweaks.count == 0) {
-        // Before the first scan lands there is no empty
-        // state to show yet: zero rows, blank background.
-        return _hasLoadedOnce ? 1 : 0;
-    }
-    return (NSInteger)_visibleTweaks.count;
 }
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
-    if ([self isRecommendedSection:section]) {
-        return LCLocalized(@"Recommended Tweaks");
-    }
-    if ([self isFolderSection:section]) {
-        return LCLocalized(@"Grouped by App");
-    }
-    if ([self isConflictSection:section]) {
-        return LCLocalized(@"Conflicts");
-    }
-    if (_folder.length || _visibleTweaks.count > 0) {
-        return _folder.length ? nil : LCLocalized(@"Global Tweaks");
+    switch ([self kindForSection:section]) {
+        case LCTweakSectionFolders: return LCLocalized(@"Folders");
+        case LCTweakSectionRoot: return LCLocalized(@"Root Tweaks");
+        case LCTweakSectionConflicts: return LCLocalized(@"Conflicts");
+        case LCTweakSectionRecommended: return LCLocalized(@"Recommended");
+        case LCTweakSectionEnabled: return LCLocalized(@"Enabled");
+        case LCTweakSectionDisabled: return LCLocalized(@"Disabled");
+        case LCTweakSectionFolderActions: return LCLocalized(@"Folder");
+        case LCTweakSectionBackupAll: return nil;
     }
     return nil;
 }
@@ -3617,15 +3904,93 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
 }
 - (UIView *)tableView:(UITableView *)tableView
     viewForHeaderInSection:(NSInteger)section {
-    // v3 unified section header (15/700 ink); untitled
-    // sections keep nil so delegate heights stay tight.
-    if (![self respondsToSelector:
-            @selector(tableView:titleForHeaderInSection:)]) {
-        return nil;
+    NSString *title = [self tableView:tableView
+            titleForHeaderInSection:section];
+    if (!title.length) { return nil; }
+    LCTweakSectionKind kind = [self kindForSection:section];
+    NSString *trailing = nil;
+    SEL action = NULL;
+    switch (kind) {
+        case LCTweakSectionFolders:
+            trailing = LCLocalized(@"New Folder");
+            action = @selector(createFolderTapped);
+            break;
+        case LCTweakSectionRoot:
+        case LCTweakSectionEnabled:
+            if ([self hasSelectableTweaks] && !self.isEditing) {
+                trailing = LCLocalized(@"Select");
+                action = @selector(beginBatchSelect);
+            }
+            break;
+        case LCTweakSectionConflicts:
+            trailing = [NSString stringWithFormat:@"%lu",
+                (unsigned long)[self conflictItems].count];
+            break;
+        case LCTweakSectionRecommended:
+            trailing = [NSString stringWithFormat:@"%lu",
+                (unsigned long)(_recommendedEntries ?:
+                    LCUpdaterRecommendedTweaks()).count];
+            break;
+        case LCTweakSectionDisabled:
+            // All-disabled folder: Enabled section is hidden,
+            // so Select lives here or batch mode is unreachable
+            // from the header.
+            if ([self enabledItems].count == 0 &&
+                [self hasSelectableTweaks] && !self.isEditing) {
+                trailing = LCLocalized(@"Select");
+                action = @selector(beginBatchSelect);
+            } else {
+                trailing = [NSString stringWithFormat:@"%lu",
+                    (unsigned long)[self disabledItems].count];
+            }
+            break;
+        default: break;
     }
-    return LCUpdaterSectionHeaderView(
-        [self tableView:tableView
-            titleForHeaderInSection:section]);
+    if (!trailing.length) {
+        return LCUpdaterSectionHeaderView(title);
+    }
+    if (!action) {
+        return LCUpdaterSectionHeaderViewWithTrailing(title, trailing);
+    }
+    // Tappable trailing (New Folder / Select): same
+    // geometry as the shared header, accent text button
+    // on the right margin line.
+    UIView *header = [[UIView alloc] init];
+    header.backgroundColor = [UIColor clearColor];
+    UILabel *label = [[UILabel alloc] init];
+    label.translatesAutoresizingMaskIntoConstraints = NO;
+    label.text = title;
+    label.font = [UIFont systemFontOfSize:16
+                                   weight:UIFontWeightBold];
+    label.textColor = LCUpdaterInkColor();
+    label.accessibilityTraits = UIAccessibilityTraitHeader;
+    UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+    button.translatesAutoresizingMaskIntoConstraints = NO;
+    [button setTitle:trailing forState:UIControlStateNormal];
+    [button setTitleColor:LCUpdaterAccentColor()
+                 forState:UIControlStateNormal];
+    button.titleLabel.font = [UIFont systemFontOfSize:12
+                                               weight:UIFontWeightSemibold];
+    [button addTarget:self action:action
+        forControlEvents:UIControlEventTouchUpInside];
+    [header addSubview:label];
+    [header addSubview:button];
+    [NSLayoutConstraint activateConstraints:@[
+        [label.leadingAnchor
+            constraintEqualToAnchor:header.leadingAnchor constant:16],
+        [label.topAnchor
+            constraintEqualToAnchor:header.topAnchor constant:16],
+        [label.bottomAnchor
+            constraintEqualToAnchor:header.bottomAnchor constant:-4],
+        [button.trailingAnchor
+            constraintEqualToAnchor:header.trailingAnchor constant:-16],
+        [button.firstBaselineAnchor
+            constraintEqualToAnchor:label.firstBaselineAnchor],
+        [label.trailingAnchor
+            constraintLessThanOrEqualToAnchor:button.leadingAnchor
+                                     constant:-8],
+    ]];
+    return header;
 }
 - (UIView *)tableView:(UITableView *)tableView
     viewForFooterInSection:(NSInteger)section {
@@ -3757,6 +4122,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
         BOOL claimed = !installed &&
             [_claimedRecommendedRepos
                 containsObject:repo.lowercaseString];
+        [cell setBadgeText:nil];
         [cell applyIconTileSymbol:@"puzzlepiece.fill"
                             color:LCUpdaterTweakTileColor(name)
                            dimmed:NO];
@@ -3802,6 +4168,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
         }
         return cell;
     }
+    [cell setBadgeText:nil];
     [cell applyIconTileSymbol:@"magnifyingglass"
                         color:LCUpdaterAccentColor()
                        dimmed:NO];
@@ -3825,23 +4192,14 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
         return [self recommendedCellForIndexPath:indexPath
                                        tableView:tableView];
     }
-    if ([self isFolderSection:indexPath.section]) {
-        // Same cell class as tweak rows: identical height,
-        // tile, fonts and insets (Hui 2026-12-27: folder
-        // row was shorter with mismatched card padding).
+    LCTweakSectionKind kind = [self kindForSection:indexPath.section];
+    if (kind == LCTweakSectionFolders ||
+        kind == LCTweakSectionConflicts ||
+        kind == LCTweakSectionBackupAll ||
+        kind == LCTweakSectionFolderActions) {
         LCUpdaterTweakCell *cell = [tableView dequeueReusableCellWithIdentifier:@"folder" forIndexPath:indexPath];
         cell.backgroundColor = LCUpdaterPaperColor();
-        LCUpdaterTweakItem *folder = _visibleFolders[indexPath.row];
         cell.alpha = 1.0;
-        [cell applyIconTileSymbol:@"folder.fill"
-                            color:LCUpdaterAccentColor()
-                           dimmed:NO];
-        LCUpdaterSetLabelText(cell.titleLabel, folder.displayName);
-        LCUpdaterSetLabelColor(cell.titleLabel, LCUpdaterInkColor());
-        LCUpdaterSetLabelText(cell.detailLabel,
-            LCLocalizedFormat(@"Tweaks: %lu", (unsigned long)[_folderCounts[folder.relativePath] unsignedIntegerValue]));
-        LCUpdaterSetLabelColor(cell.detailLabel,
-                               LCUpdaterSecondaryTextColor());
         cell.selectionStyle = UITableViewCellSelectionStyleDefault;
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         cell.enableSwitch.hidden = YES;
@@ -3849,7 +4207,113 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
         cell.actionButton.enabled = NO;
         cell.actionHandler = nil;
         cell.switchHandler = nil;
-        cell.accessibilityLabel = folder.displayName;
+        [cell setBadgeText:nil];
+        CGFloat tileSize = [self isFolderPage]
+            ? kLCDensitySmallIcon : kLCDensityLargeIcon;
+        if (kind == LCTweakSectionFolders) {
+            BOOL globalRow = [self showsGlobalFolderRow] &&
+                indexPath.row == 0;
+            LCUpdaterTweakItem *folder = globalRow ? nil :
+                _visibleFolders[(NSUInteger)(indexPath.row -
+                    ([self showsGlobalFolderRow] ? 1 : 0))];
+            [cell applyIconTileSymbol:@"folder.fill"
+                                color:LCUpdaterAccentFillColor()
+                           glyphColor:LCUpdaterAccentColor()
+                               dimmed:NO size:tileSize];
+            if (globalRow) {
+                NSUInteger enabled = 0;
+                for (LCUpdaterTweakItem *item in _tweaks) {
+                    if (item.isEnabled) { enabled++; }
+                }
+                LCUpdaterSetLabelText(cell.titleLabel,
+                    LCLocalized(@"Global"));
+                LCUpdaterSetLabelText(cell.detailLabel,
+                    LCLocalizedFormat(@"%lu tweaks · %lu enabled",
+                        (unsigned long)_tweaks.count,
+                        (unsigned long)enabled));
+            } else {
+                LCUpdaterSetLabelText(cell.titleLabel,
+                    folder.displayName);
+                BOOL hasUpdate = [_folderUpdatePaths
+                    containsObject:folder.relativePath];
+                BOOL hasSelf = [_folderSelfPaths
+                    containsObject:folder.relativePath];
+                if (hasSelf) {
+                    [cell setBadgeText:LCLocalized(@"Self") success:YES];
+                } else if (hasUpdate) {
+                    [cell setBadgeText:LCLocalized(@"Update")];
+                }
+                NSString *detail = hasSelf
+                    ? LCLocalizedFormat(
+                        @"%lu tweaks · LCAppUpdater self",
+                        (unsigned long)[_folderCounts[folder.relativePath]
+                            unsignedIntegerValue])
+                    : hasUpdate
+                    ? LCLocalizedFormat(
+                        @"%lu tweaks · update available",
+                        (unsigned long)[_folderCounts[folder.relativePath]
+                            unsignedIntegerValue])
+                    : LCLocalizedFormat(@"%lu tweaks · %lu enabled",
+                        (unsigned long)[_folderCounts[folder.relativePath]
+                            unsignedIntegerValue],
+                        (unsigned long)[_folderEnabledCounts[folder.relativePath]
+                            unsignedIntegerValue]);
+                LCUpdaterSetLabelText(cell.detailLabel, detail);
+            }
+        } else if (kind == LCTweakSectionConflicts) {
+            [cell applyIconTileSymbol:@"exclamationmark"
+                                color:LCUpdaterTileOrangeColor()
+                           glyphColor:[UIColor whiteColor]
+                               dimmed:NO size:tileSize];
+            LCUpdaterSetLabelText(cell.titleLabel,
+                LCLocalized(@"Same-name tweaks"));
+            NSMutableArray<NSString *> *names = [NSMutableArray array];
+            for (LCUpdaterTweakItem *item in [self conflictItems]) {
+                NSString *name = nil;
+                LCUpdaterTweakDisplayParts(item.displayName, &name, nil);
+                NSString *entry = [NSString stringWithFormat:@"%@ (%@)",
+                    name ?: item.displayName,
+                    item.relativePath.stringByDeletingLastPathComponent
+                        .length ? item.relativePath
+                            .stringByDeletingLastPathComponent
+                        : LCLocalized(@"Global")];
+                if (![names containsObject:entry]) {
+                    [names addObject:entry];
+                }
+            }
+            LCUpdaterSetLabelText(cell.detailLabel,
+                [names componentsJoinedByString:@" · "]);
+        } else if (kind == LCTweakSectionBackupAll) {
+            [cell applyIconTileSymbol:@"arrow.up"
+                                color:LCUpdaterTileBlueColor()
+                           glyphColor:[UIColor whiteColor]
+                               dimmed:NO size:tileSize];
+            LCUpdaterSetLabelText(cell.titleLabel,
+                LCLocalized(@"Back Up All Tweaks"));
+            LCUpdaterSetLabelText(cell.detailLabel,
+                LCLocalized(@"Back up .dylib bundle · all folders"));
+            cell.accessoryType = UITableViewCellAccessoryNone;
+        } else { // FolderActions
+            BOOL moveRow = indexPath.row == 0;
+            [cell applyIconTileSymbol:moveRow ? @"folder.fill" : @"arrow.up"
+                                color:moveRow
+                                    ? LCUpdaterAccentFillColor()
+                                    : LCUpdaterTileBlueColor()
+                           glyphColor:moveRow
+                                    ? LCUpdaterAccentColor()
+                                    : [UIColor whiteColor]
+                               dimmed:NO size:tileSize];
+            LCUpdaterSetLabelText(cell.titleLabel,
+                LCLocalized(moveRow ? @"Move Tweaks"
+                                    : @"Back Up Folder"));
+            LCUpdaterSetLabelText(cell.detailLabel,
+                LCLocalized(moveRow ? @"To another folder"
+                                    : @"Back up .dylib bundle"));
+        }
+        LCUpdaterSetLabelColor(cell.titleLabel, LCUpdaterInkColor());
+        LCUpdaterSetLabelColor(cell.detailLabel,
+                               LCUpdaterSecondaryTextColor());
+        cell.accessibilityLabel = cell.titleLabel.text;
         cell.accessibilityValue = cell.detailLabel.text;
         return cell;
     }
@@ -3872,10 +4336,8 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     }
     LCUpdaterTweakCell *cell = [tableView dequeueReusableCellWithIdentifier:@"tweak" forIndexPath:indexPath];
     cell.backgroundColor = LCUpdaterPaperColor();
-    BOOL conflictRow = [self isConflictSection:indexPath.section];
-    LCUpdaterTweakItem *item = conflictRow
-        ? [self conflictItems][indexPath.row]
-        : _visibleTweaks[indexPath.row];
+    LCUpdaterTweakItem *item =
+        [self tweakItemAtIndexPath:indexPath];
     // Precomputed row model (reload); fallback computes the
     // same fields inline if a row somehow has no model.
     LCUpdaterTweakRowModel *model = _rowModels[item.relativePath];
@@ -3884,10 +4346,19 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
         LCUpdaterTweakDisplayParts(item.displayName, &cleanedName, nil);
     }
     BOOL dimmed = !item.isEnabled;
+    [cell setBadgeText:nil];
     [cell applyIconTileSymbol:@"puzzlepiece.fill"
                         color:model.tileColor
                              ?: LCUpdaterTweakTileColor(cleanedName)
-                       dimmed:dimmed];
+                   glyphColor:[UIColor whiteColor]
+                       dimmed:dimmed
+                         size:[self isFolderPage]
+                             ? kLCDensitySmallIcon
+                             : kLCDensityLargeIcon];
+    // Switch density: large 52x32 (system), small 44x28.
+    cell.enableSwitch.transform = [self isFolderPage]
+        ? CGAffineTransformMakeScale(44.0 / 52.0, 28.0 / 32.0)
+        : CGAffineTransformIdentity;
     LCUpdaterSetLabelText(cell.titleLabel, cleanedName);
     LCUpdaterSetLabelColor(cell.titleLabel,
         dimmed ? LCUpdaterSecondaryTextColor() : LCUpdaterInkColor());
@@ -3903,7 +4374,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     cell.accessoryType = UITableViewCellAccessoryNone;
     cell.accessibilityLabel = item.fileName;
     cell.accessibilityValue = detailText;
-    cell.enableSwitch.hidden = item.isTweakLoader || conflictRow;
+    cell.enableSwitch.hidden = item.isTweakLoader;
     if (cell.enableSwitch.on != item.isEnabled) {
         cell.enableSwitch.on = item.isEnabled;
     }
@@ -3923,8 +4394,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
         : (item.isSelfPlugin
             ? [[LCUpdaterTweakManager sharedManager] selfPluginUpdateInfo]
             : _updateResults[item.relativePath]);
-    cell.actionButton.hidden =
-        conflictRow || !(info && info.available);
+    cell.actionButton.hidden = !(info && info.available);
     cell.actionButton.enabled = !tableView.isEditing;
     cell.actionButton.accessibilityLabel =
         [NSString stringWithFormat:@"%@, %@",
@@ -3943,23 +4413,28 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
 - (NSIndexPath *)tableView:(UITableView *)tableView willSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     // Batch selection only applies to real tweaks: folders and the
     // built-in TweakLoader cannot be enabled/disabled.
-    if (tableView.isEditing &&
-        (indexPath.section != 0 || indexPath.row >= (NSInteger)_visibleTweaks.count ||
-         _visibleTweaks[(NSUInteger)indexPath.row].isTweakLoader ||
-         _visibleTweaks[(NSUInteger)indexPath.row].isSelfPlugin)) {
-        return nil;
+    if (tableView.isEditing) {
+        LCUpdaterTweakItem *item =
+            [self tweakItemAtIndexPath:indexPath];
+        LCTweakSectionKind kind =
+            [self kindForSection:indexPath.section];
+        if (!item || kind == LCTweakSectionConflicts ||
+            item.isTweakLoader || item.isSelfPlugin) {
+            return nil;
+        }
     }
     return indexPath;
 }
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     if (tableView.isEditing) {
-        if (indexPath.section == 0 &&
-            indexPath.row < (NSInteger)_visibleTweaks.count) {
+        LCUpdaterTweakItem *item =
+            [self tweakItemAtIndexPath:indexPath];
+        if (item) {
             if (!_batchSelectedPaths) {
                 _batchSelectedPaths = [NSMutableSet set];
             }
             [_batchSelectedPaths addObject:
-                _visibleTweaks[(NSUInteger)indexPath.row].relativePath ?: @""];
+                item.relativePath ?: @""];
         }
         [self updateBatchControls];
         return;
@@ -4028,10 +4503,34 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
         }
         return;
     }
-    if ([self isFolderSection:indexPath.section]) {
-        LCUpdaterTweakItem *folder = _visibleFolders[indexPath.row];
-        LCUpdaterTweaksViewController *page = [[LCUpdaterTweaksViewController alloc] initWithFolder:folder.relativePath];
+    LCTweakSectionKind kind = [self kindForSection:indexPath.section];
+    if (kind == LCTweakSectionFolders) {
+        BOOL globalRow = [self showsGlobalFolderRow] &&
+            indexPath.row == 0;
+        LCUpdaterTweaksViewController *page = globalRow
+            ? [[LCUpdaterTweaksViewController alloc]
+                  initGlobalFolderPage]
+            : [[LCUpdaterTweaksViewController alloc]
+                  initWithFolder:_visibleFolders[(NSUInteger)(
+                      indexPath.row -
+                      ([self showsGlobalFolderRow] ? 1 : 0))]
+                      .relativePath];
         [self.navigationController pushViewController:page animated:YES];
+        return;
+    }
+    if (kind == LCTweakSectionBackupAll) {
+        [self backupAllTweaks];
+        return;
+    }
+    if (kind == LCTweakSectionFolderActions) {
+        if (indexPath.row == 0) {
+            // Move Tweaks: batch-select entry; per-item
+            // move stays on the long-press menu (existing
+            // function, no new batch-move semantics).
+            [self beginBatchSelect];
+        } else {
+            [self backupCurrentFolder];
+        }
         return;
     }
     if (_visibleTweaks.count == 0) {
@@ -4041,9 +4540,8 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
         return;
     }
     LCUpdaterTweakItem *item =
-        [self isConflictSection:indexPath.section]
-            ? [self conflictItems][indexPath.row]
-            : _visibleTweaks[indexPath.row];
+        [self tweakItemAtIndexPath:indexPath];
+    if (!item) { return; }
     __weak typeof(self) weakSelf = self;
     LCUpdaterTweakManageViewController *page =
         [[LCUpdaterTweakManageViewController alloc] initWithItem:item onChange:^{
@@ -4055,10 +4553,12 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     // Non-editable rows show no selection circle in batch mode:
     // folders, the empty-state row, and the built-in TweakLoader
     // (which cannot be enabled/disabled) must not offer a dead one.
-    return indexPath.section == 0 &&
-        indexPath.row < (NSInteger)_visibleTweaks.count &&
-        !_visibleTweaks[(NSUInteger)indexPath.row].isTweakLoader &&
-        !_visibleTweaks[(NSUInteger)indexPath.row].isSelfPlugin;
+    LCUpdaterTweakItem *item =
+        [self tweakItemAtIndexPath:indexPath];
+    return item &&
+        [self kindForSection:indexPath.section] !=
+            LCTweakSectionConflicts &&
+        !item.isTweakLoader && !item.isSelfPlugin;
 }
 - (UITableViewCellEditingStyle)tableView:(UITableView *)tableView editingStyleForRowAtIndexPath:(NSIndexPath *)indexPath {
     return UITableViewCellEditingStyleNone;
@@ -4066,10 +4566,11 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
 - (void)tableView:(UITableView *)tableView didDeselectRowAtIndexPath:(NSIndexPath *)indexPath {
     (void)tableView;
     if (self.isEditing) {
-        if (indexPath.section == 0 &&
-            indexPath.row < (NSInteger)_visibleTweaks.count) {
+        LCUpdaterTweakItem *item =
+            [self tweakItemAtIndexPath:indexPath];
+        if (item) {
             [_batchSelectedPaths removeObject:
-                _visibleTweaks[(NSUInteger)indexPath.row].relativePath ?: @""];
+                item.relativePath ?: @""];
         }
         [self updateBatchControls];
     }
@@ -4082,15 +4583,27 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     if (!self.isEditing) {
         return;
     }
-    for (NSUInteger row = 0; row < _visibleTweaks.count; row++) {
-        if ([_batchSelectedPaths containsObject:
-                 _visibleTweaks[row].relativePath ?: @""]) {
-            [self.tableView
-                selectRowAtIndexPath:
-                    [NSIndexPath indexPathForRow:(NSInteger)row
-                                       inSection:0]
-                            animated:NO
-                      scrollPosition:UITableViewScrollPositionNone];
+    NSInteger sections = [self numberOfSectionsInTableView:self.tableView];
+    for (NSInteger section = 0; section < sections; section++) {
+        LCTweakSectionKind kind = [self kindForSection:section];
+        if (kind != LCTweakSectionRoot &&
+            kind != LCTweakSectionEnabled &&
+            kind != LCTweakSectionDisabled) {
+            continue;
+        }
+        NSInteger rows = [self tableView:self.tableView
+                   numberOfRowsInSection:section];
+        for (NSInteger row = 0; row < rows; row++) {
+            NSIndexPath *path = [NSIndexPath
+                indexPathForRow:row inSection:section];
+            LCUpdaterTweakItem *item =
+                [self tweakItemAtIndexPath:path];
+            if (item && [_batchSelectedPaths containsObject:
+                    item.relativePath ?: @""]) {
+                [self.tableView selectRowAtIndexPath:path
+                    animated:NO
+                    scrollPosition:UITableViewScrollPositionNone];
+            }
         }
     }
     [self updateBatchControls];
@@ -4131,20 +4644,23 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
             [UILongPressGestureRecognizer class]];
 }
 - (void)handleFolderLongPress:(UILongPressGestureRecognizer *)gesture {
-    if (gesture.state != UIGestureRecognizerStateBegan || _folder.length ||
-        self.isEditing) {
+    if (gesture.state != UIGestureRecognizerStateBegan ||
+        [self isFolderPage] || self.isEditing) {
         // Batch selection owns the rows; a long-press must not
         // drill into folder management mid-selection.
         return;
     }
     NSIndexPath *indexPath = [self.tableView indexPathForRowAtPoint:[gesture locationInView:self.tableView]];
+    NSInteger folderRow = indexPath.row -
+        ([self showsGlobalFolderRow] ? 1 : 0);
     if (!indexPath || ![self isFolderSection:indexPath.section] ||
-        indexPath.row >= (NSInteger)_visibleFolders.count) {
+        folderRow < 0 ||
+        folderRow >= (NSInteger)_visibleFolders.count) {
         return;
     }
     __weak typeof(self) weakSelf = self;
     LCUpdaterTweakManageViewController *page =
-        [[LCUpdaterTweakManageViewController alloc] initWithItem:_visibleFolders[indexPath.row] onChange:^{
+        [[LCUpdaterTweakManageViewController alloc] initWithItem:_visibleFolders[(NSUInteger)folderRow] onChange:^{
             [weakSelf reload];
         }];
     [self.navigationController pushViewController:page animated:YES];
@@ -4153,11 +4669,13 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     contextMenuConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath
                                         point:(CGPoint)point {
     (void)point;
-    if (tableView.isEditing || indexPath.section != 0 ||
-        indexPath.row >= (NSInteger)_visibleTweaks.count) {
+    LCUpdaterTweakItem *item =
+        [self tweakItemAtIndexPath:indexPath];
+    if (tableView.isEditing || !item ||
+        [self kindForSection:indexPath.section] ==
+            LCTweakSectionConflicts) {
         return nil;
     }
-    LCUpdaterTweakItem *item = _visibleTweaks[(NSUInteger)indexPath.row];
     LCUpdaterTweakSource *source =
         [[LCUpdaterTweakManager sharedManager] sourceForRelativePath:item.relativePath];
     UIContextMenuConfiguration *copyMenu =
@@ -4773,6 +5291,55 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
                 ? LCLocalizedFormat(@"Backed up %lu · failed %lu",
                                     (unsigned long)count, (unsigned long)failed)
                 : LCLocalizedFormat(@"Backed up %lu", (unsigned long)count);
+            LCUpdaterShowToastOnController(controller, message,
+                failed ? LCUpdaterToastStyleWarning
+                       : LCUpdaterToastStyleSuccess);
+        });
+    });
+}
+/// Back Up Folder (prototype folder page): same dedupe
+/// + toast as Back Up All, scoped to this folder's items.
+- (void)backupCurrentFolder {
+    if (_backingUp || _checkingAll || self.isEditing) {
+        return;
+    }
+    _backingUp = YES;
+    [self updatePlusEnabled];
+    NSArray<LCUpdaterTweakItem *> *items = _tweaks ?: @[];
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        LCUpdaterTweakManager *manager =
+            [LCUpdaterTweakManager sharedManager];
+        NSUInteger count = 0;
+        NSUInteger failed = 0;
+        NSMutableSet<NSString *> *seenBases = [NSMutableSet set];
+        for (LCUpdaterTweakItem *item in items) {
+            if (!item.fullPath.length || item.isFramework) continue;
+            NSString *base = item.relativePath ?: @"";
+            if ([base.lowercaseString hasSuffix:@".disabled"]) {
+                base = [base substringToIndex:
+                    base.length - @".disabled".length];
+            }
+            if ([seenBases containsObject:base.lowercaseString]) {
+                continue;
+            }
+            [seenBases addObject:base.lowercaseString];
+            if ([manager backupDylibAtDestination:item.fullPath]) {
+                count++;
+            } else {
+                failed++;
+            }
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            LCUpdaterTweaksViewController *controller = weakSelf;
+            if (!controller) { return; }
+            controller->_backingUp = NO;
+            [controller updatePlusEnabled];
+            NSString *message = failed
+                ? LCLocalizedFormat(@"Backed up %lu · failed %lu",
+                    (unsigned long)count, (unsigned long)failed)
+                : LCLocalizedFormat(@"Backed up %lu",
+                    (unsigned long)count);
             LCUpdaterShowToastOnController(controller, message,
                 failed ? LCUpdaterToastStyleWarning
                        : LCUpdaterToastStyleSuccess);

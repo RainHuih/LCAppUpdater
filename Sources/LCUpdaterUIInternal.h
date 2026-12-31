@@ -135,6 +135,17 @@ UIView *LCUpdaterPageHeaderView(NSString * _Nullable kicker,
 /// Same header with caller top/bottom insets (Updates
 /// inbox tightens both against prototype screen0;
 /// other pages keep the default 12/4 above).
+/// Small-tier variant: title 24, secondary pages.
+UIView *LCUpdaterPageHeaderViewSmall(
+    NSString * _Nullable kicker,
+    NSString * _Nullable title,
+    NSString * _Nullable meta);
+UIView *LCUpdaterPageHeaderViewWithTitleSize(
+    NSString * _Nullable kicker,
+    NSString * _Nullable title,
+    NSString * _Nullable meta,
+    CGFloat topInset, CGFloat bottomInset,
+    CGFloat titleSize);
 UIView *LCUpdaterPageHeaderViewWithInsets(
     NSString * _Nullable kicker,
     NSString * _Nullable title,
@@ -1264,6 +1275,11 @@ void LCUpdaterHideScrollEdgeEffects(UIScrollView *scrollView);
 /// imageView to 29x29: iOS 26 stock layout otherwise blows
 /// the tile up far beyond its image size (device 2026-12-25).
 UIImage *LCUpdaterIconTileImage(NSString *symbol, UIColor *tint);
+UIImage *LCUpdaterIconTileImageSized(NSString *symbol,
+                                     UIColor *tint,
+                                     UIColor *glyphColor,
+                                     CGFloat size,
+                                     CGFloat radius);
 void LCUpdaterSetCellIconTile(UITableViewCell *cell,
                               NSString *symbol, UIColor *tint);
 void LCUpdaterHideCellIconTile(UITableViewCell *cell);
