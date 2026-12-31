@@ -18,7 +18,7 @@ static BOOL LCDescriptionExceedsCollapsedLines(
     if (width < 1.0) {
         return text.length > 500;
     }
-    UIFont *font = LCScaledFont(14, UIFontWeightRegular);
+    UIFont *font = LCScaledFont(13, UIFontWeightRegular);
     CGRect rect = [text boundingRectWithSize:
         CGSizeMake(width, CGFLOAT_MAX)
         options:NSStringDrawingUsesLineFragmentOrigin |
@@ -5478,7 +5478,7 @@ typedef struct {
                 ? 6 : 0;
         cell.textLabel.lineBreakMode =
             NSLineBreakByTruncatingTail;
-        cell.textLabel.font = LCScaledFont(14, UIFontWeightRegular);
+        cell.textLabel.font = LCScaledFont(13, UIFontWeightRegular);
         cell.textLabel.textColor = LCUpdaterInkColor();
         cell.textLabel.adjustsFontForContentSizeCategory = YES;
         NSString *displayDescription = _descriptionTranslator.displayDescription;
