@@ -92,8 +92,9 @@ static UISwitch *LCSettingsSwitchInCell(UITableViewCell *cell,
                 ? (UISwitch *)cell.accessoryView
                 : [[UISwitch alloc] init]);
     LCUpdaterStyleSwitch(toggle);
-    // Full-large switch: system 52x32, no scaling.
-    toggle.transform = CGAffineTransformIdentity;
+    // Prototype switch 52x32: scale native 51x31.
+    toggle.transform = CGAffineTransformMakeScale(
+        52.0 / 51.0, 32.0 / 31.0);
     [toggle removeTarget:nil action:NULL
         forControlEvents:UIControlEventValueChanged];
     [toggle addTarget:target action:action
@@ -1537,6 +1538,22 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
 }
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    [super viewWillAppear:animated];
+    if (_settingsPage == 0) {
+        // No floating refresh (prototype): clear any
+        // stale nav items from sibling tabs sharing
+        // the navigation bar.
+        self.navigationItem.leftBarButtonItem = nil;
+        self.navigationItem.leftBarButtonItems = nil;
+        self.navigationItem.rightBarButtonItem = nil;
+        self.navigationItem.rightBarButtonItems = nil;
+        // Bottom inset clears capsule 44 + native tab
+        // + 16 so last row scrolls out unobscured.
+        UIEdgeInsets inset = self.tableView.contentInset;
+        inset.bottom = 112;
+        self.tableView.contentInset = inset;
+        self.tableView.verticalScrollIndicatorInsets = inset;
+    }
     LCUpdaterInstallSecondaryPageHeader(self);
     // Only the main page is a root page (nav bar hidden);
     // Plan A subpages reuse this class and must show the
@@ -2251,6 +2268,29 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
 /// Full-large row 60 on the main page and subpages
 /// (batch 5b); accessibility Dynamic Type keeps
 /// automatic height so two-line subtitle rows never clip.
+- (void)tableView:(UITableView *)tableView
+    willDisplayCell:(UITableViewCell *)cell
+    forRowAtIndexPath:(NSIndexPath *)indexPath {
+    (void)tableView; (void)indexPath;
+    if (cell.accessoryType ==
+            UITableViewCellAccessoryDisclosureIndicator &&
+        !cell.accessoryView) {
+        UIButton *chevron =
+            LCUpdaterMakeRoundActionButtonWithSize(36);
+        LCUpdaterStyleRoundActionButton(chevron,
+            @"Manage", LCPillStyleNeutral);
+        [chevron setImage:[UIImage
+            systemImageNamed:@"chevron.right"
+            withConfiguration:[UIImageSymbolConfiguration
+                configurationWithPointSize:13
+                                    weight:
+                                        UIImageSymbolWeightSemibold]]
+                forState:UIControlStateNormal];
+        chevron.userInteractionEnabled = NO;
+        cell.accessoryView = chevron;
+        cell.accessoryType = UITableViewCellAccessoryNone;
+    }
+}
 - (CGFloat)tableView:(UITableView *)tableView
     heightForRowAtIndexPath:(NSIndexPath *)indexPath {
     if (UIContentSizeCategoryIsAccessibilityCategory(
