@@ -5834,7 +5834,10 @@ typedef struct {
     cell.actionButton.hidden = !hasAction && !current;
     cell.actionButton.enabled = hasAction;
     cell.actionButton.userInteractionEnabled = hasAction;
-    cell.actionButton.accessibilityElementsHidden = !hasAction;
+    cell.actionButton.accessibilityElementsHidden =
+        !hasAction && !current;
+    cell.actionButton.accessibilityLabel = current
+        ? LCLocalized(@"Installed") : nil;
     if (current) {
         LCUpdaterStyleRoundActionButtonWithSymbol(
             cell.actionButton, @"checkmark",
