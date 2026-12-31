@@ -224,10 +224,10 @@ static NSComparisonResult LCUpdaterCompareTargetCandidates(
     // shortest asset name (the plain release asset), then
     // lexical for determinism. An alias-current installed
     // variant still overrides this tie-break below.
-    NSString *an = ad.lastPathComponent ?: @"";
-    NSString *bn = bd.lastPathComponent ?: @"";
-    if (an.length != bn.length) {
-        return an.length < bn.length ? NSOrderedAscending
+    NSString *assetA = ad.lastPathComponent ?: @"";
+    NSString *assetB = bd.lastPathComponent ?: @"";
+    if (assetA.length != assetB.length) {
+        return assetA.length < assetB.length ? NSOrderedAscending
                                      : NSOrderedDescending;
     }
     return [ad compare:bd];
