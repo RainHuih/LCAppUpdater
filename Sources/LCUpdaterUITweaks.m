@@ -3793,7 +3793,7 @@ typedef NS_ENUM(NSInteger, LCTweakSectionKind) {
 }
 - (NSArray<LCUpdaterTweakItem *> *)disabledItems {
     NSMutableArray<LCUpdaterTweakItem *> *items = [NSMutableArray array];
-    for (LCUpdaterTweakItem *> *item in _visibleTweaks) {
+    for (LCUpdaterTweakItem *item in _visibleTweaks) {
         if (!item.isEnabled) { [items addObject:item]; }
     }
     return items;
