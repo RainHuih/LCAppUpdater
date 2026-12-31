@@ -386,7 +386,7 @@ void LCUpdaterTabCapsuleScrollViewDidScroll(
 
 
 /// Dynamic capsule colors. Baked CGColors / rendered
-/// segment images cannot follow appearance flips on their
+/// button images cannot follow appearance flips on their
 /// own, so the container reapplies them from
 /// traitCollectionDidChange.
 /// Hairline for the pre-iOS 26 material fallback only;
@@ -409,84 +409,6 @@ static UIColor *LCUpdaterTabCapsuleSelectedPillColor(void) {
             (void)traits;
             return LCUpdaterAccentFillColor();
         }];
-}
-/// Segmented-control track removal. backgroundColor clear
-/// does not remove the control's own track material (the
-/// gray fill inside the capsule on iOS 26, and the gray
-/// track below it); only background / divider images do.
-/// All segments get a clear image so the capsule glass
-/// (plus our pill view) is the only surface.
-static UIImage *LCUpdaterTabCapsuleClearImage(void) {
-    static UIImage *image;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        UIGraphicsImageRenderer *renderer =
-            [[UIGraphicsImageRenderer alloc]
-                initWithSize:CGSizeMake(1, 1)];
-        image = [renderer
-            imageWithActions:^(
-                UIGraphicsImageRendererContext *ctx) {
-                (void)ctx;
-            }];
-    });
-    return image;
-}
-static void LCUpdaterTabCapsuleApplySwitcherAppearance(
-    UISegmentedControl *switcher, UITraitCollection *traits) {
-    (void)traits;
-    UIImage *clear = LCUpdaterTabCapsuleClearImage();
-    // Every state clear, selected included: on iOS 26 the
-    // control ignores the selected background image and
-    // paints selectedSegmentTintColor as a square-cornered
-    // rectangle filling the segment (Hui screenshot
-    // 2026-12-26). The rounded pill is our own view behind
-    // the switcher (tabCapsulePillView), so the control
-    // itself must paint nothing.
-    const UIControlState bgStates[] = {
-        UIControlStateNormal, UIControlStateSelected,
-        UIControlStateHighlighted,
-        UIControlStateSelected | UIControlStateHighlighted,
-    };
-    for (NSUInteger i = 0; i < 4; i++) {
-        [switcher setBackgroundImage:clear
-                            forState:bgStates[i]
-                          barMetrics:UIBarMetricsDefault];
-    }
-    const UIControlState states[] = {
-        UIControlStateNormal, UIControlStateSelected,
-        UIControlStateHighlighted,
-        UIControlStateSelected | UIControlStateHighlighted,
-    };
-    for (NSUInteger left = 0; left < 4; left++) {
-        for (NSUInteger right = 0; right < 4; right++) {
-            [switcher setDividerImage:clear
-                  forLeftSegmentState:states[left]
-                    rightSegmentState:states[right]
-                           barMetrics:UIBarMetricsDefault];
-        }
-    }
-    // No tint: it is what painted the square rectangle.
-    switcher.selectedSegmentTintColor = nil;
-}
-/// Explicit segment widths so the pill view can be framed
-/// exactly: icon slots fixed, the selected icon+label
-/// segment takes the rest of the switcher width.
-static CGFloat LCUpdaterTabCapsuleSegmentWidth(
-    NSUInteger index, NSInteger selected, NSUInteger count,
-    CGFloat switcherWidth) {
-    (void)index;
-    (void)selected;
-    (void)count;
-    (void)switcherWidth;
-    // Prototype dock pitch: slot 44 + gap 4 = 48, slot
-    // inset 4 each side, capsule 196 at four. The old
-    // switcherWidth/count (188/4 = 47, no gap) pulled
-    // the end icons 1.5pt in from the prototype centers
-    // (27.5/168.5 vs 26/170), so the left blank read
-    // larger than the right -- icons right-shifted
-    // (Hui 2026-12-31). Switcher insets 2 each side so
-    // 48pt segments land slot centers on the prototype.
-    return 48;
 }
 /// Page symbol names in makePages order (Installed /
 /// Browse / Tweaks / Settings). The tabBarItem images are
@@ -694,7 +616,7 @@ CGFloat LCUpdaterTabCapsuleBatchBarBottomConstantInView(
 /// Capsule container with an expanded hit area: the
 /// visual height is 40, below the 44pt touch floor, so
 /// touches up to 4pt outside the bounds still land on the
-/// segmented control (clamped into it), keeping the tap
+/// button row (clamped into it), keeping the tap
 /// feel of the old 44-high capsule. The 12pt gap to the
 /// host tab bar absorbs the downward expansion.
 @interface LCUpdaterTabCapsuleView : UIView
@@ -784,7 +706,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
 /// page is a child with its view in the hierarchy; switching
 /// removes the old page entirely. A nested UITabBarController
 /// with a hidden bar (beta.10-12) kept stale page layers that
-/// ghosted on foreground return and segment switch.
+/// ghosted on foreground return and page switch.
 @implementation LCUpdaterPageContainerViewController {
     NSArray<UIViewController *> *_pages;
     NSUInteger _selectedIndex;
@@ -842,14 +764,14 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
     [self didChangeValueForKey:@"selectedIndex"];
     if (!self.isViewLoaded) { return; }
     // Instant swap, explicitly without animation: the tap
-    // arrives inside the segmented control's own selection
+    // arrives inside the capsule's selection
     // animation transaction, and implicit layer animations
     // on the incoming page read as a translucent crossfade
     // over the outgoing one (Hui video 2026-12-26). The
     // host tab bar switches instantly; match it.
     [UIView performWithoutAnimation:^{
         if (old) {
-            // Segment switch dismisses the keyboard: the
+            // Page switch dismisses the keyboard: the
             // outgoing page (Installed/Browse/Tweaks
             // search) must not keep first responder over
             // the incoming page. Presented sheets live
@@ -944,16 +866,24 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
     : UIViewController <UINavigationControllerDelegate,
                         LCUpdaterTabCapsuleScrollHandling>
 @property (nonatomic, strong, nullable) LCUpdaterPageContainerViewController *pluginTabs;
-@property (nonatomic, strong, nullable) UISegmentedControl *pageSwitcher;
-/// Floating capsule wrapping pageSwitcher above the host
+/// Self-drawn page buttons (Hui 2026-12-31): four
+/// 44pt slots, gap 4, inset 4, centers exact
+/// 26/74/122/170 in capsule coords. UISegmentedControl
+/// laid segments out at pitch 49 with private internal
+/// geometry no calibration could pin to the prototype,
+/// so the capsule owns its button frames outright.
+@property (nonatomic, strong, nullable)
+    NSArray<UIButton *> *tabCapsuleButtons;
+@property (nonatomic, assign) NSInteger tabCapsuleSelectedIndex;
+/// Floating capsule wrapping the buttons above the host
 /// tab bar; bottom offset is driven from
 /// viewDidLayoutSubviews off the measured bar overlap.
 @property (nonatomic, strong, nullable) UIView *tabCapsuleView;
-/// Rounded selected pill behind the switcher; the control's
-/// own selected painting is square-cornered on iOS 26.
+/// Rounded selected pill behind the buttons, 40x36
+/// centered in the selected 44 slot.
 @property (nonatomic, strong, nullable) UIView *tabCapsulePillView;
 @property (nonatomic, assign) NSInteger tabCapsulePillIndex;
-/// Per-segment badge counts in makePages order (Installed
+/// Per-button badge counts in makePages order (Installed
 /// app updates / Browse none / Tweaks managed updates /
 /// Settings self-update), pushed by the manager on its
 /// existing badge cadence; no extra polling.
@@ -961,26 +891,19 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
     NSArray<NSNumber *> *tabCapsuleBadgeCounts;
 @property (nonatomic, strong, nullable)
     NSArray<UILabel *> *tabCapsuleBadgeLabels;
-/// Rendered segment images keyed index|selected|style|title
+/// Rendered button images keyed index|selected|style|title
 /// so a switch re-renders nothing already seen.
 @property (nonatomic, strong, nullable)
     NSMutableDictionary<NSString *, UIImage *>
         *tabCapsuleImageCache;
-/// Signature of the last applied segment content, so
-/// badge-driven syncs do not re-render segment images.
+/// Signature of the last applied button content, so
+/// badge-driven syncs do not re-render button images.
 @property (nonatomic, copy, nullable)
     NSString *tabCapsuleContentSignature;
-/// Signature of the last CapsuleCal report logged, so the
-/// calibration diagnostic logs unconditionally (early
-/// returns and no-change passes included) without
-/// spamming the log on every sync/layout pass: only a
-/// changed report is written.
-@property (nonatomic, copy, nullable)
-    NSString *tabCapsuleCalSignature;
 @property (nonatomic, assign) CGSize tabCapsuleShadowSize;
 @property (nonatomic, strong, nullable)
     NSLayoutConstraint *tabCapsuleBottomConstraint;
-/// Segment titles / fallback icons for the capsule;
+/// Button titles / fallback icons for the capsule;
 /// accessibility labels keep the titles.
 @property (nonatomic, copy, nullable)
     NSArray<NSString *> *tabCapsuleTitles;
@@ -1010,7 +933,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
 /// detail or batch transitions.
 @property (nonatomic, assign) double tabCapsuleScrollAccumulation;
 /// Selected page index last synced, so badge-driven
-/// syncPageSwitcher calls do not reset scroll state;
+/// syncTabCapsuleSelection calls do not reset scroll state;
 /// only a real page switch does.
 @property (nonatomic, assign) NSInteger tabCapsuleSyncedIndex;
 /// Last forwarding scroll view + its contentOffset.y, in
@@ -1046,12 +969,11 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
 /// DidBecomeActive both fire on one return from
 /// background; the second is a duplicate whole-tree pass.
 @property (nonatomic, assign) NSTimeInterval lastForceRedrawAt;
-- (void)syncPageSwitcher;
+- (void)syncTabCapsuleSelection;
 - (void)observePluginTabs;
 - (void)updateTabCapsuleVisibilityAnimated:(BOOL)animated;
-- (void)applyTabCapsuleSegmentContent;
+- (void)applyTabCapsuleButtonContent;
 - (void)layoutTabCapsuleBadgesAnimated:(BOOL)animated;
-- (void)calibrateTabCapsuleIconCenters;
 - (void)resetTabCapsuleScrollState;
 @end
 
@@ -1265,32 +1187,27 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
                          cornerRadius:CGRectGetHeight(
                              _tabCapsuleView.bounds) / 2];
         _tabCapsuleView.layer.shadowPath = path.CGPath;
-        // Pill geometry depends on the laid-out switcher
-        // width (narrow-screen clamp). Only on size change:
-        // layout passes during a page switch must not snap
-        // the pill mid-slide. Segment widths re-apply from
-        // the same actual width so pill/segment/badge
-        // stay in one caliber after rotation/clamp.
-        [self applyTabCapsuleSegmentWidths];
+        // Pill/badge geometry is fixed prototype coords;
+        // only on size change so layout passes during a
+        // page switch do not snap the pill mid-slide.
         [self layoutTabCapsulePillAnimated:NO];
         [self layoutTabCapsuleBadgesAnimated:NO];
-        [self calibrateTabCapsuleIconCenters];
     }
 }
 - (void)traitCollectionDidChange:
     (UITraitCollection *)previousTraitCollection {
     [super traitCollectionDidChange:previousTraitCollection];
-    // Border is a CGColor snapshot and segment icons carry
+    // Border is a CGColor snapshot and button icons carry
     // baked tints; refresh both when the appearance flips.
     // The pill view's dynamic background color follows on
-    // its own, and the switcher paints nothing.
+    // its own.
     if (_tabCapsuleView && previousTraitCollection &&
         [self.traitCollection
             hasDifferentColorAppearanceComparedToTraitCollection:
                 previousTraitCollection]) {
         _tabCapsuleView.layer.borderColor =
             LCUpdaterTabCapsuleBorderColor().CGColor;
-        [self applyTabCapsuleSegmentContent];
+        [self applyTabCapsuleButtonContent];
     }
 }
 - (void)viewWillAppear:(BOOL)animated {
@@ -1304,7 +1221,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
     // Re-entry lands with the capsule shown, whatever the
     // scroll state was when the overlay was left.
     [self resetTabCapsuleScrollState];
-    [self syncPageSwitcher];
+    [self syncTabCapsuleSelection];
     // The visible container owns scroll-hide input; a
     // sibling container (dock vs overlay) may have
     // registered while this one was away. Same for the
@@ -1351,7 +1268,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
 /// down. Depth reads the selected page only: a background
 /// page pushing programmatically must not hide the
 /// capsule over the page being read; switching to that
-/// page re-evaluates via syncPageSwitcher. Entering or
+/// page re-evaluates via syncTabCapsuleSelection. Entering or
 /// leaving a forced hide (detail / batch) resets the
 /// scroll state, so returning always shows the capsule.
 /// The content inset never changes with visibility, so
@@ -1579,46 +1496,26 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
     LCUpdaterSetTabCapsuleScrollHidden(_tabCapsuleScrollHidden);
     [self updateTabCapsuleVisibilityAnimated:YES];
 }
-/// Apply segment content: content-sized segments, the
-/// selected one icon+label composite in accent, the rest
-/// icon-only in label color. The capsule never resizes, so
-/// this only runs on selection / language / appearance
-/// change, never per scroll frame.
-/// Frame the pill over the selected segment. Widths are
-/// explicit (see LCUpdaterTabCapsuleSegmentWidth), so the
-/// frame is exact at every position; the pill insets 2pt
-/// inside its segment, radius half its height.
+/// Apply button content: selected icon accent, the rest
+/// secondary. The capsule never resizes, so this only
+/// runs on selection / language / appearance change,
+/// never per scroll frame.
+/// Frame the pill over the selected slot: slot 44 at
+/// inset 4, pitch 48 (centers 26/74/122/170), pill
+/// 40x36 centered in the slot, inset 6 from the capsule
+/// edge at both ends, symmetric.
 - (void)layoutTabCapsulePillAnimated:(BOOL)animated {
-    if (!_tabCapsulePillView || !_pageSwitcher) {
+    if (!_tabCapsulePillView || !_tabCapsuleButtons.count) {
         return;
     }
-    NSUInteger count =
-        (NSUInteger)MAX(_pageSwitcher.numberOfSegments, 0);
-    NSInteger selected = _pageSwitcher.selectedSegmentIndex;
-    if (count == 0 || selected < 0 ||
-        selected >= (NSInteger)count) {
+    NSInteger selected = _tabCapsuleSelectedIndex;
+    if (selected < 0 ||
+        selected >= (NSInteger)_tabCapsuleButtons.count) {
         _tabCapsulePillView.hidden = YES;
         return;
     }
-    CGFloat switcherWidth =
-        CGRectGetWidth(_pageSwitcher.bounds);
-    if (switcherWidth < 1) {
-        switcherWidth =
-            (CGFloat)LCUpdaterTabCapsuleWidth(count) - 4;
-    }
-    // Slot left in material coords: inset 4, pitch 48.
-    CGFloat x = 4;
-    for (NSUInteger i = 0; i < (NSUInteger)selected; i++) {
-        x += LCUpdaterTabCapsuleSegmentWidth(
-            i, selected, count, switcherWidth);
-    }
-    // Selected pill 40x36 centered in its 44 slot
-    // (44 read as a wide ellipse on device,
-    // Hui 2026-12-31): pill inset 6 from the capsule
-    // edge at both ends, symmetric.
-    CGFloat pillWidth = 40;
     CGRect frame = CGRectMake(
-        x + (44 - pillWidth) / 2, 4, pillWidth,
+        4 + 48 * (CGFloat)selected + 2, 4, 40,
         (CGFloat)LCUpdaterTabCapsuleHeight - 8);
     _tabCapsulePillView.hidden = NO;
     BOOL indexChanged = _tabCapsulePillIndex != selected;
@@ -1641,28 +1538,17 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
         _tabCapsulePillView.frame = frame;
     }
 }
-/// Frame per-segment red badges at the icon's top-right,
+/// Frame per-button red badges at the icon's top-right,
 /// like the host tab bar. Overlay labels (not baked into
-/// segment images) so counts update without re-rendering
-/// and the pill slide carries them via the same spring.
+/// button images) so counts update without re-rendering.
 - (void)layoutTabCapsuleBadgesAnimated:(BOOL)animated {
-    if (!_pageSwitcher || !_tabCapsuleBadgeLabels.count) {
+    if (!_tabCapsuleButtons.count ||
+        !_tabCapsuleBadgeLabels.count) {
         return;
     }
-    NSUInteger count =
-        (NSUInteger)MAX(_pageSwitcher.numberOfSegments, 0);
-    NSInteger selected = _pageSwitcher.selectedSegmentIndex;
-    CGFloat switcherWidth =
-        CGRectGetWidth(_pageSwitcher.bounds);
-    if (switcherWidth < 1) {
-        switcherWidth =
-            (CGFloat)LCUpdaterTabCapsuleWidth(count) - 4;
-    }
-    CGFloat x = 4;
+    NSUInteger count = _tabCapsuleButtons.count;
     for (NSUInteger i = 0; i < count &&
          i < _tabCapsuleBadgeLabels.count; i++) {
-        CGFloat width = LCUpdaterTabCapsuleSegmentWidth(
-            i, selected, count, switcherWidth);
         UILabel *badge = _tabCapsuleBadgeLabels[i];
         NSUInteger n = i < _tabCapsuleBadgeCounts.count
             ? _tabCapsuleBadgeCounts[i].unsignedIntegerValue
@@ -1686,13 +1572,12 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
                     badge.font}].width + 8, 16);
             CGFloat bh = 16;
             // Pure-icon capsule: icon at slot center
-            // (slot 44 at inset 4, pitch 48). Prototype
-            // badge inside the span (top 4, right 8);
-            // clamp in material coords (switcher inset
-            // 2 each side) so the corner radius never
-            // clips it.
-            CGFloat iconCenterX = x + 22;
-            CGFloat materialWidth = switcherWidth + 4;
+            // 26 + 48i. Prototype badge inside the span
+            // (top 4, right 8); clamp in capsule coords
+            // so the corner radius never clips it.
+            CGFloat iconCenterX = 26 + 48 * (CGFloat)i;
+            CGFloat materialWidth =
+                (CGFloat)LCUpdaterTabCapsuleWidth(count);
             CGFloat bx = MIN(iconCenterX + 4,
                 materialWidth - bw - 4);
             CGRect frame = CGRectMake(
@@ -1717,271 +1602,16 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
                 badge.frame = frame;
             }
         }
-        x += width;
     }
 }
-/// Segment widths from the switcher's ACTUAL laid-out
-/// width (pill/badge geometry uses the same), falling
-/// back to the nominal capsule width before first
-/// layout. Applying nominal widths while the capsule
-/// is clamped narrow (leading/trailing >= 16) made the
-/// control compress segments proportionally while the
-/// pill framed nominal-width slots — pill and segment
-/// drifted apart. Guarded writes: safe from layout.
-- (void)applyTabCapsuleSegmentWidths {
-    if (!_pageSwitcher) {
+- (void)applyTabCapsuleButtonContent {
+    if (!_tabCapsuleButtons.count) {
         return;
     }
-    NSUInteger count =
-        (NSUInteger)MAX(_pageSwitcher.numberOfSegments, 0);
-    if (count == 0) {
-        return;
-    }
-    CGFloat switcherWidth =
-        CGRectGetWidth(_pageSwitcher.bounds);
-    if (switcherWidth < 1) {
-        switcherWidth =
-            (CGFloat)LCUpdaterTabCapsuleWidth(count) - 4;
-    }
-    NSInteger selected = _pageSwitcher.selectedSegmentIndex;
-    _pageSwitcher.apportionsSegmentWidthsByContent = NO;
-    for (NSUInteger i = 0; i < count; i++) {
-        CGFloat width = LCUpdaterTabCapsuleSegmentWidth(
-            i, selected, count, switcherWidth);
-        if (fabs([_pageSwitcher widthForSegmentAtIndex:(NSInteger)i] -
-                 width) > 0.5) {
-            [_pageSwitcher setWidth:width
-                forSegmentAtIndex:(NSInteger)i];
-        }
-    }
-}
-/// Runtime icon-center calibration. Constants say segment
-/// centers land on the prototype (26 + 48i in capsule
-/// coords), but on device the icons sat 1-2pt right
-/// (Hui 2026-12-31) -- UISegmentedControl's internal
-/// layout (segment frames / image placement inside the
-/// segment) is not the nominal geometry. Measure the
-/// actual icon image frames in capsule coords and pull
-/// each segment's content back onto the prototype center
-/// with contentPositionAdjustment. Guarded: only writes
-/// on a real delta, capped, so layout passes cannot
-/// oscillate. Falls back to the measured -1.5 group
-/// shift if the private segment hierarchy is not
-/// recognizable. Every pass logs a CapsuleCal report --
-/// early returns and no-change passes included, since a
-/// silent pass is indistinguishable from calibration
-/// never running (Hui log 2026-12-31: no CapsuleCal line
-/// at all) -- deduped by report signature so repeated
-/// sync/layout passes with identical frames stay quiet.
-- (void)logTabCapsuleCalReport:(NSString *)report {
-    if ([report isEqualToString:_tabCapsuleCalSignature]) {
-        return;
-    }
-    _tabCapsuleCalSignature = report;
-    LCLogInfo(@"%@", report);
-}
-- (void)calibrateTabCapsuleIconCenters {
-    if (!_pageSwitcher || !_tabCapsuleView ||
-        CGRectGetWidth(_tabCapsuleView.bounds) < 1) {
-        [self logTabCapsuleCalReport:[NSString
-            stringWithFormat:
-                @"CapsuleCal early-return reason=%@ "
-                @"capsule=%@ switcher=%@ changed=0",
-                !_pageSwitcher ? @"no-switcher"
-                : !_tabCapsuleView ? @"no-capsule"
-                                   : @"capsule-width<1",
-                _tabCapsuleView
-                    ? NSStringFromCGRect(
-                          _tabCapsuleView.frame)
-                    : @"nil",
-                _pageSwitcher
-                    ? NSStringFromCGRect(
-                          _pageSwitcher.frame)
-                    : @"nil"]];
-        return;
-    }
-    NSUInteger count =
-        (NSUInteger)MAX(_pageSwitcher.numberOfSegments, 0);
-    if (count == 0) {
-        [self logTabCapsuleCalReport:[NSString
-            stringWithFormat:
-                @"CapsuleCal early-return reason=no-segments "
-                @"capsule=%@ switcher=%@ changed=0",
-                NSStringFromCGRect(_tabCapsuleView.frame),
-                NSStringFromCGRect(_pageSwitcher.frame)]];
-        return;
-    }
-    [_pageSwitcher layoutIfNeeded];
-    NSMutableArray<UIView *> *segments =
-        [NSMutableArray array];
-    for (UIView *sub in _pageSwitcher.subviews) {
-        CGRect f = sub.frame;
-        if (!sub.hidden && CGRectGetHeight(f) >= 20 &&
-            CGRectGetWidth(f) >= 20 &&
-            CGRectGetWidth(f) <= 80) {
-            [segments addObject:sub];
-        }
-    }
-    [segments sortUsingComparator:
-        ^NSComparisonResult(UIView *a, UIView *b) {
-            CGFloat ax = CGRectGetMinX(a.frame);
-            CGFloat bx = CGRectGetMinX(b.frame);
-            return ax < bx ? NSOrderedAscending
-                   : ax > bx ? NSOrderedDescending
-                             : NSOrderedSame;
-        }];
-    BOOL recognized = segments.count == count;
-    NSMutableString *report = [NSMutableString stringWithFormat:
-        @"CapsuleCal capsule=%@ switcher=%@ switcherTx=%.2f "
-        @"recognized=%d segments=%lu",
-        NSStringFromCGRect(_tabCapsuleView.frame),
-        NSStringFromCGRect(_pageSwitcher.frame),
-        _pageSwitcher.transform.tx, recognized,
-        (unsigned long)segments.count];
-    BOOL changed = NO;
-    CGFloat deltaSum = 0;
-    for (NSUInteger i = 0; i < count; i++) {
-        CGFloat desired = 26 + 48 * (CGFloat)i;
-        CGFloat delta = 1.5; // measured group shift fallback
-        if (recognized) {
-            UIView *segment = segments[i];
-            // The first UIImageView found can be the
-            // zero-width separator (Hui log 2026-12-31:
-            // iconFrame={{48,0},{0,36}} in all four
-            // segments, fake centers 50/99/148/197).
-            // Only a real icon counts: positive size and
-            // its frame inside the segment.
-            UIImageView *icon = nil;
-            NSMutableArray<UIView *> *stack =
-                [NSMutableArray arrayWithObject:segment];
-            while (stack.count) {
-                UIView *v = stack.lastObject;
-                [stack removeLastObject];
-                if (v != segment &&
-                    [v isKindOfClass:[UIImageView class]] &&
-                    ((UIImageView *)v).image &&
-                    CGRectGetWidth(v.frame) > 0 &&
-                    CGRectGetWidth(v.frame) < 40 &&
-                    CGRectGetHeight(v.frame) > 0 &&
-                    v.superview) {
-                    CGRect inSegment = [segment
-                        convertRect:v.frame
-                           fromView:v.superview];
-                    CGRect segBox = CGRectMake(
-                        0, 0,
-                        CGRectGetWidth(segment.frame),
-                        CGRectGetHeight(segment.frame));
-                    if (CGRectContainsRect(
-                            CGRectInset(segBox, -1, -1),
-                            inSegment)) {
-                        icon = (UIImageView *)v;
-                        break;
-                    }
-                }
-                [stack addObjectsFromArray:v.subviews];
-            }
-            // Convert via superview + frame/center, never
-            // bounds: the private segment/icon views carry
-            // a non-zero bounds origin, so convertRect:
-            // bounds double-counted it (Hui log 2026-12-31:
-            // seg x=2/51/100/149 correct, but centers
-            // 50/99/148/197, delta 24-27 > cap, no
-            // calibration ever applied).
-            CGRect segInCapsule = [_tabCapsuleView
-                convertRect:segment.frame
-                   fromView:segment.superview];
-            // Calibration baseline is the segment
-            // midpoint: on device segments sit at
-            // x=2/51/100/149 w48 (pitch 49, not 48), so
-            // midpoints 26/75/124/173 vs prototype
-            // 26/74/122/170. A validated icon center
-            // refines it; an unvalidated one must not.
-            CGFloat segMid = CGRectGetMidX(segInCapsule);
-            CGFloat center = segMid;
-            if (icon && icon.superview) {
-                center = [_tabCapsuleView
-                    convertPoint:icon.center
-                        fromView:icon.superview].x;
-            }
-            delta = center - desired;
-            [report appendFormat:
-                @" [%lu seg=%@ segMid=%.2f center=%.2f "
-                @"desired=%.0f delta=%.2f icon=%d "
-                @"iconFrame=%@ iconBounds=%@]",
-                (unsigned long)i,
-                NSStringFromCGRect(segInCapsule), segMid,
-                center, desired, delta, icon != nil,
-                icon ? NSStringFromCGRect(icon.frame)
-                     : @"nil",
-                icon ? NSStringFromCGRect(icon.bounds)
-                     : @"nil"];
-        } else {
-            [report appendFormat:
-                @" [%lu center=unknown desired=%.0f "
-                @"delta=%.2f-fallback]",
-                (unsigned long)i, desired, delta];
-        }
-        // contentPositionAdjustment left the public
-        // UISegmentedControl interface in the current
-        // SDK (CI 1242); call it dynamically where the
-        // runtime still has it, else shift the whole
-        // switcher by the average delta (transform on
-        // the switcher only -- pill/badges are capsule
-        // siblings and stay on prototype coords).
-        SEL getSel = NSSelectorFromString(
-            @"contentPositionAdjustmentForSegmentAtIndex:"
-            @"barMetrics:");
-        SEL setSel = NSSelectorFromString(
-            @"setContentPositionAdjustment:"
-            @"forSegmentAtIndex:barMetrics:");
-        if ([_pageSwitcher respondsToSelector:getSel] &&
-            [_pageSwitcher respondsToSelector:setSel]) {
-            UIOffset cur = ((UIOffset (*)(id, SEL, NSInteger,
-                                          UIBarMetrics))
-                                objc_msgSend)(
-                _pageSwitcher, getSel, (NSInteger)i,
-                UIBarMetricsDefault);
-            // Unrecognized hierarchy: apply the measured
-            // fallback once, never accumulate per sync.
-            if (!recognized &&
-                fabs(cur.horizontal) > 0.25) {
-                delta = 0;
-            }
-            if (fabs(delta) > 0.25 && fabs(delta) < 6) {
-                ((void (*)(id, SEL, UIOffset, NSInteger,
-                           UIBarMetrics))objc_msgSend)(
-                    _pageSwitcher, setSel,
-                    UIOffsetMake(cur.horizontal - delta, 0),
-                    (NSInteger)i, UIBarMetricsDefault);
-                changed = YES;
-            }
-        } else {
-            deltaSum += delta;
-            if (i == count - 1) {
-                CGFloat avg = deltaSum / (CGFloat)count;
-                CGFloat tx =
-                    _pageSwitcher.transform.tx;
-                if (fabs(avg) > 0.25 && fabs(avg) < 6 &&
-                    (recognized || fabs(tx) < 0.25)) {
-                    _pageSwitcher.transform =
-                        CGAffineTransformMakeTranslation(
-                            tx - avg, 0);
-                    changed = YES;
-                }
-            }
-        }
-    }
-    [report appendFormat:@" changed=%d", changed];
-    [self logTabCapsuleCalReport:report];
-}
-- (void)applyTabCapsuleSegmentContent {
-    if (!_pageSwitcher) {
-        return;
-    }
-    NSInteger selected = _pageSwitcher.selectedSegmentIndex;
+    NSInteger selected = _tabCapsuleSelectedIndex;
     // Badge syncs call this every few seconds; re-rendering
     // the icon/composite images and resetting them forced a
-    // segmented relayout each time (periodic hitch). Only
+    // button relayout each time (periodic hitch). Only
     // real changes (selection, titles, appearance) apply.
     NSString *signature = [NSString stringWithFormat:
         @"%ld|%ld|%@|%@", (long)selected,
@@ -1993,19 +1623,13 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
         return;
     }
     _tabCapsuleContentSignature = signature;
-    // Selection change: segment widths, images, pill and
-    // badges move in ONE spring. Applying widths/images
-    // instantly while the pill sprang behind them left the
-    // label at its destination with the pill (and the
-    // control's own image crossfade) trailing — two labels
-    // read as superimposed mid-switch (Hui video
-    // 2026-12-26). Badge/title-only syncs stay instant.
+    // Selection change: images, pill and badges move in
+    // ONE spring. Badge/title-only syncs stay instant.
     BOOL selectionChanged = _tabCapsulePillIndex >= 0 &&
         _tabCapsulePillIndex != selected;
     void (^apply)(void) = ^{
-    [self applyTabCapsuleSegmentWidths];
     for (NSInteger i = 0;
-         i < (NSInteger)self->_pageSwitcher.numberOfSegments; i++) {
+         i < (NSInteger)self->_tabCapsuleButtons.count; i++) {
         NSUInteger index = (NSUInteger)i;
         NSString *title = index < self->_tabCapsuleTitles.count
             ? self->_tabCapsuleTitles[index] : @"";
@@ -2022,7 +1646,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
             title];
         UIImage *image = self->_tabCapsuleImageCache[cacheKey];
         if (!image) {
-            // v3 pure-icon segments; title rides the
+            // v3 pure-icon buttons; title rides the
             // accessibility label only.
             image = LCUpdaterTabCapsuleIconImage(
                 index, i == selected, fallback,
@@ -2031,25 +1655,33 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
                 self->_tabCapsuleImageCache[cacheKey] = image;
             }
         }
+        UIButton *button = self->_tabCapsuleButtons[index];
+        NSUInteger badgeN =
+            index < self->_tabCapsuleBadgeCounts.count
+                ? self->_tabCapsuleBadgeCounts[index]
+                      .unsignedIntegerValue
+                : 0;
+        button.accessibilityLabel = badgeN > 0
+            ? [NSString stringWithFormat:@"%@, %lu",
+                  title, (unsigned long)badgeN]
+            : title;
+        button.accessibilityTraits =
+            UIAccessibilityTraitButton |
+            (i == selected ? UIAccessibilityTraitSelected : 0);
         if (image) {
-            NSUInteger badgeN =
-                index < self->_tabCapsuleBadgeCounts.count
-                    ? self->_tabCapsuleBadgeCounts[index]
-                          .unsignedIntegerValue
-                    : 0;
-            image.accessibilityLabel = badgeN > 0
-                ? [NSString stringWithFormat:@"%@, %lu",
-                      title, (unsigned long)badgeN]
-                : title;
-            [self->_pageSwitcher setImage:image forSegmentAtIndex:i];
+            [button setImage:image
+                    forState:UIControlStateNormal];
+            [button setTitle:nil
+                    forState:UIControlStateNormal];
         } else {
-            [self->_pageSwitcher setTitle:title forSegmentAtIndex:i];
+            [button setImage:nil
+                    forState:UIControlStateNormal];
+            [button setTitle:title
+                    forState:UIControlStateNormal];
         }
     }
     [self layoutTabCapsulePillAnimated:NO];
     [self layoutTabCapsuleBadgesAnimated:NO];
-    [self->_pageSwitcher layoutIfNeeded];
-    [self calibrateTabCapsuleIconCenters];
     };
     if (selectionChanged &&
         !UIAccessibilityIsReduceMotionEnabled()) {
@@ -2085,14 +1717,13 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
         [self updateTabCapsuleVisibilityAnimated:YES];
     }
 }
-- (void)syncPageSwitcher {
-    if (!_pageSwitcher || !_pluginTabs) {
+- (void)syncTabCapsuleSelection {
+    if (!_tabCapsuleButtons.count || !_pluginTabs) {
         return;
     }
     NSUInteger index = _pluginTabs.selectedIndex;
-    if (index < (NSUInteger)_pageSwitcher.numberOfSegments &&
-        _pageSwitcher.selectedSegmentIndex != (NSInteger)index) {
-        _pageSwitcher.selectedSegmentIndex = (NSInteger)index;
+    if (index < _tabCapsuleButtons.count) {
+        _tabCapsuleSelectedIndex = (NSInteger)index;
     }
     // A real page switch shows the capsule. Badge-driven
     // syncs (same index) leave scroll state alone so the
@@ -2103,21 +1734,21 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
     if (pageSwitched) {
         [self resetTabCapsuleScrollState];
     }
-    // Segment titles stay plain: a count in the title
+    // Button titles stay plain: a count in the title
     // ("Installed (1)") reads oddly and truncates at narrow
     // widths. The total already badges the host tab (native
     // Update tab / Sources tab in overlay); per-page counts
     // stay on the tabBarItems for the modal manager.
     NSArray<UIViewController *> *pages = _pluginTabs.viewControllers;
     for (NSUInteger i = 0; i < pages.count &&
-         i < (NSUInteger)_pageSwitcher.numberOfSegments; i++) {
+         i < _tabCapsuleButtons.count; i++) {
         UIViewController *page = pages[i];
         if ([page isKindOfClass:[UINavigationController class]]) {
             page = [(UINavigationController *)page viewControllers].firstObject ?: page;
         }
         NSString *title = page.tabBarItem.title ?: @"";
         // Keep the stored titles current (language switch);
-        // segment content reapplies below.
+        // button content reapplies below.
         if (i < _tabCapsuleTitles.count &&
             ![_tabCapsuleTitles[i] isEqualToString:title]) {
             NSMutableArray<NSString *> *titles =
@@ -2133,26 +1764,21 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
     // the incoming page's stack depth applies instantly too
     // (no fade floating over a pushed detail page).
     [self updateTabCapsuleVisibilityAnimated:NO];
-    // Page switch only moves the selection: the capsule
-    // keeps its size and the selected segment gains the
-    // icon+label composite.
-    [self applyTabCapsuleSegmentContent];
+    [self applyTabCapsuleButtonContent];
 }
-- (void)pageSwitcherChanged:(UISegmentedControl *)sender {
+- (void)tabCapsuleButtonTapped:(UIButton *)sender {
     LCUpdaterHitchBreadcrumb = [NSString stringWithFormat:
-        @"tab switch to %ld",
-        (long)sender.selectedSegmentIndex];
-    if (!_pluginTabs ||
-        sender.selectedSegmentIndex < 0 ||
-        (NSUInteger)sender.selectedSegmentIndex >=
+        @"tab switch to %ld", (long)sender.tag];
+    if (!_pluginTabs || sender.tag < 0 ||
+        (NSUInteger)sender.tag >=
             _pluginTabs.viewControllers.count) {
         return;
     }
     // Preserve each page's navigation stack across switches.
     // The page container removes the old page's view outright,
     // so nothing stale can ghost over the incoming page.
-    _pluginTabs.selectedIndex = (NSUInteger)sender.selectedSegmentIndex;
-    [self syncPageSwitcher];
+    _pluginTabs.selectedIndex = (NSUInteger)sender.tag;
+    [self syncTabCapsuleSelection];
 }
 static void *LCUpdaterPluginTabsKVOContext =
     &LCUpdaterPluginTabsKVOContext;
@@ -2170,7 +1796,7 @@ static void *LCUpdaterPluginTabsKVOContext =
                         change:(NSDictionary *)change
                        context:(void *)context {
     if (context == LCUpdaterPluginTabsKVOContext) {
-        [self syncPageSwitcher];
+        [self syncTabCapsuleSelection];
     } else {
         [super observeValueForKeyPath:keyPath ofObject:object
                                change:change context:context];
@@ -3870,7 +3496,7 @@ static void *LCUpdaterPluginTabsKVOContext =
         container.tabCapsuleView);
     [container.tabCapsuleView removeFromSuperview];
     LCUpdaterClearCapsuleTop(container, @"language-rebuild");
-    container.pageSwitcher = nil;
+    container.tabCapsuleButtons = nil;
     container.tabCapsuleView = nil;
     container.tabCapsulePillView = nil;
     container.tabCapsuleBadgeLabels = nil;
@@ -4200,14 +3826,14 @@ static void *LCUpdaterPluginTabsKVOContext =
         return;
     }
     if (_hasEnteredPluginOnce) {
-        [_nativeTabContainer syncPageSwitcher];
+        [_nativeTabContainer syncTabCapsuleSelection];
         return;
     }
     _hasEnteredPluginOnce = YES;
     _nativeTabContainer.initialInternalIndex = 0;
     if (_nativeTabContainer.pluginTabs) {
         _nativeTabContainer.pluginTabs.selectedIndex = 0;
-        [_nativeTabContainer syncPageSwitcher];
+        [_nativeTabContainer syncTabCapsuleSelection];
     }
 }
 
@@ -4235,7 +3861,7 @@ static void *LCUpdaterPluginTabsKVOContext =
     // Native mode: plain page container, no inner tab bar
     // controller at all (beta.13; nested hidden-bar tab
     // controller ghosted stale pages). Four pages switch via
-    // a segmented control floating in a capsule above the
+    // self-drawn buttons floating in a capsule above the
     // host tab bar (thumb reach; the top switcher was out of
     // reach and read as a second navigation layer). Content
     // pins to the container edges; the bottom additional
@@ -4258,57 +3884,51 @@ static void *LCUpdaterPluginTabsKVOContext =
         }
         NSString *title = root.tabBarItem.title ?: @"";
         [titles addObject:title];
-        // Capsule segments show these icons (selected adds
-        // its label); the image carries the title as its
-        // accessibility label so VoiceOver reads the page
-        // name either way.
+        // Capsule buttons show these icons; the title
+        // rides the button's accessibility label.
         UIImage *image = root.tabBarItem.image
             ?: [UIImage systemImageNamed:@"circle"];
         image.accessibilityLabel = title;
         [images addObject:image];
     }
-    UISegmentedControl *switcher =
-        [[UISegmentedControl alloc] initWithItems:titles];
-    switcher.translatesAutoresizingMaskIntoConstraints = NO;
-    // No track of its own: the capsule glass is the only
-    // surface. backgroundColor clear alone left the
-    // control's gray track material inside the glass (a
-    // double surface next to the host tab bar's clear
-    // glass), so the track and dividers are cleared with
-    // background images and the selected segment carries
-    // the host bar's gray-blue pill. Title attributes only
-    // cover the no-icon fallback; segments carry images.
-    switcher.backgroundColor = [UIColor clearColor];
-    // Clip the control's own iOS 26 glass/selection mask
-    // to the symmetric pill band (h36, r18);
-    // unclipped it painted past the pill on one side.
-    switcher.clipsToBounds = YES;
-    switcher.layer.cornerRadius = 18;
-    switcher.layer.cornerCurve = kCACornerCurveContinuous;
-    // Explicit widths (applyTabCapsuleSegmentContent) so
-    // the pill view frames exactly over the selected
-    // segment.
-    switcher.apportionsSegmentWidthsByContent = NO;
-    LCUpdaterTabCapsuleApplySwitcherAppearance(
-        switcher, container.traitCollection);
-    [switcher setTitleTextAttributes:@{
-        NSFontAttributeName :
+    // Self-drawn buttons in a plain row view (the row is
+    // the capsule's hit target so the 4pt expanded touch
+    // area clamps into it). Frames are exact prototype
+    // coords: slot 44x44 at inset 4, pitch 48, centers
+    // 26/74/122/170. No system control layout in between.
+    UIView *buttonRow = [[UIView alloc] init];
+    buttonRow.translatesAutoresizingMaskIntoConstraints = NO;
+    buttonRow.backgroundColor = [UIColor clearColor];
+    buttonRow.layer.shadowOpacity = 0;
+    NSMutableArray<UIButton *> *buttons =
+        [NSMutableArray array];
+    for (NSUInteger i = 0; i < titles.count; i++) {
+        UIButton *button =
+            [UIButton buttonWithType:UIButtonTypeCustom];
+        button.frame = CGRectMake(4 + 48 * (CGFloat)i, 0,
+                                  44,
+                                  (CGFloat)
+                                      LCUpdaterTabCapsuleHeight);
+        button.tag = (NSInteger)i;
+        button.backgroundColor = [UIColor clearColor];
+        button.layer.shadowOpacity = 0;
+        button.titleLabel.font =
             [UIFont systemFontOfSize:13
-                              weight:UIFontWeightMedium],
-        NSForegroundColorAttributeName :
-            LCUpdaterInkColor(),
-    } forState:UIControlStateNormal];
-    [switcher setTitleTextAttributes:@{
-        NSFontAttributeName :
-            [UIFont systemFontOfSize:13
-                              weight:UIFontWeightSemibold],
-        NSForegroundColorAttributeName :
-            LCUpdaterAccentColor(),
-    } forState:UIControlStateSelected];
-    [switcher addTarget:container
-                 action:@selector(pageSwitcherChanged:)
-       forControlEvents:UIControlEventValueChanged];
-    container.pageSwitcher = switcher;
+                              weight:UIFontWeightMedium];
+        [button setTitleColor:LCUpdaterInkColor()
+                     forState:UIControlStateNormal];
+        button.accessibilityLabel = titles[i];
+        button.accessibilityTraits =
+            UIAccessibilityTraitButton;
+        [button addTarget:container
+                   action:@selector(tabCapsuleButtonTapped:)
+         forControlEvents:UIControlEventTouchUpInside];
+        [buttonRow addSubview:button];
+        [buttons addObject:button];
+    }
+    container.tabCapsuleButtons = buttons;
+    container.tabCapsuleSelectedIndex =
+        (NSInteger)tabs.selectedIndex;
     container.tabCapsuleTitles = titles;
     container.tabCapsuleImages = images;
     // Capsule: outer view carries the shadow only; one
@@ -4317,15 +3937,14 @@ static void *LCUpdaterPluginTabsKVOContext =
     // the CI SDK predates UIGlassEffect), chrome material
     // with a subtle hairline below that. Frosted tint, no
     // opaque base: a single glass surface like the host
-    // tab bar's, switcher insets 2 sides / 4 top-bottom
-    // of the 44-high capsule. Width comes from the
-    // segment count (196 for four pages), centered and
+    // tab bar's. Width comes from the button count
+    // (196 for four pages), centered and
     // visibly narrower than the
     // host tab bar. Soft diffuse shadow, matching the
     // host bar's float.
     LCUpdaterTabCapsuleView *capsule =
         [[LCUpdaterTabCapsuleView alloc] init];
-    capsule.hitTargetView = switcher;
+    capsule.hitTargetView = buttonRow;
     capsule.translatesAutoresizingMaskIntoConstraints = NO;
     capsule.backgroundColor = [UIColor clearColor];
     // Radius = height/2 exactly (prototype dock
@@ -4339,7 +3958,7 @@ static void *LCUpdaterPluginTabsKVOContext =
     capsule.layer.shadowColor = [UIColor blackColor].CGColor;
     // Prototype dock shadow, single layer on the outer
     // capsule only: offset (0,8), blur 24, opacity 0.12.
-    // Pill/switcher below carry no shadow of their own
+    // Pill/buttons below carry no shadow of their own
     // (Hui 2026-12-31: selected shadow looked offset —
     // stacked shadows read as a shifted edge).
     capsule.layer.shadowOpacity = 0.12;
@@ -4354,15 +3973,15 @@ static void *LCUpdaterPluginTabsKVOContext =
             // re-samples/deforms against the backdrop on
             // touch, extra compositor work over a scrolling
             // list (Hui lag report 2026-12-26, CPU metrics
-            // clean). The switcher's own selection pill is
-            // the press feedback; tint/look unchanged.
+            // clean). The pill is the selection feedback;
+            // tint/look unchanged.
             if ([effect respondsToSelector:
                             @selector(setIsInteractive:)]) {
                 ((void (*)(id, SEL, BOOL))objc_msgSend)(
                     effect, @selector(setIsInteractive:), NO);
             }
-            // Frost the glass: untinted regular glass over a
-            // clear segmented track let list text/icons bleed
+            // Frost the glass: untinted regular glass let
+            // list text/icons bleed
             // through almost unblurred (Hui video 2026-12-26),
             // unlike the host bar's frosted pill. A dynamic
             // background tint keeps the glass read while
@@ -4403,18 +4022,12 @@ static void *LCUpdaterPluginTabsKVOContext =
     material.layer.cornerCurve = kCACornerCurveContinuous;
     material.clipsToBounds = YES;
     [capsule addSubview:material];
-    // Selected pill: our own rounded view behind the
-    // switcher (the control's selected painting is a
-    // square-cornered rectangle on iOS 26). Dynamic color
-    // follows appearance flips without re-rendering.
-    // Pill/switcher/badges hang off the capsule, NOT
-    // material.contentView: on iOS 26 glass the content
-    // view's frame is not guaranteed to equal the
-    // material bounds, and any offset there shifted
-    // pill + icons together right while the capsule
-    // stayed centered (Hui 2026-12-31, centers
-    // 27/75/124/172 vs prototype 26/74/122/170, pill
-    // right inset small). Capsule coords are the
+    // Selected pill: rounded view behind the buttons.
+    // Dynamic color follows appearance flips without
+    // re-rendering. Pill/buttons/badges hang off the
+    // capsule, NOT material.contentView: on iOS 26 glass
+    // the content view's frame is not guaranteed to equal
+    // the material bounds. Capsule coords are the
     // prototype coords.
     UIView *pill = [[UIView alloc] init];
     pill.backgroundColor =
@@ -4422,14 +4035,13 @@ static void *LCUpdaterPluginTabsKVOContext =
     pill.layer.cornerRadius = 18;
     pill.layer.cornerCurve = kCACornerCurveContinuous;
     pill.layer.shadowOpacity = 0;
-    switcher.layer.shadowOpacity = 0;
     pill.userInteractionEnabled = NO;
     pill.accessibilityElementsHidden = YES;
     [capsule addSubview:pill];
-    [capsule addSubview:switcher];
-    // Per-segment badges above the switcher (host tab bar
-    // style: red pill, white count). Non-interactive; the
-    // count rides the segment image's accessibility label.
+    [capsule addSubview:buttonRow];
+    // Per-button badges above the row (host tab bar style:
+    // red pill, white count). Non-interactive; the count
+    // rides the button's accessibility label.
     NSMutableArray<UILabel *> *badgeLabels =
         [NSMutableArray array];
     for (NSUInteger i = 0; i < titles.count; i++) {
@@ -4474,7 +4086,7 @@ static void *LCUpdaterPluginTabsKVOContext =
         }
     }
     // Tweaks "+" lives beside its search field (beta.15, like
-    // Browse), not in the switcher row.
+    // Browse), not in the capsule row.
     [container addChildViewController:tabs];
     tabs.view.translatesAutoresizingMaskIntoConstraints = NO;
     [container.view addSubview:tabs.view];
@@ -4520,29 +4132,20 @@ static void *LCUpdaterPluginTabsKVOContext =
             constraintEqualToAnchor:capsule.trailingAnchor],
         [material.bottomAnchor
             constraintEqualToAnchor:capsule.bottomAnchor],
-        [switcher.topAnchor
-            constraintEqualToAnchor:capsule.topAnchor
-                           constant:4],
-        // Switcher inset 2 each side: 48pt segments
-        // (slot 44 + gap 4) land slot centers on the
-        // prototype (26/74/122/170 at four), slot
-        // inset 4 from each capsule edge.
-        [switcher.leadingAnchor
-            constraintEqualToAnchor:
-                capsule.leadingAnchor
-                           constant:2],
-        [switcher.trailingAnchor
-            constraintEqualToAnchor:
-                capsule.trailingAnchor
-                           constant:-2],
-        [switcher.bottomAnchor
-            constraintEqualToAnchor:
-                capsule.bottomAnchor
-                           constant:-4],
+        // Button row = capsule bounds; button frames
+        // inside are exact prototype coords.
+        [buttonRow.topAnchor
+            constraintEqualToAnchor:capsule.topAnchor],
+        [buttonRow.leadingAnchor
+            constraintEqualToAnchor:capsule.leadingAnchor],
+        [buttonRow.trailingAnchor
+            constraintEqualToAnchor:capsule.trailingAnchor],
+        [buttonRow.bottomAnchor
+            constraintEqualToAnchor:capsule.bottomAnchor],
     ]];
     [tabs didMoveToParentViewController:container];
     [container observePluginTabs];
-    [container syncPageSwitcher];
+    [container syncTabCapsuleSelection];
     [self updateBadgeLabel];
     [self prepareManagerForDisplay:tabs];
     _nativePreparedForSelection = YES;
@@ -7716,12 +7319,12 @@ static void *LCUpdaterPluginTabsKVOContext =
             }
             // Per-segment breakdown, same cadence as the
             // total. Only on a real change: a fresh counts
-            // array + syncPageSwitcher per badge tick
+            // array + syncTabCapsuleSelection per badge tick
             // churned capsule layout.
             if (![counts isEqualToArray:
                     container.tabCapsuleBadgeCounts]) {
                 container.tabCapsuleBadgeCounts = counts;
-                [container syncPageSwitcher];
+                [container syncTabCapsuleSelection];
             }
         }
     }

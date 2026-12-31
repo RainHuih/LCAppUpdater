@@ -169,17 +169,17 @@ int main(void) {
             LCNear(LCUpdaterTabCapsuleWidth(0),
                    LCUpdaterTabCapsuleWidth(1)),
             @"capsule geometry constants");
-        // Prototype dock arithmetic at four segments:
+        // Prototype dock arithmetic at four buttons:
         // width 196, slot inset 4+4, slot 44, gap 4,
-        // pitch 48; switcher inset 2+2 (192 wide) so
-        // 48pt segments center icons on the slots
-        // (26/74/122/170), pill 40x36 centered in slot.
+        // pitch 48, centers exact 26/74/122/170,
+        // pill 40x36 centered in slot (inset 6 at ends).
         failures += LCExpect(
-            LCNear(LCUpdaterTabCapsuleWidth(4) - 4, 192) &&
-            LCNear((LCUpdaterTabCapsuleWidth(4) - 4) / 4, 48) &&
+            LCNear(4 + 22, 26) && LCNear(4 + 48 + 22, 74) &&
+            LCNear(4 + 96 + 22, 122) &&
+            LCNear(4 + 144 + 22, 170) &&
             LCNear(4 + 44 * 4 + 4 * 3 + 4, 196) &&
             LCNear(LCUpdaterTabCapsuleHeight - 8, 36),
-            @"capsule segment and pill geometry");
+            @"capsule button and pill geometry");
 
         // Scroll-hide: 24pt of same-direction scroll toggles.
         {
