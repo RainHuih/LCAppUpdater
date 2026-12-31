@@ -1845,17 +1845,38 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
         CGFloat delta = 1.5; // measured group shift fallback
         if (recognized) {
             UIView *segment = segments[i];
+            // The first UIImageView found can be the
+            // zero-width separator (Hui log 2026-12-31:
+            // iconFrame={{48,0},{0,36}} in all four
+            // segments, fake centers 50/99/148/197).
+            // Only a real icon counts: positive size and
+            // its frame inside the segment.
             UIImageView *icon = nil;
             NSMutableArray<UIView *> *stack =
                 [NSMutableArray arrayWithObject:segment];
-            while (stack.count && !icon) {
+            while (stack.count) {
                 UIView *v = stack.lastObject;
                 [stack removeLastObject];
-                if ([v isKindOfClass:[UIImageView class]] &&
+                if (v != segment &&
+                    [v isKindOfClass:[UIImageView class]] &&
                     ((UIImageView *)v).image &&
-                    CGRectGetWidth(v.bounds) < 40) {
-                    icon = (UIImageView *)v;
-                    break;
+                    CGRectGetWidth(v.frame) > 0 &&
+                    CGRectGetWidth(v.frame) < 40 &&
+                    CGRectGetHeight(v.frame) > 0 &&
+                    v.superview) {
+                    CGRect inSegment = [segment
+                        convertRect:v.frame
+                           fromView:v.superview];
+                    CGRect segBox = CGRectMake(
+                        0, 0,
+                        CGRectGetWidth(segment.frame),
+                        CGRectGetHeight(segment.frame));
+                    if (CGRectContainsRect(
+                            CGRectInset(segBox, -1, -1),
+                            inSegment)) {
+                        icon = (UIImageView *)v;
+                        break;
+                    }
                 }
                 [stack addObjectsFromArray:v.subviews];
             }
@@ -1869,7 +1890,14 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
             CGRect segInCapsule = [_tabCapsuleView
                 convertRect:segment.frame
                    fromView:segment.superview];
-            CGFloat center = CGRectGetMidX(segInCapsule);
+            // Calibration baseline is the segment
+            // midpoint: on device segments sit at
+            // x=2/51/100/149 w48 (pitch 49, not 48), so
+            // midpoints 26/75/124/173 vs prototype
+            // 26/74/122/170. A validated icon center
+            // refines it; an unvalidated one must not.
+            CGFloat segMid = CGRectGetMidX(segInCapsule);
+            CGFloat center = segMid;
             if (icon && icon.superview) {
                 center = [_tabCapsuleView
                     convertPoint:icon.center
@@ -1877,12 +1905,12 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
             }
             delta = center - desired;
             [report appendFormat:
-                @" [%lu seg=%@ center=%.2f desired=%.0f "
-                @"delta=%.2f icon=%d iconFrame=%@ "
-                @"iconBounds=%@]",
+                @" [%lu seg=%@ segMid=%.2f center=%.2f "
+                @"desired=%.0f delta=%.2f icon=%d "
+                @"iconFrame=%@ iconBounds=%@]",
                 (unsigned long)i,
-                NSStringFromCGRect(segInCapsule), center,
-                desired, delta, icon != nil,
+                NSStringFromCGRect(segInCapsule), segMid,
+                center, desired, delta, icon != nil,
                 icon ? NSStringFromCGRect(icon.frame)
                      : @"nil",
                 icon ? NSStringFromCGRect(icon.bounds)
