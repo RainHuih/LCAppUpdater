@@ -4040,6 +4040,12 @@ static void *LCUpdaterPluginTabsKVOContext =
     // the host bar's gray-blue pill. Title attributes only
     // cover the no-icon fallback; segments carry images.
     switcher.backgroundColor = [UIColor clearColor];
+    // Clip the control's own iOS 26 glass/selection mask
+    // to the symmetric pill band (inset 4, h36, r18);
+    // unclipped it painted past the pill on one side.
+    switcher.clipsToBounds = YES;
+    switcher.layer.cornerRadius = 18;
+    switcher.layer.cornerCurve = kCACornerCurveContinuous;
     // Explicit widths (applyTabCapsuleSegmentContent) so
     // the pill view frames exactly over the selected
     // segment.
@@ -4083,7 +4089,13 @@ static void *LCUpdaterPluginTabsKVOContext =
     capsule.hitTargetView = switcher;
     capsule.translatesAutoresizingMaskIntoConstraints = NO;
     capsule.backgroundColor = [UIColor clearColor];
-    capsule.layer.cornerRadius = 24;
+    // Radius = height/2 exactly (prototype dock
+    // border-radius 24 on a 44-high box scales to 22
+    // in CSS). 24 continuous here made the glass mask
+    // fuller at the corners than the shadow path
+    // (radius 22) -- stacked silhouettes read as an
+    // asymmetric mask (Hui 2026-12-31).
+    capsule.layer.cornerRadius = 22;
     capsule.layer.cornerCurve = kCACornerCurveContinuous;
     capsule.layer.shadowColor = [UIColor blackColor].CGColor;
     // Prototype dock shadow, single layer on the outer
@@ -4132,17 +4144,23 @@ static void *LCUpdaterPluginTabsKVOContext =
             initWithEffect:[UIBlurEffect
                 effectWithStyle:
                     UIBlurEffectStyleSystemChromeMaterial]];
-        capsule.layer.borderWidth =
-            1.0 / UIScreen.mainScreen.scale;
-        capsule.layer.borderColor =
-            LCUpdaterTabCapsuleBorderColor().CGColor;
     }
+    // Prototype dock border on every path: glass alone
+    // leaves a one-sided specular edge as the only
+    // outline (asymmetric mask read).
+    capsule.layer.borderWidth =
+        1.0 / UIScreen.mainScreen.scale;
+    capsule.layer.borderColor =
+        LCUpdaterTabCapsuleBorderColor().CGColor;
     material.translatesAutoresizingMaskIntoConstraints = NO;
     // White frosted base (deep gray in dark) under the
     // blur/glass so the capsule reads white, not clear.
+    // Near-prototype base (dock bg .94): a thinner base
+    // let backdrop content bleed unevenly through the
+    // glass, one side darker than the other.
     material.backgroundColor = [LCUpdaterSurfaceColor()
-        colorWithAlphaComponent:0.55];
-    material.layer.cornerRadius = 24;
+        colorWithAlphaComponent:0.85];
+    material.layer.cornerRadius = 22;
     material.layer.cornerCurve = kCACornerCurveContinuous;
     material.clipsToBounds = YES;
     [capsule addSubview:material];
@@ -6630,10 +6648,10 @@ static void *LCUpdaterPluginTabsKVOContext =
     if (!glassApplied) {
         dock.backgroundColor =
             [LCUpdaterAccentFillColor() colorWithAlphaComponent:0.94];
-        dock.layer.borderWidth = 1.0 / UIScreen.mainScreen.scale;
-        dock.layer.borderColor =
-            [[UIColor whiteColor] colorWithAlphaComponent:0.18].CGColor;
     }
+    dock.layer.borderWidth = 1.0 / UIScreen.mainScreen.scale;
+    dock.layer.borderColor =
+        [[UIColor whiteColor] colorWithAlphaComponent:0.18].CGColor;
     UIImageSymbolConfiguration *symbolConfig =
         [UIImageSymbolConfiguration configurationWithPointSize:17
                                                         weight:UIImageSymbolWeightSemibold];
