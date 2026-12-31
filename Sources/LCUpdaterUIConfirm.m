@@ -58,7 +58,7 @@ NSString * const kOnboardingSeenKey = @"LCAppUpdaterOnboardingSeen";
 
     UIView *iconCircle = [[UIView alloc] init];
     iconCircle.translatesAutoresizingMaskIntoConstraints = NO;
-    iconCircle.backgroundColor = [LCUpdaterAccentColor() colorWithAlphaComponent:0.12];
+    iconCircle.backgroundColor = LCUpdaterAccentFillColor();
     iconCircle.layer.cornerRadius = 44;
     iconCircle.layer.cornerCurve = kCACornerCurveContinuous;
     _iconView = [[UIImageView alloc] init];
@@ -69,7 +69,7 @@ NSString * const kOnboardingSeenKey = @"LCAppUpdaterOnboardingSeen";
 
     _titleLabel = [[UILabel alloc] init];
     _titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    _titleLabel.font = LCScaledFont(24, UIFontWeightBold);
+    _titleLabel.font = LCScaledFont(28, UIFontWeightBold);
     _titleLabel.adjustsFontForContentSizeCategory = YES;
     _titleLabel.textAlignment = NSTextAlignmentCenter;
     _titleLabel.numberOfLines = 0;
@@ -262,7 +262,7 @@ NSAttributedString *LCUpdaterConfirmNotesText(NSString *rawNotes);
     UIView *chip = [[UIView alloc] init];
     chip.translatesAutoresizingMaskIntoConstraints = NO;
     chip.backgroundColor = highlighted
-        ? [LCUpdaterAccentColor() colorWithAlphaComponent:0.14]
+        ? LCUpdaterAccentFillColor()
         : LCUpdaterNeutralFillColor();
     chip.layer.cornerRadius = 14;
     chip.layer.cornerCurve = kCACornerCurveContinuous;

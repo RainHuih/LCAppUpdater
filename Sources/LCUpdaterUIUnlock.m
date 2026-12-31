@@ -49,7 +49,7 @@
     field.translatesAutoresizingMaskIntoConstraints = NO;
     field.placeholder = placeholder;
     field.text = text;
-    field.font = LCScaledFont(15, UIFontWeightRegular);
+    field.font = LCScaledFont(16, UIFontWeightRegular);
     field.adjustsFontForContentSizeCategory = YES;
     field.textColor = LCUpdaterInkColor();
     field.backgroundColor = LCUpdaterSurfaceColor();
@@ -81,7 +81,7 @@
     UIView *iconCircle = [[UIView alloc] init];
     iconCircle.translatesAutoresizingMaskIntoConstraints = NO;
     iconCircle.backgroundColor =
-        [LCUpdaterAccentColor() colorWithAlphaComponent:0.12];
+        LCUpdaterAccentFillColor();
     iconCircle.layer.cornerRadius = 28;
     iconCircle.layer.cornerCurve = kCACornerCurveContinuous;
     UIImageView *lock = [[UIImageView alloc] initWithImage:
@@ -108,7 +108,7 @@
 
     UILabel *title = [[UILabel alloc] init];
     title.translatesAutoresizingMaskIntoConstraints = NO;
-    title.font = LCScaledFont(17, UIFontWeightSemibold);
+    title.font = LCScaledFont(16, UIFontWeightSemibold);
     title.textColor = LCUpdaterInkColor();
     title.textAlignment = NSTextAlignmentCenter;
     title.numberOfLines = 2;
@@ -117,7 +117,7 @@
     title.accessibilityTraits = UIAccessibilityTraitHeader;
     UILabel *appLabel = [[UILabel alloc] init];
     appLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    appLabel.font = LCScaledFont(15, UIFontWeightRegular);
+    appLabel.font = LCScaledFont(16, UIFontWeightRegular);
     appLabel.textColor = LCUpdaterInkColor();
     appLabel.textAlignment = NSTextAlignmentCenter;
     appLabel.numberOfLines = 2;
@@ -126,7 +126,7 @@
     appLabel.hidden = self.appName.length == 0;
     UILabel *message = [[UILabel alloc] init];
     message.translatesAutoresizingMaskIntoConstraints = NO;
-    message.font = LCScaledFont(13, UIFontWeightRegular);
+    message.font = LCScaledFont(12, UIFontWeightRegular);
     message.textColor = LCUpdaterSecondaryTextColor();
     message.textAlignment = NSTextAlignmentCenter;
     message.numberOfLines = 0;
@@ -157,7 +157,7 @@
             [UIButtonConfiguration plainButtonConfiguration];
         buyConfig.title = LCLocalized(@"Buy Unlock Code");
         buy.configuration = buyConfig;
-        buy.titleLabel.font = LCScaledFont(15, UIFontWeightSemibold);
+        buy.titleLabel.font = LCScaledFont(16, UIFontWeightSemibold);
         buy.accessibilityLabel = LCLocalized(@"Buy Unlock Code");
         [buy addTarget:self action:@selector(buyTapped)
             forControlEvents:UIControlEventTouchUpInside];
@@ -345,7 +345,7 @@
         _buttonsKeyboardBottom.active = NO;
         _buttonsBottom.active = YES;
     }
-    [UIView animateWithDuration:0.25 animations:^{
+    [UIView animateWithDuration:UIAccessibilityIsReduceMotionEnabled() ? 0 : 0.25 animations:^{
         [self.view layoutIfNeeded];
     }];
 }

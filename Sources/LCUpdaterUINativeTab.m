@@ -1392,7 +1392,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
     if (!hide) {
         _tabCapsuleView.hidden = NO;
     }
-    [UIView animateWithDuration:scrollDriven || !hide ? 0.3 : 0.25
+    [UIView animateWithDuration:UIAccessibilityIsReduceMotionEnabled() ? 0 : (scrollDriven || !hide ? 0.3 : 0.25)
                           delay:0
                         options:UIViewAnimationOptionCurveEaseOut |
                                 UIViewAnimationOptionBeginFromCurrentState

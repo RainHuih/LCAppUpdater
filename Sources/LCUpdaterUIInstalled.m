@@ -1781,7 +1781,7 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
         // Whole header fades in once when first data lands,
         // not kicker/meta in two steps (UI ruling).
         _pageHeader.alpha = 0;
-        [UIView animateWithDuration:0.25 animations:^{
+        [UIView animateWithDuration:UIAccessibilityIsReduceMotionEnabled() ? 0 : 0.25 animations:^{
             self->_pageHeader.alpha = 1;
         }];
     }

@@ -143,7 +143,7 @@ static UISwitch *LCUpdaterReuseSwitch(UITableViewCell *cell, BOOL on,
 static CGFloat LCUpdaterFixedAppRowHeight(void) {
     CGFloat text = LCScaledFont(16, UIFontWeightSemibold).lineHeight +
         4 + LCScaledFont(12, UIFontWeightRegular).lineHeight;
-    return ceil(MAX(60, text + 16));
+    return UIContentSizeCategoryIsAccessibilityCategory(UIApplication.sharedApplication.preferredContentSizeCategory) ? ceil(MAX(60, text + 16)) : 60;
 }
 
 @interface LCUpdaterSourcesViewController : UITableViewController
@@ -224,7 +224,7 @@ static CGFloat LCUpdaterFixedAppRowHeight(void) {
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(sourcesChanged) name:LCUpdaterSourcesDidChangeNotification object:nil];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(selfUpdateChanged) name:LCUpdaterSelfUpdateDidChangeNotification object:nil];
     self.tableView.rowHeight = UITableViewAutomaticDimension;
-    self.tableView.estimatedRowHeight = 64;
+    self.tableView.estimatedRowHeight = 60;
     [self refreshSelfUpdateBanner];
 }
 - (void)viewDidAppear:(BOOL)animated {
@@ -1496,7 +1496,7 @@ static NSUInteger LCUpdaterDisplayedAppsHash(
     self.tableView.rowHeight = UITableViewAutomaticDimension;
     // App rows are fixed-height (~64, heightForRow below);
     // info/manage/empty rows keep automatic sizing.
-    self.tableView.estimatedRowHeight = 64;
+    self.tableView.estimatedRowHeight = 60;
     LCApplyCardSectionInset(self.tableView);
     [self.tableView registerClass:[LCUpdaterAppCell class] forCellReuseIdentifier:@"app"];
     [self.tableView registerClass:[LCUpdaterEmptyCell class] forCellReuseIdentifier:@"empty"];

@@ -1230,8 +1230,8 @@ static UIColor *LCSourceLetterTileColor(NSString *name) {
         _stack.translatesAutoresizingMaskIntoConstraints = NO;
         [self.contentView addSubview:_stack];
         [NSLayoutConstraint activateConstraints:@[
-            [_iconView.widthAnchor constraintEqualToConstant:40],
-            [_iconView.heightAnchor constraintEqualToConstant:40],
+            [_iconView.widthAnchor constraintEqualToConstant:44],
+            [_iconView.heightAnchor constraintEqualToConstant:44],
             [_stack.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor constant:24],
             [_stack.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-24],
             [_stack.topAnchor constraintEqualToAnchor:self.contentView.topAnchor constant:24],

@@ -4788,8 +4788,8 @@ typedef NS_ENUM(NSInteger, LCTweakSectionKind) {
     UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
     [button setTitle:title forState:UIControlStateNormal];
     button.titleLabel.font = bold
-        ? [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline]
-        : [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
+        ? LCScaledFont(16, UIFontWeightSemibold)
+        : LCScaledFont(16, UIFontWeightRegular);
     button.titleLabel.adjustsFontForContentSizeCategory = YES;
     [button addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
     button.translatesAutoresizingMaskIntoConstraints = NO;
@@ -4819,7 +4819,7 @@ typedef NS_ENUM(NSInteger, LCTweakSectionKind) {
     bar.layer.shadowOffset = CGSizeMake(0, 4);
     bar.translatesAutoresizingMaskIntoConstraints = NO;
     _batchCountLabel = [[UILabel alloc] init];
-    _batchCountLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
+    _batchCountLabel.font = LCScaledFont(12, UIFontWeightRegular);
     _batchCountLabel.adjustsFontForContentSizeCategory = YES;
     _batchCountLabel.textColor = LCUpdaterSecondaryTextColor();
     _batchCountLabel.translatesAutoresizingMaskIntoConstraints = NO;
@@ -10401,7 +10401,7 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
         _buttonsKeyboardBottom.active = NO;
         _buttonsBottom.active = YES;
     }
-    [UIView animateWithDuration:0.25 animations:^{
+    [UIView animateWithDuration:UIAccessibilityIsReduceMotionEnabled() ? 0 : 0.25 animations:^{
         [self.view layoutIfNeeded];
     }];
     if (keyboardUp) {

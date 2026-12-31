@@ -6853,7 +6853,7 @@ void LCDismissAndInstall(UIViewController *from, NSURL *url,
     [spinner startAnimating];
     UILabel *title = [[UILabel alloc] init];
     title.translatesAutoresizingMaskIntoConstraints = NO;
-    title.font = LCScaledFont(19, UIFontWeightBold);
+    title.font = LCScaledFont(16, UIFontWeightSemibold);
     title.textColor = LCUpdaterInkColor();
     title.textAlignment = NSTextAlignmentCenter;
     title.numberOfLines = 2;
@@ -7369,7 +7369,7 @@ void LCUpdaterConfirmEnableDespiteConflicts(
     [ring.layer addSublayer:_ringSpinLayer];
     _percentLabel = [[UILabel alloc] init];
     _percentLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    _percentLabel.font = LCScaledFont(15, UIFontWeightSemibold);
+    _percentLabel.font = LCScaledFont(16, UIFontWeightSemibold);
     _percentLabel.textColor = LCUpdaterInkColor();
     _percentLabel.textAlignment = NSTextAlignmentCenter;
     _percentLabel.numberOfLines = 1;
@@ -7421,7 +7421,7 @@ void LCUpdaterConfirmEnableDespiteConflicts(
     _versionLabel.hidden = !_versionLabel.text.length;
     _detailLabel = [[UILabel alloc] init];
     _detailLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    _detailLabel.font = LCScaledFont(13, UIFontWeightRegular);
+    _detailLabel.font = LCScaledFont(12, UIFontWeightRegular);
     _detailLabel.textColor = LCUpdaterSecondaryTextColor();
     _detailLabel.numberOfLines = 1;
     _detailLabel.textAlignment = NSTextAlignmentNatural;

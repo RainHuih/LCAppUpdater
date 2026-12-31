@@ -4352,7 +4352,7 @@ static NSString *LCUpdaterBrowseShortAgo(NSDate *date) {
     }
     CGFloat text = LCScaledFont(16, UIFontWeightSemibold).lineHeight +
         4 + LCScaledFont(12, UIFontWeightRegular).lineHeight;
-    _cachedRowHeight = ceil(MAX(60, text + 16));
+    _cachedRowHeight = UIContentSizeCategoryIsAccessibilityCategory(UIApplication.sharedApplication.preferredContentSizeCategory) ? ceil(MAX(60, text + 16)) : 60;
     _cachedRowHeightCategory = [category copy];
     return _cachedRowHeight;
 }
@@ -4762,6 +4762,9 @@ static NSString *LCUpdaterBrowseShortAgo(NSDate *date) {
     self.title = LCLocalized(@"Link App");
     self.tableView.backgroundColor = LCUpdaterPaperColor();
     self.view.backgroundColor = LCUpdaterPaperColor();
+    self.tableView.rowHeight = UITableViewAutomaticDimension;
+    self.tableView.estimatedRowHeight = 60;
+    LCUpdaterInstallSecondaryPageHeader(self);
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
     return 2;
@@ -4775,14 +4778,33 @@ static NSString *LCUpdaterBrowseShortAgo(NSDate *date) {
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     return nil;
 }
+- (CGFloat)tableView:(UITableView *)tableView
+    heightForHeaderInSection:(NSInteger)section {
+    return [self tableView:tableView
+        titleForHeaderInSection:section].length ? 40 : CGFLOAT_MIN;
+}
+- (UIView *)tableView:(UITableView *)tableView
+    viewForHeaderInSection:(NSInteger)section {
+    return LCUpdaterSectionHeaderView(
+        [self tableView:tableView
+            titleForHeaderInSection:section]);
+}
+- (CGFloat)tableView:(UITableView *)tableView
+    heightForFooterInSection:(NSInteger)section {
+    return CGFLOAT_MIN;
+}
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"b"];
-    cell.backgroundColor = LCUpdaterPaperColor();
     if (!cell) {
         cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"b"];
-        cell.backgroundColor = LCUpdaterPaperColor();
         cell.detailTextLabel.numberOfLines = 2;
     }
+    cell.backgroundColor = LCUpdaterPaperColor();
+    cell.textLabel.font = LCScaledFont(16, UIFontWeightRegular);
+    cell.textLabel.adjustsFontForContentSizeCategory = YES;
+    cell.detailTextLabel.font = LCScaledFont(12, UIFontWeightRegular);
+    cell.detailTextLabel.adjustsFontForContentSizeCategory = YES;
+    cell.detailTextLabel.textColor = LCUpdaterSecondaryTextColor();
     if (indexPath.section == 0) {
         cell.textLabel.text = _repo.bundleIdentifier.length ? _repo.bundleIdentifier : LCLocalized(@"Not Linked");
         cell.detailTextLabel.text = LCLocalized(@"Tap to unlink");
@@ -4948,7 +4970,7 @@ LCUpdaterDetectSourcesInText(NSString *text) {
 
     _textView = [[UITextView alloc] init];
     LCUpdaterHideScrollEdgeEffects(_textView);
-    _textView.font = LCScaledFont(15, UIFontWeightRegular);
+    _textView.font = LCScaledFont(16, UIFontWeightRegular);
     _textView.adjustsFontForContentSizeCategory = YES;
     _textView.autocapitalizationType = UITextAutocapitalizationTypeNone;
     _textView.autocorrectionType = UITextAutocorrectionTypeNo;
@@ -4974,7 +4996,7 @@ LCUpdaterDetectSourcesInText(NSString *text) {
 
     _previewView = [[UITextView alloc] init];
     LCUpdaterHideScrollEdgeEffects(_previewView);
-    _previewView.font = LCScaledFont(13, UIFontWeightRegular);
+    _previewView.font = LCScaledFont(12, UIFontWeightRegular);
     _previewView.textColor = LCUpdaterSecondaryTextColor();
     _previewView.adjustsFontForContentSizeCategory = YES;
     _previewView.editable = NO;
@@ -4982,7 +5004,7 @@ LCUpdaterDetectSourcesInText(NSString *text) {
     _previewView.textContainerInset = UIEdgeInsetsZero;
     _previewView.textContainer.lineFragmentPadding = 0;
     _errorLabel = [[UILabel alloc] init];
-    _errorLabel.font = LCScaledFont(13, UIFontWeightRegular);
+    _errorLabel.font = LCScaledFont(12, UIFontWeightRegular);
     _errorLabel.textColor = LCUpdaterDangerColor();
     _errorLabel.numberOfLines = 0;
     _errorLabel.adjustsFontForContentSizeCategory = YES;
