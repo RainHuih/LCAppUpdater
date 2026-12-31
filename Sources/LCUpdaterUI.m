@@ -5875,7 +5875,7 @@ UIView *LCUpdaterPageHeaderViewWithTitleSize(
         initWithArrangedSubviews:@[k, t, m]];
     stack.axis = UILayoutConstraintAxisVertical;
     stack.alignment = UIStackViewAlignmentLeading;
-    stack.spacing = 2;
+    stack.spacing = 4;
     [stack setCustomSpacing:4 afterView:k];
     stack.translatesAutoresizingMaskIntoConstraints = NO;
     [header addSubview:stack];
