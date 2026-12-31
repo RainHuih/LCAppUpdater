@@ -1588,7 +1588,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
         switcherWidth =
             (CGFloat)LCUpdaterTabCapsuleWidth(count) - 8;
     }
-    CGFloat x = 8;
+    CGFloat x = 4;
     for (NSUInteger i = 0; i < (NSUInteger)selected; i++) {
         x += LCUpdaterTabCapsuleSegmentWidth(
             i, selected, count, switcherWidth);
@@ -1639,7 +1639,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
         switcherWidth =
             (CGFloat)LCUpdaterTabCapsuleWidth(count) - 8;
     }
-    CGFloat x = 8;
+    CGFloat x = 4;
     for (NSUInteger i = 0; i < count &&
          i < _tabCapsuleBadgeLabels.count; i++) {
         CGFloat width = LCUpdaterTabCapsuleSegmentWidth(
@@ -1671,11 +1671,11 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
             // right 8); clamp in material coords (switcher
             // inset 8) so the corner radius never clips it.
             CGFloat iconCenterX = x + width / 2;
-            CGFloat materialWidth = switcherWidth + 16;
+            CGFloat materialWidth = switcherWidth + 8;
             CGFloat bx = MIN(iconCenterX + 4,
-                materialWidth - bw - 8);
+                materialWidth - bw - 4);
             CGRect frame = CGRectMake(
-                MAX(bx, 8), 4, bw, bh);
+                MAX(bx, 4), 4, bw, bh);
             if (badge.layer.cornerRadius != bh / 2) {
                 badge.layer.cornerRadius = bh / 2;
             }
@@ -4251,11 +4251,11 @@ static void *LCUpdaterPluginTabsKVOContext =
         [switcher.leadingAnchor
             constraintEqualToAnchor:
                 material.contentView.leadingAnchor
-                           constant:8],
+                           constant:4],
         [switcher.trailingAnchor
             constraintEqualToAnchor:
                 material.contentView.trailingAnchor
-                           constant:-8],
+                           constant:-4],
         [switcher.bottomAnchor
             constraintEqualToAnchor:
                 material.contentView.bottomAnchor
@@ -7711,8 +7711,11 @@ static void *LCUpdaterPluginTabsKVOContext =
     }
     if (_badgeCount > 0) {
         installed.tabBarItem.badgeValue = [NSString stringWithFormat:@"%lu", (unsigned long)_badgeCount];
-        // Entry lands on pending updates directly.
-        [installed showUpdatesFilter];
+        // Entry lands on the full inbox (All): hero +
+        // Also waiting + Installed/Unmatched/Self
+        // continuous per prototype. Forcing the Updates
+        // filter here left ~40% blank screen under Also
+        // waiting (Hui device 2026-12-31).
     }
     NSUInteger tweakBadge = [LCUpdaterTweakManager sharedManager].availableTweakUpdateCount;
     if (tweakBadge > 0) {

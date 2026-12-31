@@ -2761,18 +2761,22 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
     viewForHeaderInSection:(NSInteger)section {
     NSString *title = [self tableView:tableView
         titleForHeaderInSection:section];
-    if (!title.length || section < 0 ||
-        section >= (NSInteger)_sections.count) {
+    if (!title.length || section < 0) {
         return nil;
     }
     // Prototype section right side: row count (Installed
-    // adds its state, Unmatched its hint).
+    // adds its state, Unmatched its hint). Self is the
+    // trailing section at index _sections.count, so it
+    // must be handled before the bounds guard below.
     if ([self isSelfSection:section]) {
         BOOL newer = [LCUpdaterSelfUpdate sharedUpdater]
             .latestInfo.isNewer;
         return LCUpdaterSectionHeaderViewWithTrailing(title,
             newer ? LCLocalized(@"Update available")
                   : LCLocalized(@"Current"));
+    }
+    if (section >= (NSInteger)_sections.count) {
+        return nil;
     }
     NSUInteger rows = _sections[(NSUInteger)section].count;
     NSInteger kind = section < (NSInteger)_sectionKinds.count

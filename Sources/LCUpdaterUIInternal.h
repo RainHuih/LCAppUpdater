@@ -1079,6 +1079,9 @@ NSArray<LCSourceStatus *> *LCUpdaterAllSourceStatuses(LCUpdaterSnapshot * _Nulla
               iconURL:(NSURL * _Nullable)iconURL
                  icon:(UIImage * _Nullable)icon;
 - (void)setDetailsAccessibilityLabel:(nullable NSString *)label;
+/// Discover grid tail tile: accent-fill plus, Add Source.
+- (void)configureAddSourceTileName:(NSString * _Nonnull)name
+                              meta:(NSString * _Nullable)meta;
 - (UIView *)detailsControl;
 /// Updates grid only: fixed prototype fonts (cap 1.0).
 - (void)applyLockedPrototypeDensity;

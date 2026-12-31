@@ -2451,7 +2451,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
                                       forAxis:UILayoutConstraintAxisHorizontal];
         // Same structure as Browse/Installed: overlay search
         // row in a top stack pinned to safeArea top + 2,
-        // height 52, leading/trailing to the container
+        // height 40, leading/trailing to the container
         // (self.view is the container, not the table — see
         // loadView), collapsed on scroll up by the shared
         // LCUpdaterTopBarCollapser. The previous fixed header
@@ -2460,7 +2460,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
         // search row stayed while Browse's hid (Hui
         // 2026-12-26). The collapser's solid backdrop replaces
         // the old opaque header background.
-        [searchRow.heightAnchor constraintEqualToConstant:52].active = YES;
+        [searchRow.heightAnchor constraintEqualToConstant:40].active = YES;
         UIView *pageHeader = LCUpdaterPageHeaderView(
             LCLocalized(@"Tweaks"), LCLocalized(@"Tweaks"),
             LCLocalized(@"Global"));

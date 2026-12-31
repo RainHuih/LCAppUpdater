@@ -33,7 +33,7 @@
         _iconView = LCMakeAppIconView();
         _iconView.layer.cornerRadius = 12; // 44pt icon, v3
         _titleLabel = [[UILabel alloc] init];
-        _titleLabel.font = LCScaledFont(16, UIFontWeightSemibold);
+        _titleLabel.font = LCScaledFont(kLCDensityLargeName, UIFontWeightSemibold);
         _titleLabel.textColor = LCUpdaterInkColor();
         _titleLabel.numberOfLines = 1;
         _titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
@@ -116,8 +116,8 @@
         [NSLayoutConstraint activateConstraints:@[
             [_iconView.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor constant:kCellMargin],
             [_iconView.centerYAnchor constraintEqualToAnchor:self.contentView.centerYAnchor],
-            _iconWidth = [_iconView.widthAnchor constraintEqualToConstant:44],
-            _iconHeight = [_iconView.heightAnchor constraintEqualToConstant:44],
+            _iconWidth = [_iconView.widthAnchor constraintEqualToConstant:kLCDensityLargeIcon],
+            _iconHeight = [_iconView.heightAnchor constraintEqualToConstant:kLCDensityLargeIcon],
             [_iconView.topAnchor constraintGreaterThanOrEqualToAnchor:self.contentView.topAnchor constant:8],
             [_iconView.bottomAnchor constraintLessThanOrEqualToAnchor:self.contentView.bottomAnchor constant:-8],
             [text.leadingAnchor constraintEqualToAnchor:_iconView.trailingAnchor constant:kIconTextGap],
@@ -528,7 +528,7 @@ static UIColor *LCSourceLetterTileColor(NSString *name) {
         // 2026-12-25, twice). Letter label sits under the
         // image view: shown while loading / no icon / load failed.
         _iconView = LCMakeAppIconView();
-        _iconView.layer.cornerRadius = 10; // 44pt tile
+        _iconView.layer.cornerRadius = 12; // 44pt tile, v3
         _letterLabel = [[UILabel alloc] init];
         _letterLabel.font = LCScaledFont(20, UIFontWeightSemibold);
         _letterLabel.textColor = [UIColor whiteColor];
@@ -579,9 +579,9 @@ static UIColor *LCSourceLetterTileColor(NSString *name) {
         [NSLayoutConstraint activateConstraints:@[
             [_iconView.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor constant:kCellMargin],
             [_iconView.centerYAnchor constraintEqualToAnchor:self.contentView.centerYAnchor],
-            [_iconView.widthAnchor constraintEqualToConstant:44],
-            [_iconView.heightAnchor constraintEqualToConstant:44],
-            // Browse List row: 44 tile + 10 top/bottom = 64.
+            [_iconView.widthAnchor constraintEqualToConstant:kLCDensityLargeIcon],
+            [_iconView.heightAnchor constraintEqualToConstant:kLCDensityLargeIcon],
+            // Browse List row: 44 tile + 8/8 padding = 60.
             [_iconView.topAnchor constraintGreaterThanOrEqualToAnchor:self.contentView.topAnchor constant:8],
             [_iconView.bottomAnchor constraintLessThanOrEqualToAnchor:self.contentView.bottomAnchor constant:-8],
             [_letterLabel.centerXAnchor constraintEqualToAnchor:_iconView.centerXAnchor],
@@ -1208,7 +1208,7 @@ static UIColor *LCSourceLetterTileColor(NSString *name) {
         _stack = [[UIStackView alloc] initWithArrangedSubviews:@[_iconView, _titleLabel, _detailLabel, _actionButton, _secondaryActionButton]];
         _stack.axis = UILayoutConstraintAxisVertical;
         _stack.alignment = UIStackViewAlignmentCenter;
-        _stack.spacing = 10;
+        _stack.spacing = 12;
         _stack.translatesAutoresizingMaskIntoConstraints = NO;
         [self.contentView addSubview:_stack];
         [NSLayoutConstraint activateConstraints:@[
@@ -1216,8 +1216,8 @@ static UIColor *LCSourceLetterTileColor(NSString *name) {
             [_iconView.heightAnchor constraintEqualToConstant:40],
             [_stack.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor constant:24],
             [_stack.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-24],
-            [_stack.topAnchor constraintEqualToAnchor:self.contentView.topAnchor constant:28],
-            [_stack.bottomAnchor constraintEqualToAnchor:self.contentView.bottomAnchor constant:-28]
+            [_stack.topAnchor constraintEqualToAnchor:self.contentView.topAnchor constant:24],
+            [_stack.bottomAnchor constraintEqualToAnchor:self.contentView.bottomAnchor constant:-24]
         ]];
     }
     return self;
@@ -1280,10 +1280,10 @@ static UIColor *LCSourceLetterTileColor(NSString *name) {
     _recommendedSourcesView.hidden = !visible;
     _recommendedSourcesView.onSourcesChanged = visible ? handler : nil;
     // Extra air above the list only while it is shown; the plain
-    // empty states keep their settled 10pt stack spacing.
+    // empty states keep their settled 12pt stack spacing.
     // Both call sites show the secondary action above the list, so
     // this is exactly the gap above the list.
-    [_stack setCustomSpacing:visible ? 18 : 10
+    [_stack setCustomSpacing:visible ? 16 : 12
                    afterView:_secondaryActionButton];
     if (visible) {
         [_recommendedSourcesView refreshState];
@@ -1377,7 +1377,7 @@ CGFloat LCUpdaterGridCellHeight(CGFloat cellWidth) {
     (void)cellWidth;
     CGFloat height = 52 + 4;
     height += ceil(LCScaledFont(12, UIFontWeightSemibold).lineHeight);
-    height += 2 + ceil(LCScaledFont(11, UIFontWeightRegular).lineHeight);
+    height += 4 + ceil(LCScaledFont(12, UIFontWeightRegular).lineHeight);
     return height;
 }
 CGFloat LCUpdaterGridCellHeightLocked(CGFloat cellWidth) {
@@ -1386,7 +1386,7 @@ CGFloat LCUpdaterGridCellHeightLocked(CGFloat cellWidth) {
     height += ceil([UIFont systemFontOfSize:12
                                      weight:UIFontWeightSemibold]
                        .lineHeight);
-    height += 2 + ceil([UIFont systemFontOfSize:11
+    height += 4 + ceil([UIFont systemFontOfSize:12
                                           weight:UIFontWeightRegular]
                            .lineHeight);
     return height;
@@ -1431,7 +1431,7 @@ CGFloat LCUpdaterGridCellHeightLocked(CGFloat cellWidth) {
         _nameLabel.adjustsFontForContentSizeCategory = YES;
         _nameLabel.translatesAutoresizingMaskIntoConstraints = NO;
         _metaLabel = [[UILabel alloc] init];
-        _metaLabel.font = LCScaledFont(11, UIFontWeightRegular);
+        _metaLabel.font = LCScaledFont(12, UIFontWeightRegular);
         _metaLabel.textColor = LCUpdaterSecondaryTextColor();
         _metaLabel.textAlignment = NSTextAlignmentCenter;
         _metaLabel.numberOfLines = 1;
@@ -1441,7 +1441,7 @@ CGFloat LCUpdaterGridCellHeightLocked(CGFloat cellWidth) {
         UIStackView *text = [[UIStackView alloc]
             initWithArrangedSubviews:@[_nameLabel, _metaLabel]];
         text.axis = UILayoutConstraintAxisVertical;
-        text.spacing = 2;
+        text.spacing = 4;
         text.translatesAutoresizingMaskIntoConstraints = NO;
         UIView *content = [[UIView alloc] init];
         content.backgroundColor = [UIColor clearColor];
@@ -1461,7 +1461,7 @@ CGFloat LCUpdaterGridCellHeightLocked(CGFloat cellWidth) {
             [text.topAnchor constraintEqualToAnchor:_iconView.bottomAnchor constant:4],
             [text.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:4],
             [text.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-4],
-            [text.bottomAnchor constraintLessThanOrEqualToAnchor:content.bottomAnchor constant:-10]
+            [text.bottomAnchor constraintLessThanOrEqualToAnchor:content.bottomAnchor constant:0]
         ]];
         _detailsControl = [[LCUpdaterDetailsControl alloc] initWithFrame:CGRectZero];
         [_detailsControl installContentView:content];
@@ -1535,6 +1535,11 @@ CGFloat LCUpdaterGridCellHeightLocked(CGFloat cellWidth) {
     if (_metaLabel.hidden != metaHidden) {
         _metaLabel.hidden = metaHidden;
     }
+    // Add Source tail tile cleared the details hint.
+    if (!_detailsControl.accessibilityHint.length) {
+        _detailsControl.accessibilityHint =
+            LCLocalized(@"Shows version history and app details");
+    }
     if (_updateDot.hidden == updateBadge) {
         _updateDot.hidden = !updateBadge;
     }
@@ -1571,6 +1576,31 @@ CGFloat LCUpdaterGridCellHeightLocked(CGFloat cellWidth) {
 - (void)setDetailsAccessibilityLabel:(NSString *)label {
     [_detailsControl setDetailsAccessibilityLabel:label];
 }
+/// Discover grid tail tile (prototype grid4 last cell):
+/// accent-fill 52 tile with accent plus, name + meta.
+/// Reuse back to an app cell goes through configureName,
+/// whose LCApplyIcon resets fill/tint/content mode.
+- (void)configureAddSourceTileName:(NSString *)name
+                              meta:(NSString *)meta {
+    self.iconToken = nil;
+    _nameLabel.text = name;
+    _metaLabel.attributedText = nil;
+    _metaLabel.text = meta.length ? meta : nil;
+    _metaLabel.hidden = meta.length == 0;
+    _metaLabel.textColor = LCUpdaterSecondaryTextColor();
+    _badgeMetaText = nil;
+    _badgeMetaAttributed = nil;
+    _updateDot.hidden = YES;
+    _iconView.backgroundColor = LCUpdaterAccentFillColor();
+    _iconView.tintColor = LCUpdaterAccentColor();
+    _iconView.contentMode = UIViewContentModeCenter;
+    _iconView.image = [UIImage systemImageNamed:@"plus"
+        withConfiguration:[UIImageSymbolConfiguration
+            configurationWithPointSize:20
+                                weight:UIImageSymbolWeightSemibold]];
+    _detailsControl.accessibilityHint = nil;
+    [self setDetailsAccessibilityLabel:name];
+}
 - (void (^)(void))detailsHandler {
     return _detailsHandler;
 }
@@ -1585,7 +1615,7 @@ CGFloat LCUpdaterGridCellHeightLocked(CGFloat cellWidth) {
     _nameLabel.font = [UIFont systemFontOfSize:12
                                         weight:UIFontWeightSemibold];
     _nameLabel.adjustsFontForContentSizeCategory = NO;
-    _metaLabel.font = [UIFont systemFontOfSize:11
+    _metaLabel.font = [UIFont systemFontOfSize:12
                                         weight:UIFontWeightRegular];
     _metaLabel.adjustsFontForContentSizeCategory = NO;
     _badgeMetaText = nil;

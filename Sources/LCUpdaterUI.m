@@ -2892,7 +2892,7 @@ void LCUpdaterInstallAppListTopStack(
                                                    forAxis:UILayoutConstraintAxisHorizontal];
         [searchBar setContentHuggingPriority:UILayoutPriorityDefaultLow
                                       forAxis:UILayoutConstraintAxisHorizontal];
-        [searchRow.heightAnchor constraintEqualToConstant:52].active = YES;
+        [searchRow.heightAnchor constraintEqualToConstant:40].active = YES;
         [topRows addObject:searchRow];
     } else {
         // Modal: search lives in the nav bar, funnel inside it;
@@ -4345,7 +4345,7 @@ const CGFloat kCellPaddingY = 8.0;
 // 1.5.0: tighter vertical padding for app rows (LCUpdaterAppCell only);
 // other cells keep kCellPaddingY.
 const CGFloat kIconTextGap = 12.0;
-const CGFloat kTextButtonGap = 10.0;
+const CGFloat kTextButtonGap = 8.0;
 NSString * const LCUpdaterSourcesDidChangeNotification = @"LCUpdaterSourcesDidChange";
 
 // Tweaks tab view controllers (defined below the tab-wiring function;
@@ -5637,14 +5637,30 @@ void LCUpdaterInstallSecondaryPageHeader(
 
 void LCUpdaterStyleSearchBar(UISearchBar *bar) {
     bar.searchBarStyle = UISearchBarStyleMinimal;
+    bar.backgroundImage = [UIImage new];
+    // Prototype search h40 r16, font 14, locked density
+    // (cap 1.0) on every page: the scaled 16pt font +
+    // Dynamic Type let the system field reach ~52pt
+    // capsule-shaped on device (Hui 2026-12-31). Field
+    // height pinned 40 here so Updates/Discover/Tweaks
+    // and modal search all share the one geometry.
+    bar.maximumContentSizeCategory =
+        UIContentSizeCategoryLarge;
     UITextField *field = bar.searchTextField;
     // Search fill = neutral token (dark #2C2C2E).
     field.backgroundColor = LCUpdaterNeutralFillColor();
+    field.borderStyle = UITextBorderStyleNone;
     field.layer.cornerRadius = 16;
     field.layer.cornerCurve = kCACornerCurveContinuous;
     field.clipsToBounds = YES;
-    field.font = LCScaledFont(16, UIFontWeightRegular);
-    field.adjustsFontForContentSizeCategory = YES;
+    field.font = [UIFont systemFontOfSize:14
+                                   weight:UIFontWeightRegular];
+    field.adjustsFontForContentSizeCategory = NO;
+    field.maximumContentSizeCategory =
+        UIContentSizeCategoryLarge;
+    field.translatesAutoresizingMaskIntoConstraints = NO;
+    [field.heightAnchor constraintEqualToConstant:40]
+        .active = YES;
 }
 
 /// Single source for action-pill colors. Alpha tints over the

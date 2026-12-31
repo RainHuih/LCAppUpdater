@@ -164,18 +164,17 @@ int main(void) {
         failures += LCExpect(
             LCNear(LCUpdaterTabCapsuleHeight, 44) &&
             LCNear(LCUpdaterTabCapsuleGap, 12) &&
-            LCNear(LCUpdaterTabCapsuleWidth(4), 198) &&
-            LCNear(LCUpdaterTabCapsuleWidth(3), 152) &&
+            LCNear(LCUpdaterTabCapsuleWidth(4), 196) &&
+            LCNear(LCUpdaterTabCapsuleWidth(3), 148) &&
             LCNear(LCUpdaterTabCapsuleWidth(0),
                    LCUpdaterTabCapsuleWidth(1)),
             @"capsule geometry constants");
         // Prototype dock arithmetic at four segments:
-        // padding 8+8, span 44, gap 2 -> 198 wide; switcher
-        // 182, segment 45.5, selected pill 44x36, badge
-        // clamped 8 inside the material edge.
+        // width 196, padding 4+4, span 44, gap 4;
+        // switcher 188, segment 47, pill 44x36 centered.
         failures += LCExpect(
-            LCNear(LCUpdaterTabCapsuleWidth(4) - 16, 182) &&
-            LCNear((LCUpdaterTabCapsuleWidth(4) - 16) / 4, 45.5) &&
+            LCNear(LCUpdaterTabCapsuleWidth(4) - 8, 188) &&
+            LCNear((LCUpdaterTabCapsuleWidth(4) - 8) / 4, 47) &&
             LCNear(LCUpdaterTabCapsuleHeight - 8, 36),
             @"capsule segment and pill geometry");
 

@@ -821,6 +821,14 @@ static NSUInteger LCUpdaterBrowseKeysHash(
     BOOL _pendingFlushDeferredScheduled;
     CGFloat _cachedRowHeight;
     NSString *_cachedRowHeightCategory;
+    /// Discover prototype tail: Add Source grid cell +
+    /// Sources footer, both only while browsing (no
+    /// search query, entries present).
+    BOOL _browseQueryEmpty;
+    BOOL _showsAddSourceCell;
+    BOOL _lastReloadedShowsAddCell;
+    NSString *_sourcesFooterSignature;
+    CGFloat _sourcesFooterHeight;
 }
 - (void)loadView {
     self.view = [[LCUpdaterExpandedHitRootView alloc] initWithFrame:UIScreen.mainScreen.bounds];
@@ -882,9 +890,10 @@ static NSUInteger LCUpdaterBrowseKeysHash(
 
     _headerContainer = [[UIView alloc] init];
     _headerContainer.translatesAutoresizingMaskIntoConstraints = NO;
+    _browseQueryEmpty = YES;
     _pageHeader = LCUpdaterPageHeaderView(
-        LCLocalized(@"Discover"), LCLocalized(@"Discover"),
-        LCLocalized(@"Browse"));
+        nil, LCLocalized(@"Discover"),
+        [self discoverHeaderMeta]);
     _pageHeader.translatesAutoresizingMaskIntoConstraints = NO;
 
     _errorLabel = [[UILabel alloc] init];
@@ -1023,6 +1032,10 @@ static NSUInteger LCUpdaterBrowseKeysHash(
         &tableRefresh, &collectionRefresh);
     _tableView = tableView;
     _collectionView = collectionView;
+    [_collectionView registerClass:[UICollectionReusableView class]
+        forSupplementaryViewOfKind:
+            UICollectionElementKindSectionFooter
+               withReuseIdentifier:@"sourcesFooter"];
     _tableRefresh = tableRefresh;
     _collectionRefresh = collectionRefresh;
     [self refreshControlMenus];
@@ -1230,6 +1243,17 @@ static NSUInteger LCUpdaterBrowseKeysHash(
     CGFloat itemWidth = floor((available - spacing) / (CGFloat)columns);
     flow.itemSize = CGSizeMake(MAX(itemWidth, 1),
         LCUpdaterGridCellHeight(MAX(itemWidth, 1)));
+    if (_sourcesFooterHeight > 0) {
+        flow.footerReferenceSize =
+            CGSizeMake(width, _sourcesFooterHeight);
+    }
+    UIView *tableFooter = _tableView.tableFooterView;
+    if (tableFooter &&
+        fabs(tableFooter.frame.size.width - width) > 0.5) {
+        tableFooter.frame = CGRectMake(0, 0, width,
+                                       _sourcesFooterHeight);
+        _tableView.tableFooterView = tableFooter;
+    }
 }
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
@@ -1342,6 +1366,9 @@ static NSUInteger LCUpdaterBrowseKeysHash(
                       forKey:@"cancelButtonText"];
     } @catch (__unused NSException *exception) {
     }
+    [self refreshDiscoverHeader];
+    _sourcesFooterSignature = nil;
+    [self refreshSourcesFooter];
     [self rebuildSourceMenu];
     [self refreshControlMenus];
     [self refreshWarningHeader];
@@ -1956,6 +1983,7 @@ static NSUInteger LCUpdaterBrowseKeysHash(
     // the measured map (or reuses the cached one) and must run
     // before the warning header reads it. Building both maps
     // per apply also churned the VM generation pointer twice.
+    [self refreshDiscoverHeader];
     [self rebuildSourceMenu];
     [self refreshWarningHeader];
     [self applyFilter];
@@ -2668,16 +2696,16 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
              children:layoutActions];
     _sourceMenuButton.menu = [UIMenu menuWithTitle:@""
         children:@[sourceMenu, sortMenu, layoutMenu]];
-    // Funnel icon only: blue tint when a source filter or
+    // Funnel icon only: accent tint when a source filter or
     // a non-default sort is active so neither is forgotten.
     BOOL filtering = selectedKey.length > 0 ||
         _sort != LCUpdaterBrowseSortDefault;
     UIButtonConfiguration *config =
         [UIButtonConfiguration plainButtonConfiguration];
-    // Inside the grouped capsule: clear when inactive, blue
-    // block when filtering so the state stays visible.
+    // Inside the search field: clear when inactive, accent
+    // fill when filtering so the state stays visible.
     config.background.backgroundColor = filtering
-        ? [LCUpdaterAccentColor() colorWithAlphaComponent:0.16]
+        ? LCUpdaterAccentFillColor()
         : [UIColor clearColor];
     config.background.cornerRadius = 12;
     config.baseForegroundColor = filtering
@@ -2692,6 +2720,403 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     _sourceMenuButton.accessibilityValue =
         LCLocalizedFormat(@"%@, %@", currentTitle,
                           [self sortTitle:_sort]);
+}
+
+/// Prototype Discover header meta: "Browse · Add Source ·
+/// Import IPA" (existing localized pieces joined).
+- (NSString *)discoverHeaderMeta {
+    return [@[LCLocalized(@"Browse"),
+              LCLocalized(@"Add Source"),
+              LCLocalized(@"Import IPA from File")]
+        componentsJoinedByString:@" · "];
+}
+
+/// Prototype kicker: "193 apps · 7 sources" over enabled
+/// sources; title Discover, meta above.
+- (void)refreshDiscoverHeader {
+    if (!_pageHeader) {
+        return;
+    }
+    NSUInteger apps = 0;
+    for (LCSourceStatus *status in _sources) {
+        apps += status.apps.count ?: status.appCount;
+    }
+    NSString *kicker = _sources.count
+        ? [NSString stringWithFormat:@"%@ · %@",
+              LCLocalizedFormat(@"%lu apps",
+                                (unsigned long)apps),
+              LCLocalizedFormat(@"%lu sources",
+                                (unsigned long)_sources.count)]
+        : nil;
+    LCUpdaterUpdatePageHeader(_pageHeader, kicker,
+        LCLocalized(@"Discover"), [self discoverHeaderMeta]);
+}
+
+/// Compact relative time for footer rows: 2m / 3h / 5d.
+static NSString *LCUpdaterBrowseShortAgo(NSDate *date) {
+    if (!date) { return nil; }
+    NSTimeInterval elapsed =
+        MAX(0, [[NSDate date] timeIntervalSinceDate:date]);
+    if (elapsed < 3600) {
+        return LCLocalizedFormat(@"%lum ago",
+            (unsigned long)MAX(1, elapsed / 60));
+    }
+    if (elapsed < 86400) {
+        return LCLocalizedFormat(@"%luh ago",
+            (unsigned long)(elapsed / 3600));
+    }
+    return LCLocalizedFormat(@"%lud ago",
+        (unsigned long)(elapsed / 86400));
+}
+
+/// Footer row meta, same rules as Sources Manage rows:
+/// abnormal state leads, then apps + last-success ago.
+- (NSString *)sourcesFooterMetaForStatus:(LCSourceStatus *)status {
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    if (!status.enabled) {
+        [parts addObject:LCLocalized(@"Disabled")];
+    } else if (status.usedCache) {
+        [parts addObject:LCLocalized(@"Using Cache")];
+    } else if (status.errorMessage.length) {
+        [parts addObject:LCLocalized(@"Failed to Load")];
+    }
+    [parts addObject:LCLocalizedFormat(@"%lu apps",
+        (unsigned long)(status.apps.count ?: status.appCount))];
+    NSString *ago = LCUpdaterBrowseShortAgo(status.lastSuccessAt);
+    if (ago.length) {
+        [parts addObject:ago];
+    }
+    return [parts componentsJoinedByString:@" · "];
+}
+
+- (BOOL)sourcesFooterVisible {
+    return _entries.count > 0 && _browseQueryEmpty &&
+        _sources.count > 0;
+}
+
+/// Prototype Sources section below the grid/list: sec
+/// header (Sources + Manage) and one 60pt row per enabled
+/// source (44 tile, name 16, meta 12, soft chevron 36).
+/// Row tap filters to that source (existing selection);
+/// Manage opens source management. Built fresh per call:
+/// table footer and collection footer each own an instance.
+- (UIView *)buildSourcesFooterView {
+    UIView *footer = [[UIView alloc] init];
+    footer.backgroundColor = LCUpdaterPaperColor();
+    UILabel *title = [[UILabel alloc] init];
+    title.text = LCLocalized(@"Sources");
+    title.font = [UIFont systemFontOfSize:16
+                                   weight:UIFontWeightBold];
+    title.textColor = LCUpdaterInkColor();
+    title.accessibilityTraits = UIAccessibilityTraitHeader;
+    title.translatesAutoresizingMaskIntoConstraints = NO;
+    UIButton *manage =
+        [LCUpdaterExpandedHitButton buttonWithType:UIButtonTypeCustom];
+    manage.translatesAutoresizingMaskIntoConstraints = NO;
+    [manage setTitle:LCLocalized(@"Manage")
+            forState:UIControlStateNormal];
+    [manage setTitleColor:LCUpdaterSecondaryTextColor()
+                 forState:UIControlStateNormal];
+    manage.titleLabel.font =
+        [UIFont systemFontOfSize:12 weight:UIFontWeightRegular];
+    [manage addTarget:self
+               action:@selector(sourcesFooterManageTapped)
+     forControlEvents:UIControlEventTouchUpInside];
+    [footer addSubview:title];
+    [footer addSubview:manage];
+    [NSLayoutConstraint activateConstraints:@[
+        [title.leadingAnchor
+            constraintEqualToAnchor:footer.leadingAnchor
+                           constant:16],
+        [title.topAnchor
+            constraintEqualToAnchor:footer.topAnchor
+                           constant:0],
+        [manage.trailingAnchor
+            constraintEqualToAnchor:footer.trailingAnchor
+                           constant:-16],
+        [manage.centerYAnchor
+            constraintEqualToAnchor:title.centerYAnchor],
+    ]];
+    UIView *previous = title;
+    CGFloat previousBottom = 4;
+    for (NSUInteger i = 0; i < _sources.count; i++) {
+        LCSourceStatus *status = _sources[i];
+        LCUpdaterSourceDisplayIdentity *identity =
+            LCUpdaterDisplayIdentityForStatus(status, _displayMap);
+        NSString *name = identity.wideDisplayName.length
+            ? identity.wideDisplayName : status.name;
+        UIButton *row =
+            [LCUpdaterExpandedHitButton buttonWithType:UIButtonTypeCustom];
+        row.translatesAutoresizingMaskIntoConstraints = NO;
+        row.tag = (NSInteger)i;
+        [row addTarget:self
+                action:@selector(sourcesFooterRowTapped:)
+      forControlEvents:UIControlEventTouchUpInside];
+        UIImageView *icon = LCMakeAppIconView();
+        icon.layer.cornerRadius = 12;
+        UILabel *letter = [[UILabel alloc] init];
+        letter.font = [UIFont systemFontOfSize:17
+                                        weight:UIFontWeightHeavy];
+        letter.textAlignment = NSTextAlignmentCenter;
+        letter.translatesAutoresizingMaskIntoConstraints = NO;
+        NSString *initial = @"?";
+        if (name.length) {
+            NSRange first =
+                [name rangeOfComposedCharacterSequenceAtIndex:0];
+            initial = [[name substringWithRange:first]
+                uppercaseString];
+        }
+        letter.text = initial;
+        if (status.isGitHub) {
+            icon.backgroundColor = LCUpdaterAccentFillColor();
+            letter.textColor = LCUpdaterAccentColor();
+        } else {
+            icon.backgroundColor = LCUpdaterTileBlueColor();
+            letter.textColor = [UIColor whiteColor];
+        }
+        if (status.iconURL) {
+            __weak UIImageView *weakIcon = icon;
+            __weak UILabel *weakLetter = letter;
+            [[LCUpdaterIconLoader sharedLoader]
+                loadIconURL:status.iconURL
+                 completion:^(UIImage *image) {
+                UIImageView *strongIcon = weakIcon;
+                if (strongIcon && image) {
+                    weakLetter.hidden = YES;
+                    LCApplyIcon(strongIcon, image);
+                }
+            }];
+        }
+        UILabel *nameLabel = [[UILabel alloc] init];
+        nameLabel.text = name;
+        nameLabel.font = LCScaledFont(kLCDensityLargeName,
+                                      UIFontWeightSemibold);
+        nameLabel.textColor =
+            [LCUpdaterSourceKeyForStatus(status)
+                isEqualToString:_selectedSourceKey ?: @""]
+                ? LCUpdaterAccentColor() : LCUpdaterInkColor();
+        nameLabel.numberOfLines = 1;
+        nameLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+        nameLabel.translatesAutoresizingMaskIntoConstraints = NO;
+        UILabel *metaLabel = [[UILabel alloc] init];
+        metaLabel.text = [self sourcesFooterMetaForStatus:status];
+        metaLabel.font = LCScaledFont(12, UIFontWeightRegular);
+        metaLabel.textColor =
+            (status.errorMessage.length || status.usedCache)
+                ? LCUpdaterTileOrangeColor()
+                : LCUpdaterSecondaryTextColor();
+        metaLabel.numberOfLines = 1;
+        metaLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+        metaLabel.translatesAutoresizingMaskIntoConstraints = NO;
+        UIStackView *text = [[UIStackView alloc]
+            initWithArrangedSubviews:@[nameLabel, metaLabel]];
+        text.axis = UILayoutConstraintAxisVertical;
+        text.alignment = UIStackViewAlignmentLeading;
+        text.spacing = 4;
+        text.translatesAutoresizingMaskIntoConstraints = NO;
+        text.userInteractionEnabled = NO;
+        UIView *chevronDisc = [[UIView alloc] init];
+        chevronDisc.backgroundColor = LCUpdaterNeutralFillColor();
+        chevronDisc.layer.cornerRadius = kLCDensityLargeRound / 2;
+        chevronDisc.layer.cornerCurve = kCACornerCurveContinuous;
+        chevronDisc.translatesAutoresizingMaskIntoConstraints = NO;
+        chevronDisc.userInteractionEnabled = NO;
+        UIImageView *chevron = [[UIImageView alloc]
+            initWithImage:[UIImage systemImageNamed:@"chevron.right"
+                withConfiguration:[UIImageSymbolConfiguration
+                    configurationWithPointSize:13
+                                        weight:UIImageSymbolWeightSemibold]]];
+        chevron.tintColor = LCUpdaterSecondaryTextColor();
+        chevron.contentMode = UIViewContentModeCenter;
+        chevron.translatesAutoresizingMaskIntoConstraints = NO;
+        [chevronDisc addSubview:chevron];
+        UIView *separator = [[UIView alloc] init];
+        separator.backgroundColor = LCUpdaterSeparatorColor();
+        separator.translatesAutoresizingMaskIntoConstraints = NO;
+        separator.userInteractionEnabled = NO;
+        [row addSubview:icon];
+        [row addSubview:letter];
+        [row addSubview:text];
+        [row addSubview:chevronDisc];
+        [row addSubview:separator];
+        [footer addSubview:row];
+        row.accessibilityLabel = [NSString stringWithFormat:
+            @"%@, %@", name, metaLabel.text ?: @""];
+        [NSLayoutConstraint activateConstraints:@[
+            [row.leadingAnchor
+                constraintEqualToAnchor:footer.leadingAnchor],
+            [row.trailingAnchor
+                constraintEqualToAnchor:footer.trailingAnchor],
+            [row.topAnchor
+                constraintEqualToAnchor:previous.bottomAnchor
+                               constant:previousBottom],
+            [row.heightAnchor
+                constraintEqualToConstant:kLCDensityLargeRow],
+            [icon.leadingAnchor
+                constraintEqualToAnchor:row.leadingAnchor
+                               constant:16],
+            [icon.centerYAnchor
+                constraintEqualToAnchor:row.centerYAnchor],
+            [icon.widthAnchor
+                constraintEqualToConstant:kLCDensityLargeIcon],
+            [icon.heightAnchor
+                constraintEqualToConstant:kLCDensityLargeIcon],
+            [letter.centerXAnchor
+                constraintEqualToAnchor:icon.centerXAnchor],
+            [letter.centerYAnchor
+                constraintEqualToAnchor:icon.centerYAnchor],
+            [text.leadingAnchor
+                constraintEqualToAnchor:icon.trailingAnchor
+                               constant:12],
+            [text.centerYAnchor
+                constraintEqualToAnchor:row.centerYAnchor],
+            [text.trailingAnchor
+                constraintLessThanOrEqualToAnchor:
+                    chevronDisc.leadingAnchor constant:-8],
+            [chevronDisc.trailingAnchor
+                constraintEqualToAnchor:row.trailingAnchor
+                               constant:-16],
+            [chevronDisc.centerYAnchor
+                constraintEqualToAnchor:row.centerYAnchor],
+            [chevronDisc.widthAnchor
+                constraintEqualToConstant:kLCDensityLargeRound],
+            [chevronDisc.heightAnchor
+                constraintEqualToConstant:kLCDensityLargeRound],
+            [chevron.centerXAnchor
+                constraintEqualToAnchor:chevronDisc.centerXAnchor],
+            [chevron.centerYAnchor
+                constraintEqualToAnchor:chevronDisc.centerYAnchor],
+            [separator.leadingAnchor
+                constraintEqualToAnchor:row.leadingAnchor
+                               constant:16],
+            [separator.trailingAnchor
+                constraintEqualToAnchor:row.trailingAnchor
+                               constant:-16],
+            [separator.bottomAnchor
+                constraintEqualToAnchor:row.bottomAnchor],
+            [separator.heightAnchor
+                constraintEqualToConstant:1],
+        ]];
+        previous = row;
+        previousBottom = 0;
+    }
+    [previous.bottomAnchor
+        constraintEqualToAnchor:footer.bottomAnchor
+                       constant:-16].active = YES;
+    return footer;
+}
+
+/// Title ~20 + 4 + rows 60 + bottom 16 (top gap is the
+/// surface inset: grid 16, list section footer 12).
+- (CGFloat)sourcesFooterHeight {
+    if (![self sourcesFooterVisible]) {
+        return 0;
+    }
+    return 20 + 4 +
+        kLCDensityLargeRow * (CGFloat)_sources.count + 16;
+}
+
+/// Install/refresh both surfaces' Sources footer.
+/// Signature-guarded: progressive publishes that change
+/// no source identity/count/health skip the rebuild.
+- (void)refreshSourcesFooter {
+    if (!_tableView || !_collectionView) {
+        return;
+    }
+    NSMutableString *signature = [NSMutableString stringWithFormat:
+        @"%d|%@|%@", [self sourcesFooterVisible],
+        _selectedSourceKey ?: @"", _chromeLanguageToken ?: @""];
+    if ([self sourcesFooterVisible]) {
+        for (LCSourceStatus *status in _sources) {
+            [signature appendFormat:@"\n%@|%@|%lu|%d|%d|%@",
+                LCUpdaterSourceKeyForStatus(status),
+                status.name ?: @"",
+                (unsigned long)(status.apps.count ?:
+                                status.appCount),
+                status.usedCache,
+                status.errorMessage.length > 0,
+                [self sourcesFooterMetaForStatus:status]];
+        }
+    }
+    CGFloat height = [self sourcesFooterHeight];
+    BOOL heightChanged = fabs(height - _sourcesFooterHeight) > 0.5;
+    _sourcesFooterHeight = height;
+    UICollectionViewFlowLayout *flow =
+        (UICollectionViewFlowLayout *)
+            _collectionView.collectionViewLayout;
+    CGFloat width = self.view.bounds.size.width;
+    CGSize footerSize = height > 0 && width > 0
+        ? CGSizeMake(width, height) : CGSizeZero;
+    if (!CGSizeEqualToSize(flow.footerReferenceSize,
+                           footerSize)) {
+        flow.footerReferenceSize = footerSize;
+    }
+    if ([signature isEqualToString:_sourcesFooterSignature] &&
+        !heightChanged) {
+        return;
+    }
+    _sourcesFooterSignature = [signature copy];
+    if (height > 0) {
+        UIView *footer = [self buildSourcesFooterView];
+        footer.frame = CGRectMake(0, 0,
+            MAX(width, 320), height);
+        _tableView.tableFooterView = footer;
+    } else {
+        _tableView.tableFooterView = nil;
+    }
+    [_collectionView.collectionViewLayout invalidateLayout];
+}
+
+- (void)sourcesFooterRowTapped:(UIButton *)sender {
+    if (sender.tag < 0 ||
+        sender.tag >= (NSInteger)_sources.count) {
+        return;
+    }
+    NSString *key =
+        LCUpdaterSourceKeyForStatus(_sources[(NSUInteger)sender.tag]);
+    // Tapping the selected source again clears the filter.
+    [self selectSourceKey:
+        [key isEqualToString:_selectedSourceKey] ? nil : key];
+    _sourcesFooterSignature = nil;
+    [self refreshSourcesFooter];
+}
+
+- (void)sourcesFooterManageTapped {
+    LCUpdaterLightHaptic();
+    LCUpdaterOpenSourceManagement(
+        LCUpdaterPluginContainer(self));
+}
+
+- (UICollectionReusableView *)collectionView:
+        (UICollectionView *)collectionView
+    viewForSupplementaryElementOfKind:(NSString *)kind
+                           atIndexPath:(NSIndexPath *)indexPath {
+    UICollectionReusableView *footer = [collectionView
+        dequeueReusableSupplementaryViewOfKind:kind
+                           withReuseIdentifier:@"sourcesFooter"
+                                  forIndexPath:indexPath];
+    for (UIView *subview in
+         [footer.subviews copy]) {
+        [subview removeFromSuperview];
+    }
+    if ([kind isEqualToString:
+            UICollectionElementKindSectionFooter] &&
+        [self sourcesFooterVisible]) {
+        UIView *content = [self buildSourcesFooterView];
+        content.translatesAutoresizingMaskIntoConstraints = NO;
+        [footer addSubview:content];
+        [NSLayoutConstraint activateConstraints:@[
+            [content.leadingAnchor
+                constraintEqualToAnchor:footer.leadingAnchor],
+            [content.trailingAnchor
+                constraintEqualToAnchor:footer.trailingAnchor],
+            [content.topAnchor
+                constraintEqualToAnchor:footer.topAnchor],
+            [content.bottomAnchor
+                constraintEqualToAnchor:footer.bottomAnchor],
+        ]];
+    }
+    return footer;
 }
 
 - (void)selectSourceKey:(NSString *)key {
@@ -3280,8 +3705,13 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
         // Snapshot-driven: no snap animation overlapping reload.
         [_topCollapser expandAnimated:NO];
     }
+    _browseQueryEmpty =
+        LCUpdaterNormalizeBrowseQuery(query).length == 0;
+    _showsAddSourceCell =
+        _entries.count > 0 && _browseQueryEmpty;
     [self refreshSourceMenu];
     [self updateContentVisibility];
+    [self refreshSourcesFooter];
     // C08: identical row identity/order -> reload visible cells
     // only (off-screen cells reconfigure when dequeued). Any
     // insert/delete/reorder/empty-state change falls back to a
@@ -3293,6 +3723,7 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     BOOL sameIdentity = _entries.count > 0 &&
         _lastReloadedKeysValid &&
         _lastReloadedEntryCount == _entries.count &&
+        _lastReloadedShowsAddCell == _showsAddSourceCell &&
         entryKeysHash == _lastReloadedEntryKeysHash;
     BOOL showTable = !_tableView.hidden;
     // The visible surface skipped a reload while it was
@@ -3434,6 +3865,7 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     _lastReloadedEntryKeysHash = entryKeysHash;
     _lastReloadedEntryContentKeysHash = entryContentKeysHash;
     _lastReloadedEntryCount = _entries.count;
+    _lastReloadedShowsAddCell = _showsAddSourceCell;
     _lastReloadedKeysValid = YES;
     if (focusedInstallKey.length > 0) {
         // Visible surface only: laying out the hidden one
@@ -4227,11 +4659,27 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
 #pragma mark UICollectionView
 
 - (NSInteger)collectionView:(UICollectionView *)collectionView numberOfItemsInSection:(NSInteger)section {
-    return (NSInteger)_entries.count;
+    // +1: prototype Add Source tail tile while browsing.
+    return (NSInteger)_entries.count +
+        (_showsAddSourceCell ? 1 : 0);
 }
 
 - (UICollectionViewCell *)collectionView:(UICollectionView *)collectionView
                   cellForItemAtIndexPath:(NSIndexPath *)indexPath {
+    if (indexPath.item == (NSInteger)_entries.count &&
+        _showsAddSourceCell) {
+        LCUpdaterBrowseGridCell *addCell =
+            [collectionView dequeueReusableCellWithReuseIdentifier:@"grid"
+                                                      forIndexPath:indexPath];
+        [addCell configureAddSourceTileName:
+                     LCLocalized(@"Add Source")
+                                       meta:@"URL / GitHub"];
+        __weak typeof(self) weakSelf = self;
+        addCell.detailsHandler = ^{
+            [weakSelf addSource];
+        };
+        return addCell;
+    }
     if (indexPath.item >= (NSInteger)_entries.count) {
         // Stale-count dequeue: blank name/meta/icon/badges,
         // not just the handler (prepareForReuse keeps them
@@ -4261,6 +4709,11 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     NSTimeInterval tapStart =
         [NSDate timeIntervalSinceReferenceDate];
     [collectionView deselectItemAtIndexPath:indexPath animated:YES];
+    if (indexPath.item == (NSInteger)_entries.count &&
+        _showsAddSourceCell) {
+        [self addSource];
+        return;
+    }
     if (indexPath.item >= (NSInteger)_entries.count) {
         [_searchBar resignFirstResponder];
         return;
