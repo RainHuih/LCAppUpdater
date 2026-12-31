@@ -1720,10 +1720,11 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         [[LCUpdaterService sharedService] gitHubAccount];
     BOOL hasToken =
         [[LCUpdaterService sharedService] gitHubToken].length > 0;
-    return account.length
-        ? [NSString stringWithFormat:@"%@ · %@", account,
-              hasToken ? LCLocalized(@"Token saved")
-                       : LCLocalized(@"Not configured")]
+    (void)account;
+    return hasToken
+        ? [NSString stringWithFormat:@"%@ · %@",
+              LCLocalized(@"Token"),
+              LCLocalized(@"Rate Limit")]
         : LCLocalized(@"Not configured");
 }
 - (NSString *)computeGitHubTokenSummary:(BOOL *)outFallback {
@@ -2822,10 +2823,10 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     if (indexPath.section == 14) {
         // Cloud Sync (#35): status detail mirrors the sync page —
         // Off, last sync time, or Failed.
-        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"cloudsync"];
+        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"cloudsync2"];
         cell.backgroundColor = LCUpdaterPaperColor();
         if (!cell) {
-            cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"cloudsync"];
+            cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"cloudsync2"];
             cell.backgroundColor = LCUpdaterPaperColor();
         }
         [self styleSettingsCell:cell];
@@ -2834,8 +2835,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         [self setSettingsRowIcon:cell symbol:@"icloud" tint:syncFailed ? LCUpdaterDangerColor() : LCUpdaterTileBlueColor()];
         // Main entry named for its subpage scope
         // (Cloud Sync + Back Up + Restore).
-        cell.textLabel.text = LCLocalized(
-            _settingsPage == 0 ? @"Sync & Backup" : @"Cloud Sync");
+        cell.textLabel.text = LCLocalized(@"Cloud Sync");
         cell.detailTextLabel.text = !sync.enabled
             ? LCLocalized(@"Off")
             : (syncFailed ? LCLocalized(@"Failed")
@@ -2931,10 +2931,10 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         return cell;
     }
     if (indexPath.section == 9) {
-        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"autocheck"];
+        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"autocheck2"];
         cell.backgroundColor = LCUpdaterPaperColor();
         if (!cell) {
-            cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"autocheck"];
+            cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"autocheck2"];
             cell.backgroundColor = LCUpdaterPaperColor();
         }
         [self styleSettingsCell:cell];
