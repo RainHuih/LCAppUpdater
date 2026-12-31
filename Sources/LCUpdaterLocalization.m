@@ -1831,7 +1831,7 @@ static NSDictionary<NSString *, NSString *> *LCUpdaterChineseStrings(void) {
     static NSDictionary<NSString *, NSString *> *strings;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        NSMutableData *raw = [NSMutableData dataWithLength:85300];
+        NSMutableData *raw = [NSMutableData dataWithLength:85434];
         uLongf rawLength = raw.length;
         int rc = uncompress(raw.mutableBytes, &rawLength,
             LCUpdaterChineseStringsBlob,
