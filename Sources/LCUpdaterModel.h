@@ -260,6 +260,7 @@ NSComparisonResult LCCompareVersions(NSString * _Nullable a,
 @property (nonatomic, copy) NSString *repo;
 @property (nonatomic, copy, nullable) NSString *bundleIdentifier;
 @property (nonatomic, copy, nullable) NSString *displayName;
+@property (nonatomic, copy, nullable) NSString *repoDescription;
 @property (nonatomic, readonly) NSString *fullName;
 @property (nonatomic, readonly) NSURL *pageURL;
 - (NSDictionary *)dictionaryValue;

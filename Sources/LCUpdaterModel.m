@@ -366,6 +366,9 @@ static NSString *LCTruncatedString(NSString *value,
     if (self.displayName.length) {
         dict[@"displayName"] = self.displayName;
     }
+    if (self.repoDescription.length) {
+        dict[@"repoDescription"] = self.repoDescription;
+    }
     return dict;
 }
 + (instancetype)fromDictionary:(id)dict {
@@ -410,6 +413,8 @@ static NSString *LCTruncatedString(NSString *value,
         LCTruncatedString(LCSafeString(d[@"bundleIdentifier"]), 256);
     item.displayName =
         LCTruncatedString(LCSafeString(d[@"displayName"]), 256);
+    item.repoDescription =
+        LCTruncatedString(LCSafeString(d[@"repoDescription"]), 4096);
     return item;
 }
 + (BOOL)parseInput:(NSString *)input owner:(NSString **)owner repo:(NSString **)repo {

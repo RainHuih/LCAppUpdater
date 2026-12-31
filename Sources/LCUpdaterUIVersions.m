@@ -2276,6 +2276,26 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
         _resolution = LCUpdaterResolveAggregateTarget(
             @[], _installed.version, _installed.buildVersion);
     }
+    // Duplicate rows (same version+asset from aggregate
+    // sources) collapse to one.
+    {
+        NSMutableSet<NSString *> *seen = [NSMutableSet set];
+        NSMutableArray<LCSourceVersion *> *unique =
+            [NSMutableArray array];
+        for (LCSourceVersion *candidate in _versions) {
+            NSString *key = [NSString stringWithFormat:
+                @"%@\n%@\n%@\n%@",
+                candidate.version ?: @"",
+                candidate.downloadURL.absoluteString ?: @"",
+                candidate.assetName ?: @"",
+                candidate.size ?: @""];
+            if (![seen containsObject:key]) {
+                [seen addObject:key];
+                [unique addObject:candidate];
+            }
+        }
+        _versions = [unique copy];
+    }
     [_expandedRows removeAllObjects];
     [_fullNotesRows removeAllObjects];
     for (NSUInteger i = 0; i < _versions.count; i++) {
@@ -4411,7 +4431,7 @@ typedef struct {
         case LCUpdaterVersionsSectionSources:
             return LCLocalized(@"Sources");
         case LCUpdaterVersionsSectionDescription:
-            return LCLocalized(@"Description");
+            return @"";
         case LCUpdaterVersionsSectionCopy:
             return LCLocalized(@"Info");
         case LCUpdaterVersionsSectionVersions:
@@ -5811,9 +5831,19 @@ typedef struct {
     // in the nav ... menu), never an orange down-arrow.
     BOOL hasAction = (rowResolution.hasAllowedDownload &&
                       !current) || needsUnlock;
-    cell.actionButton.hidden = !hasAction;
+    cell.actionButton.hidden = !hasAction && !current;
     cell.actionButton.enabled = hasAction;
+    cell.actionButton.userInteractionEnabled = hasAction;
     cell.actionButton.accessibilityElementsHidden = !hasAction;
+    if (current) {
+        LCUpdaterStyleRoundActionButtonWithSymbol(
+            cell.actionButton, @"checkmark",
+            LCPillStyleNeutral);
+        cell.actionButton.backgroundColor =
+            LCUpdaterSuccessFillColor();
+        cell.actionButton.tintColor =
+            LCUpdaterSuccessTextColor();
+    }
     if (hasAction) {
         NSString *actionTitle = needsUnlock ? LCLocalized(@"Unlock")
             : LCUpdaterResolutionActionTitle(rowResolution);

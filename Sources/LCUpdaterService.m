@@ -6964,6 +6964,46 @@ static NSString *LCStripQueryMarker(NSString *text) {
                                   deadline:(NSDate * _Nullable)deadline
                                 fetchStart:(NSDate * _Nullable)fetchStart {
     [self prepareStatus:status forGitHubRepo:repo];
+    // Repo description (app About) is not in the releases
+    // payload: fetch repo metadata once, persist on the
+    // repo record, reuse after. GitHub-source apps showed
+    // No description forever without this.
+    if (!repo.repoDescription.length &&
+        ![LCUpdaterSelfUpdate isGitHubRateLimited] &&
+        !(deadline && deadline.timeIntervalSinceNow <= 0)) {
+        NSURL *metaURL = [NSURL URLWithString:
+            [NSString stringWithFormat:
+                @"https://api.github.com/repos/%@/%@",
+                LCUpdaterEncodedPathComponent(repo.owner),
+                LCUpdaterEncodedPathComponent(repo.repo)]];
+        NSHTTPURLResponse *metaResponse = nil;
+        NSData *metaData = metaURL
+            ? [self fetchURL:metaURL
+                     headers:[self gitHubAPIHeaders]
+                    response:&metaResponse error:NULL]
+            : nil;
+        if (metaResponse.statusCode == 200 &&
+            metaData.length) {
+            NSDictionary *meta = LCSafeDictionary(
+                LCParseJSONDataBounded(metaData, nil, nil));
+            NSString *desc = LCUpdaterTruncatedString(
+                LCSafeString(meta[@"description"]), 4096);
+            if (desc.length) {
+                repo.repoDescription = desc;
+                NSMutableArray<LCGitHubRepo *> *next =
+                    [[self gitHubRepos] mutableCopy];
+                for (NSUInteger i = 0; i < next.count; i++) {
+                    if ([next[i].fullName.lowercaseString
+                            isEqualToString:
+                                repo.fullName.lowercaseString]) {
+                        next[i] = repo;
+                        break;
+                    }
+                }
+                [self persistGitHubRepos:next];
+            }
+        }
+    }
     // The shared newest-100 window, identical to import
     // detection and the search-binding check (see
     // LCUpdaterService.h): a narrower load window made a repo
@@ -7555,6 +7595,7 @@ static NSString *LCStripQueryMarker(NSString *text) {
     }
     app.bundleIdentifier = bound;
     app.developerName = repo.owner;
+    app.appDescription = repo.repoDescription;
     app.versions = versions;
     app.latestVersion =
             LCUpdaterLatestSourceVersion(versions);
