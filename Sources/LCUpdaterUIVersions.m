@@ -113,7 +113,7 @@
     __weak typeof(self) weakSelf = self;
     LCUpdaterTranslateText(self.originalText,
         LCUpdaterTranslationTargetLanguage(),
-        ^(NSString *result, NSString *error) {
+        ^(NSString *result, NSString *__unused error) {
         LCUpdaterNotesPageViewController *page = weakSelf;
         if (!page) {
             return;
