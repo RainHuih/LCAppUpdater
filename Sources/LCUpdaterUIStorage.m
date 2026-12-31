@@ -321,7 +321,7 @@ static void LCUpdaterStorageDeleteItems(
     // against ~64-140 actual rows churned estimated heights
     // while scrolling and ghosted overlapping cards
     // (Hui video 2026-12-25).
-    self.tableView.estimatedRowHeight = 62;
+    self.tableView.estimatedRowHeight = kLCDensityLargeRow;
     LCApplyCardSectionInset(self.tableView);
     // Room for the pinned Clean Selected bar (44 button,
     // 8 top padding, button bottom 16 into the safe area —
@@ -1306,7 +1306,7 @@ static UIImageView *LCStorageIcon(UITableViewCell *cell, NSInteger tag) {
         UILabel *title = LCStorageLabel(cell, 101, 16,
                                         UIFontWeightSemibold,
                                         LCUpdaterInkColor());
-        UILabel *size = LCStorageLabel(cell, 103, 15,
+        UILabel *size = LCStorageLabel(cell, 103, 16,
                                        UIFontWeightRegular,
                                        LCUpdaterSecondaryTextColor());
         UIImageView *chevron = LCStorageIcon(cell, 105);
@@ -1315,8 +1315,8 @@ static UIImageView *LCStorageIcon(UITableViewCell *cell, NSInteger tag) {
             [icon.leadingAnchor constraintEqualToAnchor:content.leadingAnchor
                                                constant:16],
             [icon.centerYAnchor constraintEqualToAnchor:content.centerYAnchor],
-            [icon.widthAnchor constraintEqualToConstant:29],
-            [icon.heightAnchor constraintEqualToConstant:29],
+            [icon.widthAnchor constraintEqualToConstant:kLCDensityLargeIcon],
+            [icon.heightAnchor constraintEqualToConstant:kLCDensityLargeIcon],
             [title.leadingAnchor constraintEqualToAnchor:icon.trailingAnchor
                                                 constant:12],
             [title.centerYAnchor
@@ -1371,7 +1371,7 @@ static UIImageView *LCStorageIcon(UITableViewCell *cell, NSInteger tag) {
         chevron.transform = transform;
     }
     cell.selectionStyle = UITableViewCellSelectionStyleDefault;
-    cell.separatorInset = UIEdgeInsetsMake(0, 57, 0, 0);
+    cell.separatorInset = UIEdgeInsetsMake(0, 72, 0, 0);
     cell.accessibilityTraits = UIAccessibilityTraitButton;
     cell.accessibilityLabel = title.text;
     cell.accessibilityValue = [NSString stringWithFormat:
@@ -1398,10 +1398,10 @@ static UIImageView *LCStorageIcon(UITableViewCell *cell, NSInteger tag) {
         UILabel *title = LCStorageLabel(cell, 101, 16,
                                         UIFontWeightRegular,
                                         LCUpdaterInkColor());
-        UILabel *subtitle = LCStorageLabel(cell, 102, 13,
+        UILabel *subtitle = LCStorageLabel(cell, 102, 12,
                                            UIFontWeightRegular,
                                            LCUpdaterSecondaryTextColor());
-        UILabel *size = LCStorageLabel(cell, 103, 15,
+        UILabel *size = LCStorageLabel(cell, 103, 16,
                                        UIFontWeightRegular,
                                        LCUpdaterSecondaryTextColor());
         UIView *content = cell.contentView;
@@ -1506,7 +1506,7 @@ static UIImageView *LCStorageIcon(UITableViewCell *cell, NSInteger tag) {
     if (indexPath.section == 0) {
         return LCScaledValue(150);
     }
-    return 44;
+    return kLCDensityLargeRow;
 }
 
 - (CGFloat)tableView:(UITableView *)tableView

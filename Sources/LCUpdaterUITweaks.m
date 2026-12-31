@@ -1631,7 +1631,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     [tile addSubview:glyph];
     UILabel *title = [[UILabel alloc] init];
     title.translatesAutoresizingMaskIntoConstraints = NO;
-    title.font = LCScaledFont(19, UIFontWeightSemibold);
+    title.font = [UIFont systemFontOfSize:kLCDensityLargeTitle weight:UIFontWeightHeavy];
     title.textColor = LCUpdaterInkColor();
     title.numberOfLines = 0;
     title.adjustsFontForContentSizeCategory = YES;
@@ -1680,7 +1680,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     config.background.backgroundColor = _installed
         ? LCUpdaterNeutralFillColor()
         : LCUpdaterAccentFillColor();
-    config.background.cornerRadius = 16;
+    config.background.cornerRadius = 18;
     config.baseForegroundColor = _installed
         ? LCUpdaterSecondaryTextColor()
         : LCUpdaterAccentColor();
@@ -1725,9 +1725,9 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
         [action.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-kCellMargin],
         [action.topAnchor constraintEqualToAnchor:card.topAnchor constant:kCellPaddingY],
         [action.widthAnchor constraintEqualToConstant:
-            _showsInstallAction ? 32 : 0],
+            _showsInstallAction ? kLCDensityLargeRound : 0],
         [action.heightAnchor constraintEqualToConstant:
-            _showsInstallAction ? 32 : 0],
+            _showsInstallAction ? kLCDensityLargeRound : 0],
         [card.leadingAnchor constraintEqualToAnchor:wrap.leadingAnchor constant:16],
         [card.trailingAnchor constraintEqualToAnchor:wrap.trailingAnchor constant:-16],
         [card.topAnchor constraintEqualToAnchor:wrap.topAnchor constant:8],
@@ -8166,7 +8166,7 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
     self.view.backgroundColor = LCUpdaterPaperColor();
     self.tableView.rowHeight = UITableViewAutomaticDimension;
-    self.tableView.estimatedRowHeight = 58;
+    self.tableView.estimatedRowHeight = 60;
     LCApplyCardSectionInset(self.tableView);
     // Header from the init item right away; the async
     // refresh below replaces it with the scanned state
@@ -10070,9 +10070,12 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
 - (UIButton *)cardButton:(NSString *)title primary:(BOOL)primary action:(SEL)action {
     UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
     button.translatesAutoresizingMaskIntoConstraints = NO;
-    UIButtonConfiguration *config = primary
-        ? [UIButtonConfiguration filledButtonConfiguration]
-        : [UIButtonConfiguration grayButtonConfiguration];
+    UIButtonConfiguration *config =
+        [UIButtonConfiguration filledButtonConfiguration];
+    if (!primary) {
+        config.baseBackgroundColor = LCUpdaterNeutralFillColor();
+        config.baseForegroundColor = LCUpdaterInkColor();
+    }
     config.cornerStyle = UIButtonConfigurationCornerStyleFixed;
     config.background.cornerRadius = 14;
     if (primary) {

@@ -516,7 +516,7 @@ typedef NS_ENUM(NSInteger, LCSyncPasswordMode) {
     // Warning / strength / action-pill rows run well past
     // 44; a 44 estimate made the scroll position jump as
     // real heights landed.
-    self.tableView.estimatedRowHeight = 48;
+    self.tableView.estimatedRowHeight = kLCDensityLargeRow;
     self.tableView.keyboardDismissMode =
         UIScrollViewKeyboardDismissModeOnDrag;
     self.tableView.sectionHeaderTopPadding = 0;
@@ -979,7 +979,7 @@ static NSNumber *LCSyncCount(NSDictionary *counts,
     // Warning / strength / action-pill rows run well past
     // 44; a 44 estimate made the scroll position jump as
     // real heights landed.
-    self.tableView.estimatedRowHeight = 48;
+    self.tableView.estimatedRowHeight = kLCDensityLargeRow;
     self.tableView.keyboardDismissMode =
         UIScrollViewKeyboardDismissModeOnDrag;
     self.tableView.sectionHeaderTopPadding = 0;

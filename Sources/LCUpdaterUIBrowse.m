@@ -915,7 +915,9 @@ static NSUInteger LCUpdaterBrowseKeysHash(
     _errorRetryButton =
         [LCUpdaterExpandedHitButton buttonWithType:UIButtonTypeSystem];
     _errorRetryButton.translatesAutoresizingMaskIntoConstraints = NO;
-    UIButtonConfiguration *retryConfig = [UIButtonConfiguration grayButtonConfiguration];
+    UIButtonConfiguration *retryConfig = [UIButtonConfiguration filledButtonConfiguration];
+    retryConfig.baseBackgroundColor = LCUpdaterNeutralFillColor();
+    retryConfig.baseForegroundColor = LCUpdaterInkColor();
     retryConfig.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
     retryConfig.contentInsets = NSDirectionalEdgeInsetsMake(6, 14, 6, 14);
     retryConfig.title = LCLocalized(@"Retry");

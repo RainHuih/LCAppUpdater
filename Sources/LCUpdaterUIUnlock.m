@@ -200,7 +200,9 @@
     UIButton *cancel = [UIButton buttonWithType:UIButtonTypeSystem];
     cancel.translatesAutoresizingMaskIntoConstraints = NO;
     UIButtonConfiguration *cancelConfig =
-        [UIButtonConfiguration grayButtonConfiguration];
+        [UIButtonConfiguration filledButtonConfiguration];
+    cancelConfig.baseBackgroundColor = LCUpdaterNeutralFillColor();
+    cancelConfig.baseForegroundColor = LCUpdaterInkColor();
     cancelConfig.cornerStyle = UIButtonConfigurationCornerStyleFixed;
     cancelConfig.background.cornerRadius = 14;
     cancelConfig.title = LCLocalized(@"Cancel");

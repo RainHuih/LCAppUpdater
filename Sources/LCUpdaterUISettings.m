@@ -334,9 +334,16 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     self.tableView.rowHeight = UITableViewAutomaticDimension;
     // Two-line candidates run past 44; estimating 44 made
     // the scroll position jump as real heights landed.
-    self.tableView.estimatedRowHeight = 48;
+    self.tableView.estimatedRowHeight = kLCDensityLargeRow;
     LCApplyCardSectionInset(self.tableView);
     [self applyCancelButton];
+}
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    // Prototype choice pages (20/32): secondary header
+    // kicker/title; modal use has no parent stack, so
+    // the installer no-ops there.
+    LCUpdaterInstallSecondaryPageHeader(self);
 }
 - (void)setShowsCancelButton:(BOOL)showsCancelButton {
     _showsCancelButton = showsCancelButton;
@@ -379,7 +386,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
 }
 - (CGFloat)tableView:(UITableView *)tableView estimatedHeightForRowAtIndexPath:(NSIndexPath *)indexPath {
     (void)tableView; (void)indexPath;
-    return 48;
+    return kLCDensityLargeRow;
 }
 
 // Untitled sections: no default insetGrouped header
@@ -407,6 +414,12 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         cell.backgroundColor = LCUpdaterPaperColor();
     }
     LCUpdaterStyleSettingsCell(cell);
+    // Full-large row floor 60: 20+20 margins around the
+    // 16pt name; two-line candidates still grow.
+    UIEdgeInsets choiceMargins = cell.contentView.layoutMargins;
+    choiceMargins.top = 20;
+    choiceMargins.bottom = 20;
+    cell.contentView.layoutMargins = choiceMargins;
     // No icon tile on choice rows: text sits at the plain
     // 16pt margin, so the separator follows it.
     cell.separatorInset = UIEdgeInsetsMake(0, kCellMargin, 0, 0);
@@ -471,8 +484,12 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     self.navigationItem.largeTitleDisplayMode =
         UINavigationItemLargeTitleDisplayModeNever;
     self.tableView.rowHeight = UITableViewAutomaticDimension;
-    self.tableView.estimatedRowHeight = 48;
+    self.tableView.estimatedRowHeight = kLCDensityLargeRow;
     LCApplyCardSectionInset(self.tableView);
+}
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    LCUpdaterInstallSecondaryPageHeader(self);
 }
 
 - (NSInteger)tableView:(UITableView *)tableView
@@ -585,7 +602,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     self.tableView.backgroundColor = LCUpdaterPaperColor();
     self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
     self.tableView.rowHeight = UITableViewAutomaticDimension;
-    self.tableView.estimatedRowHeight = 44;
+    self.tableView.estimatedRowHeight = kLCDensityLargeRow;
     LCApplyCardSectionInset(self.tableView);
     [self refreshAPIKeyStoredStateAsync];
 }
@@ -2221,14 +2238,11 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     if (_settingsPage != 0) return 2;
     return 40;
 }
-/// Full-large row 60 on the main page; accessibility
-/// Dynamic Type keeps automatic height so two-line
-/// subtitle rows never clip. Subpages: batch 5.
+/// Full-large row 60 on the main page and subpages
+/// (batch 5b); accessibility Dynamic Type keeps
+/// automatic height so two-line subtitle rows never clip.
 - (CGFloat)tableView:(UITableView *)tableView
     heightForRowAtIndexPath:(NSIndexPath *)indexPath {
-    if (_settingsPage != 0) {
-        return UITableViewAutomaticDimension;
-    }
     if (UIContentSizeCategoryIsAccessibilityCategory(
             self.traitCollection.preferredContentSizeCategory)) {
         return UITableViewAutomaticDimension;

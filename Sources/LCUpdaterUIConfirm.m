@@ -328,7 +328,7 @@ NSAttributedString *LCUpdaterConfirmNotesText(NSString *rawNotes);
     }
     UILabel *title = [[UILabel alloc] init];
     title.translatesAutoresizingMaskIntoConstraints = NO;
-    title.font = LCScaledFont(17, UIFontWeightSemibold);
+    title.font = LCScaledFont(16, UIFontWeightSemibold);
     title.textColor = LCUpdaterInkColor();
     title.numberOfLines = 2;
     title.adjustsFontForContentSizeCategory = YES;
@@ -528,7 +528,9 @@ NSAttributedString *LCUpdaterConfirmNotesText(NSString *rawNotes);
 
     UIButton *cancel = [UIButton buttonWithType:UIButtonTypeSystem];
     cancel.translatesAutoresizingMaskIntoConstraints = NO;
-    UIButtonConfiguration *cancelConfig = [UIButtonConfiguration grayButtonConfiguration];
+    UIButtonConfiguration *cancelConfig = [UIButtonConfiguration filledButtonConfiguration];
+    cancelConfig.baseBackgroundColor = LCUpdaterNeutralFillColor();
+    cancelConfig.baseForegroundColor = LCUpdaterInkColor();
     cancelConfig.cornerStyle = UIButtonConfigurationCornerStyleFixed;
     cancelConfig.background.cornerRadius = 14;
     cancelConfig.title = LCLocalized(@"Cancel");

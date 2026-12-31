@@ -262,7 +262,7 @@ static void LCSetButtonTitleIfChanged(UIButton *button,
         _titleLabel.adjustsFontForContentSizeCategory = YES;
         _titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
         _statusLabel = [[UILabel alloc] init];
-        _statusLabel.font = LCScaledFont(13, UIFontWeightRegular);
+        _statusLabel.font = LCScaledFont(12, UIFontWeightRegular);
         _statusLabel.textColor = LCUpdaterSecondaryTextColor();
         _statusLabel.numberOfLines = 0;
         _statusLabel.adjustsFontForContentSizeCategory = YES;
@@ -1378,7 +1378,7 @@ static NSString *LCDownloadsDisplaySignature(
     [self.tableView registerClass:[LCUpdaterAppCell class] forCellReuseIdentifier:@"app"];
     [self.tableView registerClass:[LCUpdaterEmptyCell class] forCellReuseIdentifier:@"empty"];
     self.tableView.rowHeight = UITableViewAutomaticDimension;
-    self.tableView.estimatedRowHeight = 64;
+    self.tableView.estimatedRowHeight = kLCDensityLargeRow;
     // Last section must scroll clear of the floating tab
     // capsule (40 + 12 gap + breathing room; Storage
     // subpage uses the same contentInset pattern).

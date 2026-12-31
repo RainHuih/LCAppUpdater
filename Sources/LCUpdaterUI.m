@@ -521,7 +521,9 @@ NSString *LCUpdaterFittingCacheKey(
         config.baseBackgroundColor = LCUpdaterAccentFillColor();
         config.baseForegroundColor = LCUpdaterAccentColor();
     } else {
-        config = [UIButtonConfiguration grayButtonConfiguration];
+        config = [UIButtonConfiguration filledButtonConfiguration];
+        config.baseBackgroundColor = LCUpdaterNeutralFillColor();
+        config.baseForegroundColor = LCUpdaterInkColor();
     }
     config.cornerStyle = UIButtonConfigurationCornerStyleFixed;
     config.background.cornerRadius = 14;
@@ -6868,7 +6870,9 @@ void LCDismissAndInstall(UIViewController *from, NSURL *url,
     message.hidden = self.cardMessage.length == 0;
     UIButton *cancel = [UIButton buttonWithType:UIButtonTypeSystem];
     cancel.translatesAutoresizingMaskIntoConstraints = NO;
-    UIButtonConfiguration *config = [UIButtonConfiguration grayButtonConfiguration];
+    UIButtonConfiguration *config = [UIButtonConfiguration filledButtonConfiguration];
+    config.baseBackgroundColor = LCUpdaterNeutralFillColor();
+    config.baseForegroundColor = LCUpdaterInkColor();
     config.cornerStyle = UIButtonConfigurationCornerStyleFixed;
     config.background.cornerRadius = 14;
     config.titleLineBreakMode = NSLineBreakByClipping;
@@ -7445,7 +7449,9 @@ void LCUpdaterConfirmEnableDespiteConflicts(
     UIButton *pause = [UIButton buttonWithType:UIButtonTypeSystem];
     pause.hidden = !self.download;
     pause.translatesAutoresizingMaskIntoConstraints = NO;
-    UIButtonConfiguration *pauseConfig = [UIButtonConfiguration grayButtonConfiguration];
+    UIButtonConfiguration *pauseConfig = [UIButtonConfiguration filledButtonConfiguration];
+    pauseConfig.baseBackgroundColor = LCUpdaterNeutralFillColor();
+    pauseConfig.baseForegroundColor = LCUpdaterInkColor();
     pauseConfig.cornerStyle = UIButtonConfigurationCornerStyleFixed;
     pauseConfig.background.cornerRadius = 14;
     pauseConfig.title = LCLocalized(@"Pause");
@@ -7458,7 +7464,9 @@ void LCUpdaterConfirmEnableDespiteConflicts(
         forControlEvents:UIControlEventTouchUpInside];
     UIButton *cancel = [UIButton buttonWithType:UIButtonTypeSystem];
     cancel.translatesAutoresizingMaskIntoConstraints = NO;
-    UIButtonConfiguration *cancelConfig = [UIButtonConfiguration grayButtonConfiguration];
+    UIButtonConfiguration *cancelConfig = [UIButtonConfiguration filledButtonConfiguration];
+    cancelConfig.baseBackgroundColor = LCUpdaterNeutralFillColor();
+    cancelConfig.baseForegroundColor = LCUpdaterInkColor();
     cancelConfig.cornerStyle = UIButtonConfigurationCornerStyleFixed;
     cancelConfig.background.cornerRadius = 14;
     cancelConfig.title = LCLocalized(self.cancelDismissesCardOnly ? @"Close" : @"Cancel");
@@ -15673,7 +15681,7 @@ UIView *LCMakeAppSummaryHeader(CGFloat width,
             primaryStyle == LCPillStyleReinstall
                 ? LCUpdaterWarningBadgeFillColor()
                 : LCUpdaterAccentFillColor();
-        primaryConfig.background.cornerRadius = 16;
+        primaryConfig.background.cornerRadius = 18;
         primaryConfig.baseForegroundColor =
             primaryStyle == LCPillStyleReinstall
                 ? LCUpdaterWarningBadgeTextColor()
@@ -15711,7 +15719,7 @@ UIView *LCMakeAppSummaryHeader(CGFloat width,
         LCUpdaterPillColors(LCPillStyleNeutral,
                             &manageBackground, &manageForeground);
         manageConfig.background.backgroundColor = manageBackground;
-        manageConfig.background.cornerRadius = 16;
+        manageConfig.background.cornerRadius = 18;
         manageConfig.baseForegroundColor = manageForeground;
         manageConfig.contentInsets = NSDirectionalEdgeInsetsZero;
         UIImageSymbolConfiguration *gearConfig =
@@ -15780,8 +15788,8 @@ UIView *LCMakeAppSummaryHeader(CGFloat width,
             [constraints addObjectsFromArray:@[
                 [manageButton.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-kCellMargin],
                 [manageButton.topAnchor constraintEqualToAnchor:card.topAnchor constant:kCellPaddingY],
-                [manageButton.widthAnchor constraintEqualToConstant:32],
-                [manageButton.heightAnchor constraintEqualToConstant:32]
+                [manageButton.widthAnchor constraintEqualToConstant:kLCDensityLargeRound],
+                [manageButton.heightAnchor constraintEqualToConstant:kLCDensityLargeRound]
             ]];
             rowLeading = manageButton;
         }
@@ -15792,8 +15800,8 @@ UIView *LCMakeAppSummaryHeader(CGFloat width,
                                                           forAxis:UILayoutConstraintAxisHorizontal];
             [constraints addObjectsFromArray:@[
                 [primaryButton.topAnchor constraintEqualToAnchor:card.topAnchor constant:kCellPaddingY],
-                [primaryButton.heightAnchor constraintEqualToConstant:32],
-                [primaryButton.widthAnchor constraintEqualToConstant:32],
+                [primaryButton.heightAnchor constraintEqualToConstant:kLCDensityLargeRound],
+                [primaryButton.widthAnchor constraintEqualToConstant:kLCDensityLargeRound],
                 manageButton
                     ? [primaryButton.trailingAnchor constraintEqualToAnchor:manageButton.leadingAnchor constant:-8]
                     : [primaryButton.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-kCellMargin]
