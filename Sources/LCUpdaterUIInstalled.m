@@ -2770,7 +2770,8 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
                 section < (NSInteger)_sectionKinds.count
             ? _sectionKinds[(NSUInteger)section].integerValue
             : -1;
-        return kind == LCUpdaterInstalledSectionHero ? 0 : 12;
+        return kind == LCUpdaterInstalledSectionHero
+            ? CGFLOAT_MIN : 12; // grouped: 0 = default header height (blank row under search)
     }
     // Updates inbox kicker line above the section title.
     NSInteger kind = section >= 0 &&
@@ -2780,6 +2781,14 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
         kind == LCUpdaterInstalledSectionHero;
     (void)updates;
     return 40;
+}
+// Estimated must match actual: surfaces estimate 40, so
+// the headerless hero section reserved a blank row at
+// first paint under the search field.
+- (CGFloat)tableView:(UITableView *)tableView
+    estimatedHeightForHeaderInSection:(NSInteger)section {
+    return [self tableView:tableView
+        heightForHeaderInSection:section];
 }
 - (UIView *)tableView:(UITableView *)tableView
     viewForHeaderInSection:(NSInteger)section {
@@ -2825,7 +2834,8 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
     (void)tableView; (void)section;
     // Prototype .sec margin-top 16 lives in the next
     // header's label top inset; a footer would stack.
-    return 0;
+    // CGFLOAT_MIN, not 0: grouped reads 0 as default.
+    return CGFLOAT_MIN;
 }
 - (UIView *)tableView:(UITableView *)tableView
     viewForFooterInSection:(NSInteger)section {
@@ -4500,7 +4510,7 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
 - (CGFloat)tableView:(UITableView *)tableView
     heightForHeaderInSection:(NSInteger)section {
     return [self tableView:tableView
-        titleForHeaderInSection:section].length ? 40 : 0;
+        titleForHeaderInSection:section].length ? 40 : CGFLOAT_MIN;
 }
 - (UIView *)tableView:(UITableView *)tableView
     viewForHeaderInSection:(NSInteger)section {

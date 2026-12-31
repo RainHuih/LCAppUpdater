@@ -1827,7 +1827,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
 - (CGFloat)tableView:(UITableView *)tableView
     heightForHeaderInSection:(NSInteger)section {
     return [self tableView:tableView
-        titleForHeaderInSection:section].length ? 40 : 0;
+        titleForHeaderInSection:section].length ? 40 : CGFLOAT_MIN;
 }
 - (UIView *)tableView:(UITableView *)tableView
     viewForHeaderInSection:(NSInteger)section {
@@ -8571,7 +8571,7 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
 - (CGFloat)tableView:(UITableView *)tableView
     heightForHeaderInSection:(NSInteger)section {
     return [self tableView:tableView
-        titleForHeaderInSection:section].length ? 40 : 0;
+        titleForHeaderInSection:section].length ? 40 : CGFLOAT_MIN;
 }
 - (UIView *)tableView:(UITableView *)tableView
     viewForHeaderInSection:(NSInteger)section {

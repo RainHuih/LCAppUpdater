@@ -946,7 +946,7 @@ static CGFloat LCUpdaterFixedAppRowHeight(void) {
 - (CGFloat)tableView:(UITableView *)tableView
     heightForHeaderInSection:(NSInteger)section {
     return [self tableView:tableView
-        titleForHeaderInSection:section].length ? 40 : 0;
+        titleForHeaderInSection:section].length ? 40 : CGFLOAT_MIN;
 }
 - (UIView *)tableView:(UITableView *)tableView
     viewForHeaderInSection:(NSInteger)section {
@@ -2432,7 +2432,7 @@ static NSUInteger LCUpdaterDisplayedAppsHash(
 - (CGFloat)tableView:(UITableView *)tableView
     heightForHeaderInSection:(NSInteger)section {
     return [self tableView:tableView
-        titleForHeaderInSection:section].length ? 40 : 0;
+        titleForHeaderInSection:section].length ? 40 : CGFLOAT_MIN;
 }
 - (UIView *)tableView:(UITableView *)tableView
     viewForHeaderInSection:(NSInteger)section {

@@ -2961,6 +2961,7 @@ void LCUpdaterInstallAppListSurfaces(
     // 0 hero; estimating the passed 12/24 clipped the
     // first row name under the header (Hui 2026-12-31).
     tableView.estimatedSectionHeaderHeight = 40;
+    tableView.sectionHeaderTopPadding = 0;
     LCUpdaterHideScrollEdgeEffects(tableView);
     tableView.estimatedSectionFooterHeight = 12;
     tableView.tableHeaderView = nil;
