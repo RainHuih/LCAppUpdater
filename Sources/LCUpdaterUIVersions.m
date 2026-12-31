@@ -291,9 +291,7 @@ static BOOL LCNotesExceedsLines(NSString *text,
             UIEdgeInsetsMake(0, 56, 0, 0);
         textStack.layoutMarginsRelativeArrangement = YES;
         textStack.translatesAutoresizingMaskIntoConstraints = NO;
-        notesActions.layoutMargins =
-            UIEdgeInsetsMake(0, 56, 0, 0);
-        notesActions.layoutMarginsRelativeArrangement = YES;
+        // Less/Translate at left16 with the box.
         UIStackView *body = [[UIStackView alloc] initWithArrangedSubviews:@[textStack, _notesBox, notesActions]];
         body.axis = UILayoutConstraintAxisVertical;
         body.alignment = UIStackViewAlignmentLeading;
