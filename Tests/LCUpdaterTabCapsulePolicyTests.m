@@ -170,11 +170,14 @@ int main(void) {
                    LCUpdaterTabCapsuleWidth(1)),
             @"capsule geometry constants");
         // Prototype dock arithmetic at four segments:
-        // width 196, padding 4+4, span 44, gap 4;
-        // switcher 188, segment 47, pill 44x36 centered.
+        // width 196, slot inset 4+4, slot 44, gap 4,
+        // pitch 48; switcher inset 2+2 (192 wide) so
+        // 48pt segments center icons on the slots
+        // (26/74/122/170), pill 40x36 centered in slot.
         failures += LCExpect(
-            LCNear(LCUpdaterTabCapsuleWidth(4) - 8, 188) &&
-            LCNear((LCUpdaterTabCapsuleWidth(4) - 8) / 4, 47) &&
+            LCNear(LCUpdaterTabCapsuleWidth(4) - 4, 192) &&
+            LCNear((LCUpdaterTabCapsuleWidth(4) - 4) / 4, 48) &&
+            LCNear(4 + 44 * 4 + 4 * 3 + 4, 196) &&
             LCNear(LCUpdaterTabCapsuleHeight - 8, 36),
             @"capsule segment and pill geometry");
 

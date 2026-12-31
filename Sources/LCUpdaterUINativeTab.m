@@ -476,8 +476,17 @@ static CGFloat LCUpdaterTabCapsuleSegmentWidth(
     CGFloat switcherWidth) {
     (void)index;
     (void)selected;
-    // v3 pure-icon capsule: equal slots.
-    return switcherWidth / (CGFloat)MAX(count, 1);
+    (void)count;
+    (void)switcherWidth;
+    // Prototype dock pitch: slot 44 + gap 4 = 48, slot
+    // inset 4 each side, capsule 196 at four. The old
+    // switcherWidth/count (188/4 = 47, no gap) pulled
+    // the end icons 1.5pt in from the prototype centers
+    // (27.5/168.5 vs 26/170), so the left blank read
+    // larger than the right -- icons right-shifted
+    // (Hui 2026-12-31). Switcher insets 2 each side so
+    // 48pt segments land slot centers on the prototype.
+    return 48;
 }
 /// Page symbol names in makePages order (Installed /
 /// Browse / Tweaks / Settings). The tabBarItem images are
@@ -1586,22 +1595,21 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
         CGRectGetWidth(_pageSwitcher.bounds);
     if (switcherWidth < 1) {
         switcherWidth =
-            (CGFloat)LCUpdaterTabCapsuleWidth(count) - 8;
+            (CGFloat)LCUpdaterTabCapsuleWidth(count) - 4;
     }
+    // Slot left in material coords: inset 4, pitch 48.
     CGFloat x = 4;
     for (NSUInteger i = 0; i < (NSUInteger)selected; i++) {
         x += LCUpdaterTabCapsuleSegmentWidth(
             i, selected, count, switcherWidth);
     }
-    CGFloat width = LCUpdaterTabCapsuleSegmentWidth(
-        (NSUInteger)selected, selected, count, switcherWidth);
-    // Selected pill 40x36 centered in its 47 slot
+    // Selected pill 40x36 centered in its 44 slot
     // (44 read as a wide ellipse on device,
-    // Hui 2026-12-31; prototype span 44 in a 48 slot
-    // with gap, ours is a 47 slot without gap).
-    CGFloat pillWidth = MIN(width, 40);
+    // Hui 2026-12-31): pill inset 6 from the capsule
+    // edge at both ends, symmetric.
+    CGFloat pillWidth = 40;
     CGRect frame = CGRectMake(
-        x + (width - pillWidth) / 2, 4, pillWidth,
+        x + (44 - pillWidth) / 2, 4, pillWidth,
         (CGFloat)LCUpdaterTabCapsuleHeight - 8);
     _tabCapsulePillView.hidden = NO;
     BOOL indexChanged = _tabCapsulePillIndex != selected;
@@ -1639,7 +1647,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
         CGRectGetWidth(_pageSwitcher.bounds);
     if (switcherWidth < 1) {
         switcherWidth =
-            (CGFloat)LCUpdaterTabCapsuleWidth(count) - 8;
+            (CGFloat)LCUpdaterTabCapsuleWidth(count) - 4;
     }
     CGFloat x = 4;
     for (NSUInteger i = 0; i < count &&
@@ -1668,12 +1676,14 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
                 sizeWithAttributes:@{NSFontAttributeName :
                     badge.font}].width + 8, 16);
             CGFloat bh = 16;
-            // Pure-icon capsule: icon at slot center.
-            // Prototype badge inside the span (top 4,
-            // right 8); clamp in material coords (switcher
-            // inset 8) so the corner radius never clips it.
-            CGFloat iconCenterX = x + width / 2;
-            CGFloat materialWidth = switcherWidth + 8;
+            // Pure-icon capsule: icon at slot center
+            // (slot 44 at inset 4, pitch 48). Prototype
+            // badge inside the span (top 4, right 8);
+            // clamp in material coords (switcher inset
+            // 2 each side) so the corner radius never
+            // clips it.
+            CGFloat iconCenterX = x + 22;
+            CGFloat materialWidth = switcherWidth + 4;
             CGFloat bx = MIN(iconCenterX + 4,
                 materialWidth - bw - 4);
             CGRect frame = CGRectMake(
@@ -1722,7 +1732,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
         CGRectGetWidth(_pageSwitcher.bounds);
     if (switcherWidth < 1) {
         switcherWidth =
-            (CGFloat)LCUpdaterTabCapsuleWidth(count) - 8;
+            (CGFloat)LCUpdaterTabCapsuleWidth(count) - 4;
     }
     NSInteger selected = _pageSwitcher.selectedSegmentIndex;
     _pageSwitcher.apportionsSegmentWidthsByContent = NO;
@@ -4041,7 +4051,7 @@ static void *LCUpdaterPluginTabsKVOContext =
     // cover the no-icon fallback; segments carry images.
     switcher.backgroundColor = [UIColor clearColor];
     // Clip the control's own iOS 26 glass/selection mask
-    // to the symmetric pill band (inset 4, h36, r18);
+    // to the symmetric pill band (h36, r18);
     // unclipped it painted past the pill on one side.
     switcher.clipsToBounds = YES;
     switcher.layer.cornerRadius = 18;
@@ -4078,10 +4088,10 @@ static void *LCUpdaterPluginTabsKVOContext =
     // the CI SDK predates UIGlassEffect), chrome material
     // with a subtle hairline below that. Frosted tint, no
     // opaque base: a single glass surface like the host
-    // tab bar's, switcher insets 3 on every side of the
-    // 40-high capsule (hit area expands to the touch
-    // floor). Width comes from the segment count (264 for
-    // four pages), centered and visibly narrower than the
+    // tab bar's, switcher insets 2 sides / 4 top-bottom
+    // of the 44-high capsule. Width comes from the
+    // segment count (196 for four pages), centered and
+    // visibly narrower than the
     // host tab bar. Soft diffuse shadow, matching the
     // host bar's float.
     LCUpdaterTabCapsuleView *capsule =
@@ -4275,14 +4285,18 @@ static void *LCUpdaterPluginTabsKVOContext =
         [switcher.topAnchor
             constraintEqualToAnchor:material.contentView.topAnchor
                            constant:4],
+        // Switcher inset 2 each side: 48pt segments
+        // (slot 44 + gap 4) land slot centers on the
+        // prototype (26/74/122/170 at four), slot
+        // inset 4 from each capsule edge.
         [switcher.leadingAnchor
             constraintEqualToAnchor:
                 material.contentView.leadingAnchor
-                           constant:4],
+                           constant:2],
         [switcher.trailingAnchor
             constraintEqualToAnchor:
                 material.contentView.trailingAnchor
-                           constant:-4],
+                           constant:-2],
         [switcher.bottomAnchor
             constraintEqualToAnchor:
                 material.contentView.bottomAnchor
