@@ -116,6 +116,7 @@ static UISwitch *LCUpdaterReuseSwitch(UITableViewCell *cell, BOOL on,
                                       SEL action) {
     UISwitch *toggle = [cell.accessoryView isKindOfClass:[UISwitch class]]
         ? (UISwitch *)cell.accessoryView : [[UISwitch alloc] init];
+    LCUpdaterStyleSwitch(toggle);
     [toggle removeTarget:nil action:NULL
         forControlEvents:UIControlEventValueChanged];
     [toggle addTarget:target action:action
@@ -980,11 +981,11 @@ static CGFloat LCUpdaterFixedAppRowHeight(void) {
         NSArray<NSArray *> *tiles = @[
             @[@"doc.text.fill", LCUpdaterAccentColor()],
             @[@"chevron.left.forwardslash.chevron.right",
-              [UIColor systemGrayColor]],
-            @[@"square.grid.2x2.fill", [UIColor systemTealColor]],
-            @[@"arrow.down.circle.fill", [UIColor systemGreenColor]],
-            @[@"clock.arrow.circlepath", [UIColor systemPurpleColor]],
-            @[@"key.fill", [UIColor systemOrangeColor]],
+              LCUpdaterSecondaryTextColor()],
+            @[@"square.grid.2x2.fill", LCUpdaterTileCyanColor()],
+            @[@"arrow.down", LCUpdaterSuccessTextColor()],
+            @[@"clock.arrow.circlepath", LCUpdaterTilePurpleColor()],
+            @[@"key.fill", LCUpdaterTileOrangeColor()],
         ];
         NSArray *tile = tiles[MIN((NSUInteger)indexPath.row,
                                   tiles.count - 1)];
@@ -1120,9 +1121,9 @@ static CGFloat LCUpdaterFixedAppRowHeight(void) {
     }
     cell.detailLabel.text = [meta componentsJoinedByString:@" · "];
     cell.detailLabel.textColor = (status.errorMessage.length || status.usedCache)
-        ? [UIColor systemOrangeColor] : [UIColor secondaryLabelColor];
+        ? LCUpdaterTileOrangeColor() : LCUpdaterSecondaryTextColor();
     cell.titleLabel.textColor = status.enabled
-        ? [UIColor labelColor] : [UIColor secondaryLabelColor];
+        ? LCUpdaterInkColor() : LCUpdaterSecondaryTextColor();
     NSString *spokenDetail = [spoken componentsJoinedByString:@", "];
     cell.accessibilityLabel = spokenDetail.length
         ? [NSString stringWithFormat:@"%@, %@", identity.accessibleLabel, spokenDetail]
@@ -2434,7 +2435,7 @@ static NSUInteger LCUpdaterDisplayedAppsHash(
             @"exclamationmark.triangle", @"xmark.circle"][(NSUInteger)MIN(indexPath.row, 4)];
         LCUpdaterSetCellIconTile(cell, infoSymbol,
             indexPath.row == 4 && _status.errorMessage.length
-                ? [UIColor systemOrangeColor] : LCUpdaterAccentColor());
+                ? LCUpdaterTileOrangeColor() : LCUpdaterAccentColor());
         if (indexPath.row == 0) {
             LCUpdaterSourceDisplayIdentity *identity =
                 LCUpdaterDisplayIdentityForStatus(_status, _displayMap);
@@ -2468,8 +2469,8 @@ static NSUInteger LCUpdaterDisplayedAppsHash(
                 ? _status.errorMessage
                 : LCLocalized(@"None");
             cell.detailTextLabel.textColor = _status.errorMessage.length
-                ? [UIColor systemOrangeColor]
-                : [UIColor secondaryLabelColor];
+                ? LCUpdaterTileOrangeColor()
+                : LCUpdaterSecondaryTextColor();
         }
         return cell;
     }
@@ -2480,7 +2481,7 @@ static NSUInteger LCUpdaterDisplayedAppsHash(
             cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"manage"];
             cell.backgroundColor = LCUpdaterPaperColor();
         }
-        cell.textLabel.textColor = [UIColor labelColor];
+        cell.textLabel.textColor = LCUpdaterInkColor();
         cell.detailTextLabel.text = nil;
         cell.accessoryType = UITableViewCellAccessoryNone;
         // Keep an existing switch for reuse; other rows clear it.
@@ -2492,7 +2493,7 @@ static NSUInteger LCUpdaterDisplayedAppsHash(
         LCUpdaterSourceManageRow rowKind =
             (LCUpdaterSourceManageRow)[self manageRowKinds][(NSUInteger)indexPath.row].integerValue;
         if (rowKind == LCUpdaterSourceManageRowEnabled) {
-            LCUpdaterSetCellIconTile(cell, @"power", [UIColor systemGreenColor]);
+            LCUpdaterSetCellIconTile(cell, @"power", LCUpdaterSuccessTextColor());
             cell.textLabel.text = LCLocalized(@"Enabled");
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
             LCUpdaterReuseSwitch(cell, _status.enabled,
@@ -2519,9 +2520,9 @@ static NSUInteger LCUpdaterDisplayedAppsHash(
             cell.detailTextLabel.text = LCLocalized(@"Reloads only this source, not the others");
         } else {
             cell.accessoryView = nil;
-            LCUpdaterSetCellIconTile(cell, @"trash", [UIColor systemRedColor]);
+            LCUpdaterSetCellIconTile(cell, @"trash", LCUpdaterDangerColor());
             cell.textLabel.text = _status.isGitHub ? LCLocalized(@"Delete Repository") : LCLocalized(@"Delete Source");
-            cell.textLabel.textColor = [UIColor systemRedColor];
+            cell.textLabel.textColor = LCUpdaterDangerColor();
         }
         return cell;
     }

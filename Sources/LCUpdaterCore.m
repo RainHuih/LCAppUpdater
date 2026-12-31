@@ -831,7 +831,7 @@ static void LCAppUpdaterRegisterHostTab(void) {
             ((void (*)(id, SEL, id, id, id, id))objc_msgSend)(
                 helper, sel, builder, @"lcappupdater",
                 LCLocalized(@"Update"),
-                @"arrow.down.circle.fill");
+                @"arrow.down");
             // No return value: verify the tag actually
             // landed in tabBarItems before suppressing
             // the overlay. Unverified keeps the overlay

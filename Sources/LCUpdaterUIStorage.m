@@ -576,7 +576,7 @@ static void LCUpdaterStorageDeleteItems(
 
 - (NSString *)symbolForGroup:(NSInteger)group {
     switch (group) {
-        case 0: return @"arrow.down.circle";
+        case 0: return @"arrow.down";
         case 1: return @"archivebox";
         default: return @"clock.arrow.circlepath";
     }
@@ -585,8 +585,8 @@ static void LCUpdaterStorageDeleteItems(
 - (UIColor *)colorForGroup:(NSInteger)group {
     switch (group) {
         case 0: return LCUpdaterAccentColor();
-        case 1: return [UIColor systemOrangeColor];
-        default: return [UIColor systemPurpleColor];
+        case 1: return LCUpdaterTileOrangeColor();
+        default: return LCUpdaterTilePurpleColor();
     }
 }
 
@@ -935,10 +935,10 @@ static void LCUpdaterStorageDeleteItems(
         // translucent, so table text scrolling under the blur
         // bar showed through the button as ghost digits.
         self->_cleanButton.backgroundColor = enabled
-            ? [UIColor systemRedColor]
+            ? LCUpdaterWarningBadgeFillColor()
             : LCUpdaterSurfaceColor();
-        [self->_cleanButton setTitleColor:enabled ? [UIColor whiteColor]
-                                             : [UIColor secondaryLabelColor]
+        [self->_cleanButton setTitleColor:enabled ? LCUpdaterDangerColor()
+                                             : LCUpdaterSecondaryTextColor()
                            forState:UIControlStateNormal];
         if (![title isEqualToString:
                 [self->_cleanButton titleForState:UIControlStateNormal]]) {
@@ -1150,16 +1150,16 @@ static UIImageView *LCStorageIcon(UITableViewCell *cell, NSInteger tag) {
         cell.opaque = YES;
         UILabel *title = LCStorageLabel(cell, 101, 13,
                                         UIFontWeightSemibold,
-                                        [UIColor secondaryLabelColor]);
+                                        LCUpdaterSecondaryTextColor());
         UILabel *size = LCStorageLabel(cell, 102, 30, UIFontWeightBold,
-                                       [UIColor labelColor]);
+                                       LCUpdaterInkColor());
         UILabel *subtitle = LCStorageLabel(cell, 103, 13,
                                            UIFontWeightRegular,
-                                           [UIColor secondaryLabelColor]);
+                                           LCUpdaterSecondaryTextColor());
         UIView *bar = [[UIView alloc] init];
         bar.tag = 104;
         bar.translatesAutoresizingMaskIntoConstraints = NO;
-        bar.backgroundColor = [UIColor tertiarySystemFillColor];
+        bar.backgroundColor = LCUpdaterNeutralFillColor();
         bar.layer.cornerRadius = 4;
         bar.clipsToBounds = YES;
         [cell.contentView addSubview:bar];
@@ -1305,10 +1305,10 @@ static UIImageView *LCStorageIcon(UITableViewCell *cell, NSInteger tag) {
         UIImageView *icon = LCStorageIcon(cell, 104);
         UILabel *title = LCStorageLabel(cell, 101, 16,
                                         UIFontWeightSemibold,
-                                        [UIColor labelColor]);
+                                        LCUpdaterInkColor());
         UILabel *size = LCStorageLabel(cell, 103, 15,
                                        UIFontWeightRegular,
-                                       [UIColor secondaryLabelColor]);
+                                       LCUpdaterSecondaryTextColor());
         UIImageView *chevron = LCStorageIcon(cell, 105);
         UIView *content = cell.contentView;
         [NSLayoutConstraint activateConstraints:@[
@@ -1361,7 +1361,7 @@ static UIImageView *LCStorageIcon(UITableViewCell *cell, NSInteger tag) {
         : @"…");
     LCStorageSetImage(chevron,
         [UIImage systemImageNamed:@"chevron.down"],
-        [UIColor tertiaryLabelColor]);
+        LCUpdaterSecondaryTextColor());
     BOOL collapsed = [_collapsedGroups containsObject:@(group)];
     CGAffineTransform transform = collapsed
         ? CGAffineTransformMakeRotation(-M_PI_2)
@@ -1397,13 +1397,13 @@ static UIImageView *LCStorageIcon(UITableViewCell *cell, NSInteger tag) {
         UIImageView *icon = LCStorageIcon(cell, 104);
         UILabel *title = LCStorageLabel(cell, 101, 16,
                                         UIFontWeightRegular,
-                                        [UIColor labelColor]);
+                                        LCUpdaterInkColor());
         UILabel *subtitle = LCStorageLabel(cell, 102, 13,
                                            UIFontWeightRegular,
-                                           [UIColor secondaryLabelColor]);
+                                           LCUpdaterSecondaryTextColor());
         UILabel *size = LCStorageLabel(cell, 103, 15,
                                        UIFontWeightRegular,
-                                       [UIColor secondaryLabelColor]);
+                                       LCUpdaterSecondaryTextColor());
         UIView *content = cell.contentView;
         [NSLayoutConstraint activateConstraints:@[
             [icon.leadingAnchor constraintEqualToAnchor:content.leadingAnchor
@@ -1445,8 +1445,8 @@ static UIImageView *LCStorageIcon(UITableViewCell *cell, NSInteger tag) {
     BOOL cleanable = [self categoryCleanable:category];
     BOOL selected = [_selected containsObject:@(category)];
     LCStorageSetText(title, [self titleForCategory:category]);
-    UIColor *titleColor = cleanable ? [UIColor labelColor]
-                                    : [UIColor secondaryLabelColor];
+    UIColor *titleColor = cleanable ? LCUpdaterInkColor()
+                                    : LCUpdaterSecondaryTextColor();
     if (![title.textColor isEqual:titleColor]) {
         title.textColor = titleColor;
     }
@@ -1458,11 +1458,11 @@ static UIImageView *LCStorageIcon(UITableViewCell *cell, NSInteger tag) {
             [UIImage systemImageNamed:selected
                 ? @"checkmark.circle.fill" : @"circle"],
             selected ? LCUpdaterAccentColor()
-                     : [UIColor tertiaryLabelColor]);
+                     : LCUpdaterSecondaryTextColor());
     } else {
         LCStorageSetImage(icon,
             [UIImage systemImageNamed:@"lock.fill"],
-            [UIColor tertiaryLabelColor]);
+            LCUpdaterSecondaryTextColor());
     }
     if (!_loaded || !summary) {
         LCStorageSetText(subtitle, @"…");
@@ -2076,7 +2076,7 @@ UIView *LCUpdaterMakeSelfUpdateBanner(UIViewController *host, CGFloat width) {
     UIImageView *icon = [[UIImageView alloc] init];
     icon.translatesAutoresizingMaskIntoConstraints = NO;
     UIImageSymbolConfiguration *config = [UIImageSymbolConfiguration configurationWithPointSize:20 weight:UIImageSymbolWeightMedium];
-    icon.image = [UIImage systemImageNamed:@"arrow.down.app" withConfiguration:config] ?: [UIImage systemImageNamed:@"arrow.down.circle"];
+    icon.image = [UIImage systemImageNamed:@"arrow.down.app" withConfiguration:config] ?: [UIImage systemImageNamed:@"arrow.down"];
     icon.tintColor = LCUpdaterAccentColor();
     icon.contentMode = UIViewContentModeScaleAspectFit;
     icon.backgroundColor = [LCUpdaterAccentColor() colorWithAlphaComponent:0.12];
@@ -2086,7 +2086,7 @@ UIView *LCUpdaterMakeSelfUpdateBanner(UIViewController *host, CGFloat width) {
     UILabel *title = [[UILabel alloc] init];
     title.translatesAutoresizingMaskIntoConstraints = NO;
     title.font = LCScaledFont(16, UIFontWeightSemibold);
-    title.textColor = [UIColor labelColor];
+    title.textColor = LCUpdaterInkColor();
     title.adjustsFontForContentSizeCategory = YES;
     title.text = LCLocalized(@"LCAppUpdater Update Available");
     UILabel *version = [[UILabel alloc] init];
@@ -2304,7 +2304,7 @@ NSArray<NSString *> *LCUpdaterDiagnosticsExactSecrets(void) {
     _textView.selectable = YES;
     _textView.font = [[UIFontMetrics metricsForTextStyle:UIFontTextStyleFootnote] scaledFontForFont:[UIFont monospacedSystemFontOfSize:12 weight:UIFontWeightRegular]];
     _textView.adjustsFontForContentSizeCategory = YES;
-    _textView.textColor = [UIColor labelColor];
+    _textView.textColor = LCUpdaterInkColor();
     _textView.backgroundColor = LCUpdaterPaperColor();
     _textView.textContainerInset = UIEdgeInsetsMake(16, 16, 16, 16);
     _textView.translatesAutoresizingMaskIntoConstraints = NO;

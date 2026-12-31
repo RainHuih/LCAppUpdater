@@ -435,10 +435,18 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
         LCLocalized(@"Opens filter and sort options"));
     _sortLayoutControl = [[LCUpdaterSortLayoutControl alloc] init];
     [self refreshFilterMenu];
-    // Prototype final: Updates header is search only. Direct
-    // IPA import moves into the search-field funnel menu
-    // (refreshFilterMenu); modal keeps its nav-bar plus.
+    // Updates search row + plus (Hui 2026-12-31,
+    // supersedes search-only): plus opens import IPA /
+    // add source, same 36 round button as Discover.
     UIButton *addButton = nil;
+    if (nativeEmbedded) {
+        addButton = LCUpdaterMakeGroupedPlusButton(
+            [NSString stringWithFormat:@"%@ / %@",
+                LCLocalized(@"Add Source"),
+                LCLocalized(@"Import")]);
+        addButton.menu = [self updatesPlusMenu];
+        addButton.showsMenuAsPrimaryAction = YES;
+    }
     // Local temps: out-params are __autoreleasing, ivars are
     // __strong; passing &_tableView directly is an ARC error.
     UIStackView *topStack = nil;
@@ -1936,7 +1944,7 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
         : [UIColor clearColor];
     config.background.cornerRadius = 12;
     config.baseForegroundColor = filtering
-        ? LCUpdaterAccentColor() : [UIColor labelColor];
+        ? LCUpdaterAccentColor() : LCUpdaterInkColor();
     config.image = [UIImage systemImageNamed:
         @"line.3.horizontal.decrease"
         withConfiguration:[UIImageSymbolConfiguration
@@ -1987,6 +1995,28 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
 - (void)directDownloadTapped {
     LCUpdaterPresentDirectIPADownloadPrompt(self);
 }
+/// Updates "+" menu: Add Source (unified entry, same
+/// flow as Discover) + direct IPA import entries.
+- (UIMenu *)updatesPlusMenu {
+    __weak typeof(self) weakSelf = self;
+    UIAction *addSource = [UIAction
+        actionWithTitle:LCLocalized(@"Add Source")
+                  image:[UIImage systemImageNamed:
+                             @"folder.badge.plus"]
+             identifier:nil
+                handler:^(__unused UIAction *action) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+            (int64_t)(0.35 * NSEC_PER_SEC)),
+            dispatch_get_main_queue(), ^{
+            LCUpdaterPresentAddSource(weakSelf);
+        });
+    }];
+    NSMutableArray<UIMenuElement *> *children =
+        [NSMutableArray arrayWithObject:addSource];
+    [children addObjectsFromArray:
+        [self directImportMenu].children];
+    return [UIMenu menuWithTitle:@"" children:children];
+}
 /// "+" menu: download an IPA from a pasted link, or import
 /// a local .ipa/.tipa file. Shared by the native search-row
 /// capsule and the modal navigation bar.
@@ -1996,7 +2026,7 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
         [UIAction actionWithTitle:
                       LCLocalized(@"Download IPA from URL")
                             image:[UIImage systemImageNamed:
-                                       @"arrow.down.circle"]
+                                       @"arrow.down"]
                        identifier:nil
                           handler:^(__unused UIAction *action) {
             // Menu dismissal first (ghost frame, Hui
@@ -2594,7 +2624,7 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
             completionHandler(YES);
         }];
     update.backgroundColor = LCUpdaterAccentColor();
-    update.image = [UIImage systemImageNamed:@"arrow.down.circle"];
+    update.image = [UIImage systemImageNamed:@"arrow.down"];
     UISwipeActionsConfiguration *config =
         [UISwipeActionsConfiguration configurationWithActions:@[update]];
     config.performsFirstActionWithFullSwipe = NO;
@@ -2620,7 +2650,7 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
             [weakSelf showManagePageForApp:installed match:match];
             completionHandler(YES);
         }];
-    manage.backgroundColor = [UIColor systemGrayColor];
+    manage.backgroundColor = LCUpdaterSecondaryTextColor();
     manage.image = [UIImage systemImageNamed:@"gearshape"];
     [actions addObject:manage];
     if (match && !match.ignored) {
@@ -2633,7 +2663,7 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
                 LCUpdaterIgnoreMatch(match);
                 completionHandler(YES);
             }];
-        ignore.backgroundColor = [UIColor systemOrangeColor];
+        ignore.backgroundColor = LCUpdaterTileOrangeColor();
         ignore.image = [UIImage systemImageNamed:@"bell.slash"];
         [actions addObject:ignore];
     } else if (match.ignored) {
@@ -2646,7 +2676,7 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
                 LCUpdaterRestoreIgnoredBundle(installed.bundleIdentifier);
                 completionHandler(YES);
             }];
-        restore.backgroundColor = [UIColor systemGrayColor];
+        restore.backgroundColor = LCUpdaterSecondaryTextColor();
         restore.image = [UIImage systemImageNamed:@"bell"];
         // Short title for width; VoiceOver gets the full verb.
         restore.accessibilityLabel = LCLocalized(@"Stop Ignoring");
@@ -3384,17 +3414,17 @@ void LCUpdaterStyleManageCell(UITableViewCell *cell,
     LCUpdaterStyleSettingsCell(cell);
     cell.textLabel.font = LCScaledFont(14, UIFontWeightRegular);
     cell.textLabel.adjustsFontForContentSizeCategory = YES;
-    cell.textLabel.textColor = titleColor ?: [UIColor labelColor];
+    cell.textLabel.textColor = titleColor ?: LCUpdaterInkColor();
     cell.detailTextLabel.font = LCScaledFont(12, UIFontWeightRegular);
     cell.detailTextLabel.adjustsFontForContentSizeCategory = YES;
-    cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+    cell.detailTextLabel.textColor = LCUpdaterSecondaryTextColor();
     cell.detailTextLabel.numberOfLines = 2;
     if (symbol.length) {
         UIColor *tileTint = tint ?: LCUpdaterAccentColor();
         // isEqual, not pointer equality: dynamic system
         // colors are not guaranteed singleton instances.
-        if ([tileTint isEqual:[UIColor secondaryLabelColor]]) {
-            tileTint = [UIColor systemGrayColor];
+        if ([tileTint isEqual:LCUpdaterSecondaryTextColor()]) {
+            tileTint = LCUpdaterSecondaryTextColor();
         }
         LCUpdaterSetCellIconTile(cell, symbol, tileTint);
     } else {
@@ -4514,8 +4544,8 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
         BOOL unfollow = row == LCUpdaterManageActionUnfollow;
         LCUpdaterStyleManageCell(cell,
                                  unfollow ? @"star.fill" : @"star",
-                                 [UIColor systemYellowColor],
-                                 [UIColor systemYellowColor]);
+                                 LCUpdaterTileYellowColor(),
+                                 LCUpdaterTileYellowColor());
         cell.textLabel.text = unfollow
             ? LCLocalized(@"Unfollow")
             : LCLocalized(@"Follow");
@@ -4537,10 +4567,10 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
         BOOL restore = row == LCUpdaterManageActionRestoreIgnored;
         LCUpdaterStyleManageCell(cell,
                                  restore ? @"bell" : @"bell.slash",
-                                 restore ? [UIColor systemGreenColor]
-                                         : [UIColor systemOrangeColor],
-                                 restore ? [UIColor systemGreenColor]
-                                         : [UIColor systemOrangeColor]);
+                                 restore ? LCUpdaterSuccessTextColor()
+                                         : LCUpdaterTileOrangeColor(),
+                                 restore ? LCUpdaterSuccessTextColor()
+                                         : LCUpdaterTileOrangeColor());
         cell.textLabel.text = restore
             ? LCLocalized(@"Stop Ignoring")
             : LCLocalized(@"Ignore This App");
@@ -4618,7 +4648,7 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
         [meta addObject:date];
     }
     LCUpdaterStyleManageCell(cell,
-                             row == LCUpdaterManageActionUpdate ? @"arrow.down.circle" : @"arrow.clockwise",
+                             row == LCUpdaterManageActionUpdate ? @"arrow.down" : @"arrow.clockwise",
                              LCUpdaterAccentColor(),
                              LCUpdaterAccentColor());
     cell.textLabel.text = title;
@@ -4638,7 +4668,7 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
                                           reuseIdentifier:@"manage-source-status"];
             cell.backgroundColor = LCUpdaterPaperColor();
         }
-        LCUpdaterStyleManageCell(cell, @"link", [UIColor secondaryLabelColor], [UIColor labelColor]);
+        LCUpdaterStyleManageCell(cell, @"link", LCUpdaterSecondaryTextColor(), LCUpdaterInkColor());
         cell.textLabel.text = LCLocalized(@"Current Update Source");
         NSString *statusTitle = [self sourceStatusTitle];
         NSString *statusDetail = [self sourceStatusDetail];
@@ -4671,8 +4701,8 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
         : (row == LCUpdaterManageSourceChange ? LCLocalized(@"Change Link") : LCLocalized(@"Unlink")));
     LCUpdaterStyleManageCell(cell,
                              symbol,
-                             destructive ? [UIColor systemRedColor] : LCUpdaterAccentColor(),
-                             destructive ? [UIColor systemRedColor] : LCUpdaterAccentColor());
+                             destructive ? LCUpdaterDangerColor() : LCUpdaterAccentColor(),
+                             destructive ? LCUpdaterDangerColor() : LCUpdaterAccentColor());
     cell.textLabel.text = title;
     LCUpdaterSourceDisplayIdentity *bindingIdentity =
         LCUpdaterDisplayIdentityForBinding(_binding, _displayMap);
@@ -4775,7 +4805,7 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
             cell.textLabel.lineBreakMode =
                 NSLineBreakByTruncatingTail;
             cell.textLabel.font = LCScaledFont(14, UIFontWeightRegular);
-            cell.textLabel.textColor = [UIColor labelColor];
+            cell.textLabel.textColor = LCUpdaterInkColor();
             cell.textLabel.adjustsFontForContentSizeCategory = YES;
             NSString *displayDescription = _descriptionTranslator.displayDescription;
             // Markdown render cached by text identity +
@@ -4842,7 +4872,7 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
                                               reuseIdentifier:@"manage-danger"];
                 cell.backgroundColor = LCUpdaterPaperColor();
             }
-            LCUpdaterStyleManageCell(cell, @"trash", [UIColor systemRedColor], [UIColor systemRedColor]);
+            LCUpdaterStyleManageCell(cell, @"trash", LCUpdaterDangerColor(), LCUpdaterDangerColor());
             cell.textLabel.text = LCLocalized(@"Uninstall");
             return cell;
         }
@@ -5933,9 +5963,9 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
 - (NSString *)bundleListEmptyTitle { return LCLocalized(@"No Ignored Apps"); }
 - (NSString *)bundleListCellReuseIdentifier { return @"ignored"; }
 - (NSString *)bundleListIconSymbol { return @"bell.slash"; }
-- (UIColor *)bundleListIconColor { return [UIColor systemOrangeColor]; }
+- (UIColor *)bundleListIconColor { return LCUpdaterTileOrangeColor(); }
 - (NSString *)bundleListSwipeTitle { return LCLocalized(@"Restore"); }
-- (UIColor *)bundleListSwipeColor { return [UIColor systemGreenColor]; }
+- (UIColor *)bundleListSwipeColor { return LCUpdaterSuccessTextColor(); }
 - (NSString *)bundleListSwipeSymbol { return @"bell"; }
 - (void (^)(NSString *))bundleListRemoveEntryAction {
     return ^(NSString *bundleIdentifier) {
@@ -5963,9 +5993,9 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
 - (NSString *)bundleListEmptyTitle { return LCLocalized(@"No Followed Apps"); }
 - (NSString *)bundleListCellReuseIdentifier { return @"followed"; }
 - (NSString *)bundleListIconSymbol { return @"star.fill"; }
-- (UIColor *)bundleListIconColor { return [UIColor systemYellowColor]; }
+- (UIColor *)bundleListIconColor { return LCUpdaterTileYellowColor(); }
 - (NSString *)bundleListSwipeTitle { return LCLocalized(@"Unfollow"); }
-- (UIColor *)bundleListSwipeColor { return [UIColor systemOrangeColor]; }
+- (UIColor *)bundleListSwipeColor { return LCUpdaterTileOrangeColor(); }
 - (NSString *)bundleListSwipeSymbol { return @"star.slash"; }
 - (void (^)(NSString *))bundleListRemoveEntryAction {
     return ^(NSString *bundleIdentifier) {

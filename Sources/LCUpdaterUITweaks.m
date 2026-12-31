@@ -310,13 +310,13 @@ static UIColor *LCUpdaterTweakTileColor(NSString *name) {
     dispatch_once(&once, ^{
         palette = @[
         LCUpdaterAccentColor(),
-        [UIColor systemPurpleColor],
-        [UIColor systemPinkColor],
-        [UIColor systemOrangeColor],
-        [UIColor systemGreenColor],
-        [UIColor systemTealColor],
-        [UIColor systemIndigoColor],
-        [UIColor systemRedColor],
+        LCUpdaterTilePurpleColor(),
+        LCUpdaterTilePinkColor(),
+        LCUpdaterTileOrangeColor(),
+        LCUpdaterSuccessTextColor(),
+        LCUpdaterTileCyanColor(),
+        LCUpdaterAccentColor(),
+        LCUpdaterDangerColor(),
         ];
     });
     return palette[LCUpdaterTweakTileColorIndex(name) % palette.count];
@@ -376,14 +376,14 @@ static void LCUpdaterSetLabelColor(UILabel *label, UIColor *color) {
         self.backgroundColor = LCUpdaterPaperColor();
         _titleLabel = [[UILabel alloc] init];
         _titleLabel.font = LCScaledFont(16, UIFontWeightSemibold);
-        _titleLabel.textColor = [UIColor labelColor];
+        _titleLabel.textColor = LCUpdaterInkColor();
         _titleLabel.numberOfLines = 1;
         _titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
         _titleLabel.adjustsFontForContentSizeCategory = YES;
         _titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
         _detailLabel = [[UILabel alloc] init];
         _detailLabel.font = LCScaledFont(12, UIFontWeightRegular);
-        _detailLabel.textColor = [UIColor secondaryLabelColor];
+        _detailLabel.textColor = LCUpdaterSecondaryTextColor();
         // Single-line meta ("v1.0.49 · 1.2 MB · Dec 19"),
         // truncating tail; status parts are ordered so the
         // ones that must survive truncation come first.
@@ -395,6 +395,7 @@ static void LCUpdaterSetLabelColor(UILabel *label, UIColor *color) {
         [_actionButton addTarget:self action:@selector(handleAction) forControlEvents:UIControlEventTouchUpInside];
         _actionButton.accessibilityHint = LCLocalized(@"Tap to download first, then confirm before updating this tweak");
         _enableSwitch = [[UISwitch alloc] init];
+        LCUpdaterStyleSwitch(_enableSwitch);
         [_enableSwitch addTarget:self action:@selector(handleSwitch) forControlEvents:UIControlEventValueChanged];
         UIStackView *text = [[UIStackView alloc] initWithArrangedSubviews:@[_titleLabel, _detailLabel]];
         text.axis = UILayoutConstraintAxisVertical;
@@ -494,10 +495,10 @@ static void LCUpdaterSetLabelColor(UILabel *label, UIColor *color) {
     [self.contentView viewWithTag:0x4C43].alpha = 1.0;
     _lastTileDimmed = NO;
     self.titleLabel.text = nil;
-    self.titleLabel.textColor = [UIColor labelColor];
+    self.titleLabel.textColor = LCUpdaterInkColor();
     self.titleLabel.alpha = 1.0;
     self.detailLabel.text = nil;
-    self.detailLabel.textColor = [UIColor secondaryLabelColor];
+    self.detailLabel.textColor = LCUpdaterSecondaryTextColor();
     self.detailLabel.numberOfLines = 1;
     // Hidden until configure: unhiding here flashed the
     // previous row's Update pill / switch for a frame when
@@ -1529,14 +1530,14 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     UILabel *title = [[UILabel alloc] init];
     title.translatesAutoresizingMaskIntoConstraints = NO;
     title.font = LCScaledFont(19, UIFontWeightSemibold);
-    title.textColor = [UIColor labelColor];
+    title.textColor = LCUpdaterInkColor();
     title.numberOfLines = 0;
     title.adjustsFontForContentSizeCategory = YES;
     title.text = name;
     UILabel *tagline = [[UILabel alloc] init];
     tagline.translatesAutoresizingMaskIntoConstraints = NO;
     tagline.font = LCScaledFont(12, UIFontWeightRegular);
-    tagline.textColor = [UIColor secondaryLabelColor];
+    tagline.textColor = LCUpdaterSecondaryTextColor();
     tagline.numberOfLines = 1;
     tagline.lineBreakMode = NSLineBreakByTruncatingMiddle;
     tagline.adjustsFontForContentSizeCategory = YES;
@@ -1544,7 +1545,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     UILabel *meta = [[UILabel alloc] init];
     meta.translatesAutoresizingMaskIntoConstraints = NO;
     meta.font = LCScaledFont(12, UIFontWeightRegular);
-    meta.textColor = [UIColor secondaryLabelColor];
+    meta.textColor = LCUpdaterSecondaryTextColor();
     meta.numberOfLines = 1;
     meta.lineBreakMode = NSLineBreakByTruncatingTail;
     meta.adjustsFontForContentSizeCategory = YES;
@@ -1553,7 +1554,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     UILabel *status = [[UILabel alloc] init];
     status.translatesAutoresizingMaskIntoConstraints = NO;
     status.font = LCScaledFont(12, UIFontWeightSemibold);
-    status.textColor = [UIColor systemGreenColor];
+    status.textColor = LCUpdaterSuccessTextColor();
     status.numberOfLines = 1;
     status.adjustsFontForContentSizeCategory = YES;
     status.text = _installed
@@ -1575,15 +1576,16 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     UIButtonConfiguration *config =
         [UIButtonConfiguration filledButtonConfiguration];
     config.background.backgroundColor = _installed
-        ? [UIColor tertiarySystemFillColor]
-        : LCUpdaterAccentColor();
+        ? LCUpdaterNeutralFillColor()
+        : LCUpdaterAccentFillColor();
     config.background.cornerRadius = 16;
     config.baseForegroundColor = _installed
-        ? [UIColor secondaryLabelColor] : [UIColor whiteColor];
+        ? LCUpdaterSecondaryTextColor()
+        : LCUpdaterAccentColor();
     config.contentInsets = NSDirectionalEdgeInsetsZero;
     config.image = [UIImage
         systemImageNamed:_installed ? @"checkmark"
-                                     : @"arrow.down.to.line"
+                                     : @"arrow.down"
         withConfiguration:[UIImageSymbolConfiguration
             configurationWithPointSize:15
                                 weight:UIImageSymbolWeightSemibold]];
@@ -1833,7 +1835,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     cell.selectionStyle = UITableViewCellSelectionStyleNone;
     cell.textLabel.numberOfLines = 0;
     cell.textLabel.font = LCScaledFont(14, UIFontWeightRegular);
-    cell.textLabel.textColor = [UIColor labelColor];
+    cell.textLabel.textColor = LCUpdaterInkColor();
     cell.textLabel.adjustsFontForContentSizeCategory = YES;
     cell.accessoryType = UITableViewCellAccessoryNone;
     cell.accessoryView = nil;
@@ -2116,7 +2118,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     _readmeText = [readme isKindOfClass:[NSString class]] &&
             readme.length
         ? LCMarkdownAttributedString(readme, 14,
-              [UIColor labelColor], NO)
+              LCUpdaterInkColor(), NO)
         : nil;
     [self reloadHeader];
     [self.tableView reloadData];
@@ -3743,7 +3745,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     cell.enableSwitch.hidden = YES;
     cell.switchHandler = nil;
     LCUpdaterSetLabelColor(cell.detailLabel,
-                           [UIColor secondaryLabelColor]);
+                           LCUpdaterSecondaryTextColor());
     __weak typeof(self) weakSelf = self;
     if (row < (NSInteger)entries.count) {
         NSDictionary<NSString *, NSString *> *entry =
@@ -3759,7 +3761,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
                             color:LCUpdaterTweakTileColor(name)
                            dimmed:NO];
         LCUpdaterSetLabelText(cell.titleLabel, name);
-        LCUpdaterSetLabelColor(cell.titleLabel, [UIColor labelColor]);
+        LCUpdaterSetLabelColor(cell.titleLabel, LCUpdaterInkColor());
         LCUpdaterSetLabelText(cell.detailLabel,
                               LCLocalized(entry[@"description"]));
         cell.selectionStyle = UITableViewCellSelectionStyleDefault;
@@ -3788,9 +3790,9 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
             // button; gray the title to match its disabled
             // state (restyled on every configure, so reuse
             // cannot keep the gray).
-            [cell.actionButton setTitleColor:[UIColor secondaryLabelColor]
+            [cell.actionButton setTitleColor:LCUpdaterSecondaryTextColor()
                                     forState:UIControlStateNormal];
-            [cell.actionButton setTitleColor:[UIColor secondaryLabelColor]
+            [cell.actionButton setTitleColor:LCUpdaterSecondaryTextColor()
                                     forState:UIControlStateHighlighted];
             cell.actionHandler = nil;
         } else {
@@ -3805,7 +3807,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
                        dimmed:NO];
     LCUpdaterSetLabelText(cell.titleLabel,
         LCLocalized(@"Search / Import from GitHub"));
-    LCUpdaterSetLabelColor(cell.titleLabel, [UIColor labelColor]);
+    LCUpdaterSetLabelColor(cell.titleLabel, LCUpdaterInkColor());
     LCUpdaterSetLabelText(cell.detailLabel,
         LCLocalized(@"Search by keyword, or import owner/repo directly"));
     cell.selectionStyle = UITableViewCellSelectionStyleDefault;
@@ -3835,11 +3837,11 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
                             color:LCUpdaterAccentColor()
                            dimmed:NO];
         LCUpdaterSetLabelText(cell.titleLabel, folder.displayName);
-        LCUpdaterSetLabelColor(cell.titleLabel, [UIColor labelColor]);
+        LCUpdaterSetLabelColor(cell.titleLabel, LCUpdaterInkColor());
         LCUpdaterSetLabelText(cell.detailLabel,
             LCLocalizedFormat(@"Tweaks: %lu", (unsigned long)[_folderCounts[folder.relativePath] unsignedIntegerValue]));
         LCUpdaterSetLabelColor(cell.detailLabel,
-                               [UIColor secondaryLabelColor]);
+                               LCUpdaterSecondaryTextColor());
         cell.selectionStyle = UITableViewCellSelectionStyleDefault;
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         cell.enableSwitch.hidden = YES;
@@ -3888,7 +3890,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
                        dimmed:dimmed];
     LCUpdaterSetLabelText(cell.titleLabel, cleanedName);
     LCUpdaterSetLabelColor(cell.titleLabel,
-        dimmed ? [UIColor secondaryLabelColor] : [UIColor labelColor]);
+        dimmed ? LCUpdaterSecondaryTextColor() : LCUpdaterInkColor());
     NSString *detailText = model.detailText ?: [self detailTextForItem:item
         source:[[LCUpdaterTweakManager sharedManager]
             sourceForRelativePath:item.relativePath]];
@@ -3896,7 +3898,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     LCUpdaterSetLabelColor(cell.detailLabel,
         (model ? model.detailWarning
                : [detailText containsString:@"⚠"])
-            ? [UIColor systemRedColor] : [UIColor secondaryLabelColor]);
+            ? LCUpdaterDangerColor() : LCUpdaterSecondaryTextColor());
     cell.selectionStyle = UITableViewCellSelectionStyleDefault;
     cell.accessoryType = UITableViewCellAccessoryNone;
     cell.accessibilityLabel = item.fileName;
@@ -4283,7 +4285,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     bar.backgroundColor = LCUpdaterSurfaceColor();
     bar.layer.cornerRadius = 16;
     bar.layer.borderWidth = 1.0 / UIScreen.mainScreen.scale;
-    bar.layer.borderColor = [UIColor separatorColor].CGColor;
+    bar.layer.borderColor = LCUpdaterSeparatorColor().CGColor;
     bar.layer.shadowColor = [UIColor blackColor].CGColor;
     bar.layer.shadowOpacity = 0.18;
     bar.layer.shadowRadius = 12;
@@ -4292,7 +4294,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     _batchCountLabel = [[UILabel alloc] init];
     _batchCountLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
     _batchCountLabel.adjustsFontForContentSizeCategory = YES;
-    _batchCountLabel.textColor = [UIColor secondaryLabelColor];
+    _batchCountLabel.textColor = LCUpdaterSecondaryTextColor();
     _batchCountLabel.translatesAutoresizingMaskIntoConstraints = NO;
     [_batchCountLabel setContentCompressionResistancePriority:UILayoutPriorityDefaultLow
                                                        forAxis:UILayoutConstraintAxisHorizontal];
@@ -7466,7 +7468,7 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     UILabel *title = [[UILabel alloc] init];
     title.translatesAutoresizingMaskIntoConstraints = NO;
     title.font = [UIFont systemFontOfSize:28 weight:UIFontWeightHeavy];
-    title.textColor = [UIColor labelColor];
+    title.textColor = LCUpdaterInkColor();
     title.numberOfLines = 2;
     title.adjustsFontForContentSizeCategory = YES;
     title.text = item.displayName;
@@ -7474,7 +7476,7 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     UILabel *path = [[UILabel alloc] init];
     path.translatesAutoresizingMaskIntoConstraints = NO;
     path.font = LCScaledMono(12, UIFontWeightRegular);
-    path.textColor = [UIColor secondaryLabelColor];
+    path.textColor = LCUpdaterSecondaryTextColor();
     path.numberOfLines = 2;
     path.lineBreakMode = NSLineBreakByTruncatingMiddle;
     path.adjustsFontForContentSizeCategory = YES;
@@ -7487,29 +7489,29 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     status.numberOfLines = 2;
     if (item.isFolder) {
         status.text = LCLocalizedFormat(@"Tweaks: %lu", (unsigned long)folderCount);
-        status.textColor = [UIColor secondaryLabelColor];
+        status.textColor = LCUpdaterSecondaryTextColor();
     } else if (item.isTweakLoader) {
         status.text = LCLocalized(@"Built into LiveContainer");
-        status.textColor = [UIColor secondaryLabelColor];
+        status.textColor = LCUpdaterSecondaryTextColor();
     } else if (!item.isEnabled) {
         status.text = LCLocalized(@"Disabled");
-        status.textColor = [UIColor systemOrangeColor];
+        status.textColor = LCUpdaterTileOrangeColor();
     } else if (updateInfo.available) {
         NSString *version = updateInfo.version.length ? updateInfo.version : LCLocalized(@"new version");
         status.text = LCLocalizedFormat(@"Update available: %@", version);
         status.textColor = LCUpdaterAccentColor();
     } else if (updateInfo) {
         status.text = LCLocalized(@"Up to Date");
-        status.textColor = [UIColor systemGreenColor];
+        status.textColor = LCUpdaterSuccessTextColor();
     } else if (source) {
         status.text = LCLocalized(@"Enabled");
-        status.textColor = [UIColor secondaryLabelColor];
+        status.textColor = LCUpdaterSecondaryTextColor();
     } else if (item.isFramework) {
         status.text = LCLocalized(@"Framework");
-        status.textColor = [UIColor secondaryLabelColor];
+        status.textColor = LCUpdaterSecondaryTextColor();
     } else {
         status.text = LCLocalized(@"No update source");
-        status.textColor = [UIColor systemOrangeColor];
+        status.textColor = LCUpdaterTileOrangeColor();
     }
 
     UIStackView *text = [[UIStackView alloc] initWithArrangedSubviews:@[title, path, status]];
@@ -8065,9 +8067,9 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
         // bell to restore). All-blue bell/eye read as a
         // different page.
         UIColor *tint = followRow
-            ? [UIColor systemYellowColor]
-            : (active ? [UIColor systemGreenColor]
-                      : [UIColor systemOrangeColor]);
+            ? LCUpdaterTileYellowColor()
+            : (active ? LCUpdaterSuccessTextColor()
+                      : LCUpdaterTileOrangeColor());
         LCUpdaterStyleManageCell(cell,
             followRow ? (active ? @"star.fill" : @"star")
                       : (active ? @"bell" : @"bell.slash"),
@@ -8095,7 +8097,7 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
         cell.detailTextLabel.text = [self rollbackDetailText];
         return cell;
     }
-    LCUpdaterStyleManageCell(cell, @"arrow.down.circle", LCUpdaterAccentColor(), LCUpdaterAccentColor());
+    LCUpdaterStyleManageCell(cell, @"arrow.down", LCUpdaterAccentColor(), LCUpdaterAccentColor());
     cell.accessoryView = nil;
     NSString *version = _updateInfo.version.length ? _updateInfo.version : LCLocalized(@"new version");
     cell.textLabel.text = LCLocalizedFormat(@"Update to %@", version);
@@ -8127,7 +8129,7 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     cell.accessoryType = UITableViewCellAccessoryNone;
     cell.selectionStyle = UITableViewCellSelectionStyleDefault;
     if (row == LCUpdaterTweakManageSourceStatus) {
-        LCUpdaterStyleManageCell(cell, @"link", [UIColor secondaryLabelColor], [UIColor labelColor]);
+        LCUpdaterStyleManageCell(cell, @"link", LCUpdaterSecondaryTextColor(), LCUpdaterInkColor());
         cell.textLabel.text = LCLocalized(@"Current Update Source");
         cell.detailTextLabel.text = _item.isSelfPlugin
             ? [NSString stringWithFormat:@"%@ · %@",
@@ -8150,7 +8152,7 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     }
     if (row == LCUpdaterTweakManageSourceUnlink) {
         LCUpdaterStyleManageCell(cell, @"minus.circle",
-                                 [UIColor systemRedColor], [UIColor systemRedColor]);
+                                 LCUpdaterDangerColor(), LCUpdaterDangerColor());
         cell.accessoryView = nil;
         cell.accessoryType = UITableViewCellAccessoryNone;
         cell.selectionStyle = UITableViewCellSelectionStyleDefault;
@@ -8275,13 +8277,14 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
                       (unsigned long)_folderCount];
             break;
     }
-    LCUpdaterStyleManageCell(cell, symbol, [UIColor secondaryLabelColor], [UIColor labelColor]);
+    LCUpdaterStyleManageCell(cell, symbol, LCUpdaterSecondaryTextColor(), LCUpdaterInkColor());
     cell.textLabel.text = title;
     cell.detailTextLabel.text = detail;
     cell.detailTextLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
     cell.selectionStyle = UITableViewCellSelectionStyleNone;
     if (row == LCUpdaterTweakManageInfoEnableSwitch) {
         UISwitch *toggle = [[UISwitch alloc] init];
+        LCUpdaterStyleSwitch(toggle);
         toggle.on = _item.isEnabled;
         toggle.enabled = !_toggleInFlight;
         toggle.accessibilityLabel = LCLocalizedFormat(
@@ -8314,8 +8317,8 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     BOOL moveRow = row == LCUpdaterTweakManageActionMove;
     LCUpdaterStyleManageCell(cell,
                              deleteRow ? @"trash" : moveRow ? @"folder" : @"pencil",
-                             deleteRow ? [UIColor systemRedColor] : LCUpdaterAccentColor(),
-                             deleteRow ? [UIColor systemRedColor] : LCUpdaterAccentColor());
+                             deleteRow ? LCUpdaterDangerColor() : LCUpdaterAccentColor(),
+                             deleteRow ? LCUpdaterDangerColor() : LCUpdaterAccentColor());
     cell.textLabel.text = deleteRow ? LCLocalized(@"Delete")
         : moveRow ? LCLocalized(@"Move to Folder")
         : LCLocalized(@"Rename");
@@ -9451,7 +9454,7 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
         [stack addArrangedSubview:fields[i]];
         if (i + 1 < fields.count) {
             UIView *sep = [[UIView alloc] init];
-            sep.backgroundColor = [UIColor separatorColor];
+            sep.backgroundColor = LCUpdaterSeparatorColor();
             sep.translatesAutoresizingMaskIntoConstraints = NO;
             [sep.heightAnchor constraintEqualToConstant:0.5].active = YES;
             [stack addArrangedSubview:sep];
@@ -9469,7 +9472,7 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     UILabel *label = [[UILabel alloc] init];
     label.text = text;
     label.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
-    label.textColor = [UIColor secondaryLabelColor];
+    label.textColor = LCUpdaterSecondaryTextColor();
     label.adjustsFontForContentSizeCategory = YES;
     label.translatesAutoresizingMaskIntoConstraints = NO;
     return label;
@@ -9483,8 +9486,8 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     config.cornerStyle = UIButtonConfigurationCornerStyleFixed;
     config.background.cornerRadius = 14;
     if (primary) {
-        config.baseBackgroundColor = LCUpdaterAccentColor();
-        config.baseForegroundColor = [UIColor whiteColor];
+        config.baseBackgroundColor = LCUpdaterAccentFillColor();
+        config.baseForegroundColor = LCUpdaterAccentColor();
     }
     config.title = title;
     // Font through the configuration: titleLabel.font is
@@ -9525,7 +9528,7 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     UILabel *title = [[UILabel alloc] init];
     title.text = _item.displayName;
     title.font = [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline];
-    title.textColor = [UIColor labelColor];
+    title.textColor = LCUpdaterInkColor();
     title.numberOfLines = 0;
     title.adjustsFontForContentSizeCategory = YES;
     title.accessibilityTraits = UIAccessibilityTraitHeader;
@@ -9564,7 +9567,7 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     _fieldsHeaderLabel = [self sectionLabel:@""];
     _previewLabel = [[UILabel alloc] init];
     _previewLabel.font = LCScaledFont(14, UIFontWeightRegular);
-    _previewLabel.textColor = [UIColor secondaryLabelColor];
+    _previewLabel.textColor = LCUpdaterSecondaryTextColor();
     _previewLabel.numberOfLines = 0;
     _previewLabel.adjustsFontForContentSizeCategory = YES;
     _previewLabel.translatesAutoresizingMaskIntoConstraints = NO;

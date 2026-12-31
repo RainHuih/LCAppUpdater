@@ -33,7 +33,7 @@ NSString * const kOnboardingSeenKey = @"LCAppUpdaterOnboardingSeen";
         @{@"symbol": @"link",
           @"title": LCLocalized(@"Link Your Apps"),
           @"body": LCLocalized(@"Apps that don't match automatically can be linked in Installed, or with Auto-Link.")},
-        @{@"symbol": @"arrow.down.circle.fill",
+        @{@"symbol": @"arrow.down",
           @"title": LCLocalized(@"Update in One Tap"),
           @"body": LCLocalized(@"Tap Update to download first, then confirm before installing.")},
     ];
@@ -78,7 +78,7 @@ NSString * const kOnboardingSeenKey = @"LCAppUpdaterOnboardingSeen";
     _bodyLabel.translatesAutoresizingMaskIntoConstraints = NO;
     _bodyLabel.font = LCScaledFont(16, UIFontWeightRegular);
     _bodyLabel.adjustsFontForContentSizeCategory = YES;
-    _bodyLabel.textColor = [UIColor secondaryLabelColor];
+    _bodyLabel.textColor = LCUpdaterSecondaryTextColor();
     _bodyLabel.textAlignment = NSTextAlignmentCenter;
     _bodyLabel.numberOfLines = 0;
 
@@ -86,13 +86,13 @@ NSString * const kOnboardingSeenKey = @"LCAppUpdaterOnboardingSeen";
     _dots.translatesAutoresizingMaskIntoConstraints = NO;
     _dots.numberOfPages = (NSInteger)[self steps].count;
     _dots.currentPageIndicatorTintColor = LCUpdaterAccentColor();
-    _dots.pageIndicatorTintColor = [UIColor tertiaryLabelColor];
+    _dots.pageIndicatorTintColor = LCUpdaterSecondaryTextColor();
     _dots.userInteractionEnabled = NO;
 
     _nextButton = [LCUpdaterActionButton buttonWithType:UIButtonTypeCustom];
     _nextButton.translatesAutoresizingMaskIntoConstraints = NO;
-    _nextButton.backgroundColor = LCUpdaterAccentColor();
-    [_nextButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    _nextButton.backgroundColor = LCUpdaterAccentFillColor();
+    [_nextButton setTitleColor:LCUpdaterAccentColor() forState:UIControlStateNormal];
     _nextButton.titleLabel.font = LCScaledFont(16, UIFontWeightSemibold);
     _nextButton.titleLabel.adjustsFontForContentSizeCategory = YES;
     _nextButton.layer.cornerRadius = 14;
@@ -263,13 +263,13 @@ NSAttributedString *LCUpdaterConfirmNotesText(NSString *rawNotes);
     chip.translatesAutoresizingMaskIntoConstraints = NO;
     chip.backgroundColor = highlighted
         ? [LCUpdaterAccentColor() colorWithAlphaComponent:0.14]
-        : [UIColor tertiarySystemFillColor];
+        : LCUpdaterNeutralFillColor();
     chip.layer.cornerRadius = 14;
     chip.layer.cornerCurve = kCACornerCurveContinuous;
     UILabel *label = [[UILabel alloc] init];
     label.translatesAutoresizingMaskIntoConstraints = NO;
     label.font = LCScaledMono(12, UIFontWeightSemibold);
-    label.textColor = highlighted ? LCUpdaterAccentColor() : [UIColor secondaryLabelColor];
+    label.textColor = highlighted ? LCUpdaterAccentColor() : LCUpdaterSecondaryTextColor();
     label.numberOfLines = 1;
     label.lineBreakMode = NSLineBreakByTruncatingMiddle;
     label.adjustsFontSizeToFitWidth = YES;
@@ -312,7 +312,7 @@ NSAttributedString *LCUpdaterConfirmNotesText(NSString *rawNotes);
                                  configurationWithPointSize:22 weight:UIImageSymbolWeightRegular]];
         icon.tintColor = LCUpdaterAccentColor();
         icon.contentMode = UIViewContentModeCenter;
-        icon.backgroundColor = [UIColor tertiarySystemFillColor];
+        icon.backgroundColor = LCUpdaterNeutralFillColor();
         LCApplyIconBorder(icon);
     } else {
         LCApplyIcon(icon, nil);
@@ -329,7 +329,7 @@ NSAttributedString *LCUpdaterConfirmNotesText(NSString *rawNotes);
     UILabel *title = [[UILabel alloc] init];
     title.translatesAutoresizingMaskIntoConstraints = NO;
     title.font = LCScaledFont(17, UIFontWeightSemibold);
-    title.textColor = [UIColor labelColor];
+    title.textColor = LCUpdaterInkColor();
     title.numberOfLines = 2;
     title.adjustsFontForContentSizeCategory = YES;
     title.text = self.appName;
@@ -337,7 +337,7 @@ NSAttributedString *LCUpdaterConfirmNotesText(NSString *rawNotes);
     UILabel *subtitle = [[UILabel alloc] init];
     subtitle.translatesAutoresizingMaskIntoConstraints = NO;
     subtitle.font = LCScaledFont(12, UIFontWeightRegular);
-    subtitle.textColor = [UIColor secondaryLabelColor];
+    subtitle.textColor = LCUpdaterSecondaryTextColor();
     subtitle.numberOfLines = 1;
     subtitle.lineBreakMode = NSLineBreakByTruncatingTail;
     subtitle.adjustsFontForContentSizeCategory = YES;
@@ -374,7 +374,7 @@ NSAttributedString *LCUpdaterConfirmNotesText(NSString *rawNotes);
                 [UIImage systemImageNamed:@"arrow.right"
                         withConfiguration:[UIImageSymbolConfiguration
                             configurationWithPointSize:12 weight:UIImageSymbolWeightSemibold]]];
-            arrow.tintColor = [UIColor tertiaryLabelColor];
+            arrow.tintColor = LCUpdaterSecondaryTextColor();
             arrow.contentMode = UIViewContentModeScaleAspectFit;
             arrow.translatesAutoresizingMaskIntoConstraints = NO;
             [arrow.widthAnchor constraintEqualToConstant:16].active = YES;
@@ -400,7 +400,7 @@ NSAttributedString *LCUpdaterConfirmNotesText(NSString *rawNotes);
             UILabel *meta = [[UILabel alloc] init];
             meta.translatesAutoresizingMaskIntoConstraints = NO;
             meta.font = LCScaledFont(12, UIFontWeightRegular);
-            meta.textColor = [UIColor secondaryLabelColor];
+            meta.textColor = LCUpdaterSecondaryTextColor();
             meta.numberOfLines = 1;
             meta.lineBreakMode = NSLineBreakByTruncatingTail;
             meta.adjustsFontForContentSizeCategory = YES;
@@ -434,7 +434,7 @@ NSAttributedString *LCUpdaterConfirmNotesText(NSString *rawNotes);
         UILabel *meta = [[UILabel alloc] init];
         meta.translatesAutoresizingMaskIntoConstraints = NO;
         meta.font = LCScaledFont(12, UIFontWeightRegular);
-        meta.textColor = [UIColor secondaryLabelColor];
+        meta.textColor = LCUpdaterSecondaryTextColor();
         meta.numberOfLines = 0;
         meta.adjustsFontForContentSizeCategory = YES;
         meta.text = self.metaLine;
@@ -444,7 +444,7 @@ NSAttributedString *LCUpdaterConfirmNotesText(NSString *rawNotes);
         UILabel *info = [[UILabel alloc] init];
         info.translatesAutoresizingMaskIntoConstraints = NO;
         info.font = LCScaledFont(12, UIFontWeightRegular);
-        info.textColor = self.ipaInfoWarning ? [UIColor systemOrangeColor] : [UIColor secondaryLabelColor];
+        info.textColor = self.ipaInfoWarning ? LCUpdaterTileOrangeColor() : LCUpdaterSecondaryTextColor();
         info.numberOfLines = 0;
         info.adjustsFontForContentSizeCategory = YES;
         info.text = self.ipaInfoLine;
@@ -458,14 +458,14 @@ NSAttributedString *LCUpdaterConfirmNotesText(NSString *rawNotes);
                         configurationWithPointSize:13
                                             weight:UIImageSymbolWeightRegular]]];
         backupIcon.tintColor = self.backupStatusWarning
-            ? [UIColor systemOrangeColor] : [UIColor secondaryLabelColor];
+            ? LCUpdaterTileOrangeColor() : LCUpdaterSecondaryTextColor();
         backupIcon.contentMode = UIViewContentModeScaleAspectFit;
         backupIcon.translatesAutoresizingMaskIntoConstraints = NO;
         UILabel *backup = [[UILabel alloc] init];
         backup.translatesAutoresizingMaskIntoConstraints = NO;
         backup.font = LCScaledFont(12, UIFontWeightRegular);
         backup.textColor = self.backupStatusWarning
-            ? [UIColor systemOrangeColor] : [UIColor secondaryLabelColor];
+            ? LCUpdaterTileOrangeColor() : LCUpdaterSecondaryTextColor();
         backup.numberOfLines = 0;
         backup.adjustsFontForContentSizeCategory = YES;
         backup.text = self.backupStatus;
@@ -500,7 +500,7 @@ NSAttributedString *LCUpdaterConfirmNotesText(NSString *rawNotes);
         UILabel *footnote = [[UILabel alloc] init];
         footnote.translatesAutoresizingMaskIntoConstraints = NO;
         footnote.font = LCScaledFont(12, UIFontWeightRegular);
-        footnote.textColor = [UIColor secondaryLabelColor];
+        footnote.textColor = LCUpdaterSecondaryTextColor();
         footnote.numberOfLines = 0;
         footnote.adjustsFontForContentSizeCategory = YES;
         footnote.text = self.footnote;
@@ -541,8 +541,8 @@ NSAttributedString *LCUpdaterConfirmNotesText(NSString *rawNotes);
     UIButtonConfiguration *confirmConfig = [UIButtonConfiguration filledButtonConfiguration];
     confirmConfig.cornerStyle = UIButtonConfigurationCornerStyleFixed;
     confirmConfig.background.cornerRadius = 14;
-    confirmConfig.baseBackgroundColor = LCUpdaterAccentColor();
-    confirmConfig.baseForegroundColor = [UIColor whiteColor];
+    confirmConfig.baseBackgroundColor = LCUpdaterAccentFillColor();
+    confirmConfig.baseForegroundColor = LCUpdaterAccentColor();
     confirmConfig.title = self.confirmTitle;
     confirm.configuration = confirmConfig;
     confirm.titleLabel.font = LCScaledFont(16, UIFontWeightSemibold);
@@ -788,7 +788,7 @@ NSAttributedString *LCUpdaterConfirmNotesText(NSString *rawNotes) {
     }
     notes = [keptLines componentsJoinedByString:@"\n"];
     NSAttributedString *rendered =
-        LCMarkdownAttributedString(notes, 14.0, [UIColor labelColor], YES);
+        LCMarkdownAttributedString(notes, 14.0, LCUpdaterInkColor(), YES);
     return rendered.length > 3 ? rendered : nil;
 }
 

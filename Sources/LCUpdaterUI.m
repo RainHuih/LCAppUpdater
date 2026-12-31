@@ -513,12 +513,13 @@ NSString *LCUpdaterFittingCacheKey(
     UIButtonConfiguration *config;
     if (action.style == UIAlertActionStyleDestructive) {
         config = [UIButtonConfiguration filledButtonConfiguration];
-        config.baseBackgroundColor = [UIColor systemRedColor];
-        config.baseForegroundColor = [UIColor whiteColor];
+        config.baseBackgroundColor =
+            LCUpdaterWarningBadgeFillColor();
+        config.baseForegroundColor = LCUpdaterDangerColor();
     } else if (primary) {
         config = [UIButtonConfiguration filledButtonConfiguration];
-        config.baseBackgroundColor = LCUpdaterAccentColor();
-        config.baseForegroundColor = [UIColor whiteColor];
+        config.baseBackgroundColor = LCUpdaterAccentFillColor();
+        config.baseForegroundColor = LCUpdaterAccentColor();
     } else {
         config = [UIButtonConfiguration grayButtonConfiguration];
     }
@@ -632,7 +633,7 @@ NSString *LCUpdaterFittingCacheKey(
         UILabel *title = [[UILabel alloc] init];
         title.translatesAutoresizingMaskIntoConstraints = NO;
         title.font = [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline];
-        title.textColor = [UIColor labelColor];
+        title.textColor = LCUpdaterInkColor();
         title.numberOfLines = 0;
         title.adjustsFontForContentSizeCategory = YES;
         title.text = self.title;
@@ -643,7 +644,7 @@ NSString *LCUpdaterFittingCacheKey(
         UILabel *message = [[UILabel alloc] init];
         message.translatesAutoresizingMaskIntoConstraints = NO;
         message.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
-        message.textColor = [UIColor secondaryLabelColor];
+        message.textColor = LCUpdaterSecondaryTextColor();
         message.numberOfLines = 0;
         message.adjustsFontForContentSizeCategory = YES;
         message.text = self.message;
@@ -2232,7 +2233,7 @@ static UIView *LCUpdaterExpandedButtonHitInAncestor(
     self = [super initWithFrame:frame];
     if (self) {
         self.translatesAutoresizingMaskIntoConstraints = NO;
-        self.backgroundColor = [UIColor tertiarySystemFillColor];
+        self.backgroundColor = LCUpdaterNeutralFillColor();
         self.layer.cornerRadius = 16;
         self.layer.cornerCurve = kCACornerCurveContinuous;
         _menuButton = [LCUpdaterExpandedHitButton buttonWithType:UIButtonTypeSystem];
@@ -2251,7 +2252,7 @@ static UIView *LCUpdaterExpandedButtonHitInAncestor(
         UIButtonConfiguration *config =
             [UIButtonConfiguration plainButtonConfiguration];
         config.background.backgroundColor = [UIColor clearColor];
-        config.baseForegroundColor = [UIColor labelColor];
+        config.baseForegroundColor = LCUpdaterInkColor();
         config.contentInsets = NSDirectionalEdgeInsetsMake(0, 0, 0, 0);
         config.image = [UIImage systemImageNamed:@"list.bullet"];
         config.preferredSymbolConfigurationForImage =
@@ -2295,7 +2296,7 @@ static UIView *LCUpdaterExpandedButtonHitInAncestor(
 UIView *LCUpdaterGroupedIconCapsule(NSArray<UIView *> *buttons) {
     UIView *capsule = [[UIView alloc] init];
     capsule.translatesAutoresizingMaskIntoConstraints = NO;
-    capsule.backgroundColor = [UIColor tertiarySystemFillColor];
+    capsule.backgroundColor = LCUpdaterNeutralFillColor();
     capsule.layer.cornerRadius = 16;
     capsule.layer.cornerCurve = kCACornerCurveContinuous;
     NSMutableArray<UIView *> *arranged = [NSMutableArray array];
@@ -2303,7 +2304,7 @@ UIView *LCUpdaterGroupedIconCapsule(NSArray<UIView *> *buttons) {
         if (arranged.count) {
             UIView *separator = [[UIView alloc] init];
             separator.translatesAutoresizingMaskIntoConstraints = NO;
-            separator.backgroundColor = [UIColor separatorColor];
+            separator.backgroundColor = LCUpdaterSeparatorColor();
             [separator.widthAnchor constraintEqualToConstant:0.5].active = YES;
             [separator.heightAnchor constraintEqualToConstant:18].active = YES;
             [arranged addObject:separator];
@@ -2461,7 +2462,7 @@ void LCUpdaterStyleSettingsCell(UITableViewCell *cell) {
     cell.textLabel.adjustsFontForContentSizeCategory = YES;
     cell.detailTextLabel.font = LCScaledFont(12, UIFontWeightRegular);
     cell.detailTextLabel.adjustsFontForContentSizeCategory = YES;
-    cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+    cell.detailTextLabel.textColor = LCUpdaterSecondaryTextColor();
     cell.detailTextLabel.numberOfLines = 2;
     if (cell.detailTextLabel.textAlignment == NSTextAlignmentRight) {
         // Right-side value (1 hour / 0) sat below the title:
@@ -3938,11 +3939,13 @@ UIButton *LCUpdaterMakeGroupedPlusButton(NSString *label) {
     UIButton *button =
         [LCUpdaterExpandedHitButton buttonWithType:UIButtonTypeCustom];
     button.translatesAutoresizingMaskIntoConstraints = NO;
-    button.backgroundColor = LCUpdaterInkColor();
+    // Light mode all-light: accent shallow fill +
+    // accent icon (was ink disc, Hui 2026-12-31).
+    button.backgroundColor = LCUpdaterAccentFillColor();
     button.layer.cornerRadius = 18;
     button.layer.cornerCurve = kCACornerCurveContinuous;
     button.clipsToBounds = YES;
-    button.tintColor = [UIColor whiteColor];
+    button.tintColor = LCUpdaterAccentColor();
     [button setImage:[UIImage systemImageNamed:@"plus"
         withConfiguration:[UIImageSymbolConfiguration
             configurationWithPointSize:15
@@ -4458,15 +4461,15 @@ static NSAttributedString *LCVersionTransitionTextWithFont(
     if (from.length) {
         [text appendAttributedString:[[NSAttributedString alloc] initWithString:from attributes:@{
             NSFontAttributeName: font,
-            NSForegroundColorAttributeName: [UIColor secondaryLabelColor]
+            NSForegroundColorAttributeName: LCUpdaterSecondaryTextColor()
         }]];
         [text appendAttributedString:[[NSAttributedString alloc] initWithString:@"  →  " attributes:@{
             NSFontAttributeName: font,
-            NSForegroundColorAttributeName: [UIColor tertiaryLabelColor]
+            NSForegroundColorAttributeName: LCUpdaterSecondaryTextColor()
         }]];
     }
     if (to.length) {
-        UIColor *color = emphasizeNew ? LCUpdaterAccentColor() : [UIColor secondaryLabelColor];
+        UIColor *color = emphasizeNew ? LCUpdaterAccentColor() : LCUpdaterSecondaryTextColor();
         [text appendAttributedString:[[NSAttributedString alloc] initWithString:to attributes:@{
             NSFontAttributeName: font,
             NSForegroundColorAttributeName: color
@@ -4702,18 +4705,18 @@ static NSAttributedString *LCMarkdownAttributedStringInternal(
     }
     for (NSValue *value in headingRanges) {
         [out addAttribute:NSForegroundColorAttributeName
-                    value:[UIColor labelColor]
+                    value:LCUpdaterInkColor()
                     range:value.rangeValue];
     }
     for (NSValue *value in quoteRanges) {
         [out addAttribute:NSForegroundColorAttributeName
-                    value:[UIColor secondaryLabelColor]
+                    value:LCUpdaterSecondaryTextColor()
                     range:value.rangeValue];
     }
     // Keyword highlight: bold weight on a subtle orange
     // tint, label-colored text — never color alone.
     UIColor *highlightBackground =
-        [[UIColor systemOrangeColor] colorWithAlphaComponent:0.18];
+        [LCUpdaterTileOrangeColor() colorWithAlphaComponent:0.18];
     for (NSValue *value in highlightRanges) {
         NSRange range = value.rangeValue;
         if (NSMaxRange(range) > out.length) {
@@ -4754,7 +4757,7 @@ static NSAttributedString *LCMarkdownAttributedStringInternal(
         [out addAttribute:NSBackgroundColorAttributeName
                     value:highlightBackground range:range];
         [out addAttribute:NSForegroundColorAttributeName
-                    value:[UIColor labelColor] range:range];
+                    value:LCUpdaterInkColor() range:range];
     }
     [out endEditing];
     if (!out.length) {
@@ -4947,7 +4950,7 @@ static NSString *LCMarkdownRenderKey(NSString *notes,
     // Stable color token: -description may embed an
     // address, which would make every key unique (cache
     // never hits, ready observer never matches).
-    NSString *colorKey = textColor == [UIColor labelColor]
+    NSString *colorKey = textColor == LCUpdaterInkColor()
         ? @"label" : (textColor.description ?: @"");
     return [NSString stringWithFormat:@"%@|%.1f|%d|%@|%@",
         LCSHA256Hex(LCUpdaterMarkdownNormalizeNewlines(notes) ?: @""),
@@ -4979,7 +4982,7 @@ static NSMutableAttributedString *LCMarkdownPlainPlaceholder(
                     maxFontSize > 0 ? maxFontSize : 14.0,
                     UIFontWeightRegular),
                 NSForegroundColorAttributeName:
-                    textColor ?: [UIColor labelColor],
+                    textColor ?: LCUpdaterInkColor(),
                 NSParagraphStyleAttributeName: style,
             }];
 }
@@ -5198,7 +5201,7 @@ static NSAttributedString *LCNotesAttributedStringUncached(NSString *notes, BOOL
     if (text.length == 0) {
         return nil;
     }
-    NSAttributedString *parsed = LCMarkdownAttributedStringPending(text, 14.0, [UIColor labelColor], markdown, outPending);
+    NSAttributedString *parsed = LCMarkdownAttributedStringPending(text, 14.0, LCUpdaterInkColor(), markdown, outPending);
     if (parsed) {
         return parsed;
     }
@@ -5207,7 +5210,7 @@ static NSAttributedString *LCNotesAttributedStringUncached(NSString *notes, BOOL
     style.lineBreakMode = NSLineBreakByWordWrapping;
     return [[NSAttributedString alloc] initWithString:text attributes:@{
         NSFontAttributeName: LCScaledFont(14, UIFontWeightRegular),
-        NSForegroundColorAttributeName: [UIColor labelColor],
+        NSForegroundColorAttributeName: LCUpdaterInkColor(),
         NSParagraphStyleAttributeName: style
     }];
 }
@@ -5329,40 +5332,110 @@ NSAttributedString *LCDescriptionAttributedString(NSString *description) {
 }
 @end
 
-UIColor *LCUpdaterPaperColor(void) {
+static UIColor *LCUpdaterDynamicColor(uint32_t light,
+                                      uint32_t dark) {
     return [UIColor colorWithDynamicProvider:
         ^UIColor *(UITraitCollection *traits) {
-            return traits.userInterfaceStyle ==
-                    UIUserInterfaceStyleDark
-                ? [UIColor blackColor]
-                : [UIColor colorWithRed:0.980 green:0.976
-                                   blue:0.965 alpha:1];
+            uint32_t rgb =
+                traits.userInterfaceStyle ==
+                        UIUserInterfaceStyleDark
+                    ? dark : light;
+            return [UIColor
+                colorWithRed:((rgb >> 16) & 0xFF) / 255.0
+                       green:((rgb >> 8) & 0xFF) / 255.0
+                        blue:(rgb & 0xFF) / 255.0
+                       alpha:1];
         }];
+}
+static UIColor *LCUpdaterHexColor(uint32_t rgb) {
+    return [UIColor colorWithRed:((rgb >> 16) & 0xFF) / 255.0
+                           green:((rgb >> 8) & 0xFF) / 255.0
+                            blue:(rgb & 0xFF) / 255.0
+                           alpha:1];
+}
+UIColor *LCUpdaterPaperColor(void) {
+    return LCUpdaterDynamicColor(0xFAF9F6, 0x000000);
 }
 UIColor *LCUpdaterSurfaceColor(void) {
-    return [UIColor colorWithDynamicProvider:
-        ^UIColor *(UITraitCollection *traits) {
-            return traits.userInterfaceStyle ==
-                    UIUserInterfaceStyleDark
-                ? [UIColor colorWithRed:0.110 green:0.110
-                                   blue:0.118 alpha:1]
-                : [UIColor whiteColor];
-        }];
+    return LCUpdaterDynamicColor(0xFFFFFF, 0x1C1C1E);
 }
 UIColor *LCUpdaterInkColor(void) {
-    return [UIColor colorWithDynamicProvider:
-        ^UIColor *(UITraitCollection *traits) {
-            return traits.userInterfaceStyle ==
-                    UIUserInterfaceStyleDark
-                ? [UIColor whiteColor]
-                : [UIColor colorWithRed:0.078 green:0.078
-                                   blue:0.102 alpha:1];
-        }];
+    return LCUpdaterDynamicColor(0x14141A, 0xFFFFFF);
 }
 UIColor *LCUpdaterAccentColor(void) {
-    return [UIColor colorWithRed:0.486 green:0.361
-                            blue:1.0 alpha:1];
+    return LCUpdaterDynamicColor(0x5E5CE6, 0xB8ADFF);
 }
+UIColor *LCUpdaterAccentSolidColor(void) {
+    return LCUpdaterHexColor(0x5E5CE6);
+}
+UIColor *LCUpdaterAccentFillColor(void) {
+    return LCUpdaterDynamicColor(0xE9E5FF, 0x3A3454);
+}
+UIColor *LCUpdaterNeutralFillColor(void) {
+    return LCUpdaterDynamicColor(0xEFEDE8, 0x2C2C2E);
+}
+UIColor *LCUpdaterSecondaryTextColor(void) {
+    return LCUpdaterDynamicColor(0x8A8A94, 0x98989F);
+}
+UIColor *LCUpdaterSuccessTextColor(void) {
+    return LCUpdaterDynamicColor(0x1D9E57, 0x30D158);
+}
+UIColor *LCUpdaterSuccessFillColor(void) {
+    return LCUpdaterDynamicColor(0xE5F6EC, 0x123524);
+}
+UIColor *LCUpdaterDangerColor(void) {
+    return LCUpdaterHexColor(0xFF453A);
+}
+UIColor *LCUpdaterWarningBadgeFillColor(void) {
+    return LCUpdaterDynamicColor(0xFFF1DE, 0x3A2A12);
+}
+UIColor *LCUpdaterWarningBadgeTextColor(void) {
+    return LCUpdaterDynamicColor(0xC93400, 0xFFB340);
+}
+UIColor *LCUpdaterSwitchOnColor(void) {
+    return LCUpdaterHexColor(0x30D158);
+}
+UIColor *LCUpdaterSwitchOffColor(void) {
+    return LCUpdaterDynamicColor(0xDDD9D2, 0x39393D);
+}
+UIColor *LCUpdaterTilePurpleColor(void) {
+    return LCUpdaterHexColor(0x7C5CFF);
+}
+UIColor *LCUpdaterTileOrangeColor(void) {
+    return LCUpdaterHexColor(0xFF9F0A);
+}
+UIColor *LCUpdaterTileBlueColor(void) {
+    return LCUpdaterHexColor(0x0A84FF);
+}
+UIColor *LCUpdaterTileYellowColor(void) {
+    return LCUpdaterHexColor(0xFFCC00);
+}
+UIColor *LCUpdaterTilePinkColor(void) {
+    return LCUpdaterHexColor(0xFF6482);
+}
+UIColor *LCUpdaterTileCyanColor(void) {
+    return LCUpdaterHexColor(0x64D2FF);
+}
+UIColor *LCUpdaterHeroGradientEndColor(void) {
+    return LCUpdaterHexColor(0xBF5AF2);
+}
+void LCUpdaterStyleSwitch(UISwitch *toggle) {
+    toggle.onTintColor = LCUpdaterSwitchOnColor();
+    toggle.tintColor = LCUpdaterSwitchOffColor();
+}
+const CGFloat kLCDensityLargeIcon = 44;
+const CGFloat kLCDensityLargeName = 16;
+const CGFloat kLCDensityLargeRound = 36;
+const CGFloat kLCDensityLargeTitle = 28;
+const CGFloat kLCDensityLargeRow = 60;
+const CGFloat kLCDensitySmallIcon = 28;
+const CGFloat kLCDensitySmallName = 14;
+const CGFloat kLCDensitySmallSub = 12;
+const CGFloat kLCDensitySmallRound = 32;
+const CGFloat kLCDensitySmallTitle = 24;
+const CGFloat kLCDensitySmallRow = 40;
+const CGFloat kLCDensitySmallSearch = 36;
+const CGFloat kLCPageMargin = 16;
 
 UIView *LCUpdaterSectionHeaderView(NSString *title) {
     if (!title.length) { return nil; }
@@ -5415,9 +5488,7 @@ UIView *LCUpdaterSectionHeaderViewWithTrailing(
     count.text = trailing;
     count.font = [UIFont systemFontOfSize:12
                                    weight:UIFontWeightRegular];
-    count.textColor = [UIColor colorWithRed:0.541
-                                      green:0.541
-                                       blue:0.580 alpha:1];
+    count.textColor = LCUpdaterSecondaryTextColor();
     [header addSubview:label];
     [header addSubview:count];
     [NSLayoutConstraint activateConstraints:@[
@@ -5444,14 +5515,7 @@ UIView *LCUpdaterSectionHeaderViewWithTrailing(
 
 
 UIColor *LCUpdaterSeparatorColor(void) {
-    return [UIColor colorWithDynamicProvider:
-        ^UIColor *(UITraitCollection *traits) {
-            return traits.userInterfaceStyle ==
-                    UIUserInterfaceStyleDark
-                ? [UIColor colorWithWhite:1 alpha:0.12]
-                : [UIColor colorWithRed:0.925 green:0.918
-                                   blue:0.894 alpha:1];
-        }];
+    return LCUpdaterDynamicColor(0xECEAE4, 0x2C2C2E);
 }
 void LCUpdaterApplyPrototypeTableStyle(UITableView *tableView) {
     if (!tableView) { return; }
@@ -5516,8 +5580,7 @@ UIView *LCUpdaterPageHeaderViewWithInsets(
     m.tag = 103;
     m.font = [UIFont systemFontOfSize:12
                                weight:UIFontWeightRegular];
-    m.textColor = [UIColor colorWithRed:0.541 green:0.541
-                                   blue:0.580 alpha:1];
+    m.textColor = LCUpdaterSecondaryTextColor();
     m.numberOfLines = 1;
     m.lineBreakMode = NSLineBreakByTruncatingTail;
     UIStackView *stack = [[UIStackView alloc]
@@ -5575,15 +5638,8 @@ void LCUpdaterInstallSecondaryPageHeader(
 void LCUpdaterStyleSearchBar(UISearchBar *bar) {
     bar.searchBarStyle = UISearchBarStyleMinimal;
     UITextField *field = bar.searchTextField;
-    // Prototype search fill #EFede8 (dark: surface #1C1C1E).
-    field.backgroundColor = [UIColor colorWithDynamicProvider:
-        ^UIColor *(UITraitCollection *traits) {
-            return traits.userInterfaceStyle ==
-                    UIUserInterfaceStyleDark
-                ? LCUpdaterSurfaceColor()
-                : [UIColor colorWithRed:0.937 green:0.929
-                                   blue:0.910 alpha:1];
-        }];
+    // Search fill = neutral token (dark #2C2C2E).
+    field.backgroundColor = LCUpdaterNeutralFillColor();
     field.layer.cornerRadius = 16;
     field.layer.cornerCurve = kCACornerCurveContinuous;
     field.clipsToBounds = YES;
@@ -5599,23 +5655,21 @@ static void LCUpdaterPillColors(LCPillStyle style,
                                 UIColor **foreground) {
     switch (style) {
         case LCPillStylePrimary: // Update
-            *background = LCUpdaterAccentColor();
-            *foreground = [UIColor whiteColor];
-            break;
         case LCPillStyleSecondary: // Install
-            *background = [LCUpdaterAccentColor()
-                colorWithAlphaComponent:0.12];
+            // Light mode all-light (Hui 2026-12-31):
+            // accent shallow fill + accent text, no
+            // solid/black fill. Dark: deep accent fill.
+            *background = LCUpdaterAccentFillColor();
             *foreground = LCUpdaterAccentColor();
             break;
         case LCPillStyleReinstall:
-            *background = [[UIColor systemOrangeColor]
-                colorWithAlphaComponent:0.14];
-            *foreground = [UIColor systemOrangeColor];
+            *background = LCUpdaterWarningBadgeFillColor();
+            *foreground = LCUpdaterWarningBadgeTextColor();
             break;
         case LCPillStyleNeutral: // Manage / other
         default:
-            *background = [UIColor tertiarySystemFillColor];
-            *foreground = [UIColor labelColor];
+            *background = LCUpdaterNeutralFillColor();
+            *foreground = LCUpdaterSecondaryTextColor();
             break;
     }
 }
@@ -5674,11 +5728,13 @@ void LCUpdaterStyleRoundActionButton(UIButton *button,
     NSString *symbol = @"chevron.right";
     if ([title isEqualToString:LCLocalized(@"Update")]) {
         symbol = @"arrow.down";
-    } else if ([title isEqualToString:LCLocalized(@"Install")]) {
-        symbol = @"plus";
-    } else if ([title isEqualToString:
+    } else if ([title isEqualToString:LCLocalized(@"Install")] ||
+               [title isEqualToString:
                    LCLocalized(@"Reinstall")]) {
-        symbol = @"arrow.clockwise";
+        // Icon unity (Hui 2026-12-31): download / update /
+        // install / reinstall all arrow.down;
+        // arrow.clockwise is check/refresh/sync/retry only.
+        symbol = @"arrow.down";
     } else if ([title isEqualToString:LCLocalized(@"Manage")]) {
         symbol = @"ellipsis";
     }
@@ -5727,8 +5783,8 @@ void LCStyleCurrentBadge(UILabel *badge) {
     badge.adjustsFontSizeToFitWidth = YES;
     badge.minimumScaleFactor = 0.5;
     badge.baselineAdjustment = UIBaselineAdjustmentAlignCenters;
-    badge.textColor = [UIColor secondaryLabelColor];
-    badge.backgroundColor = [UIColor tertiarySystemFillColor];
+    badge.textColor = LCUpdaterSecondaryTextColor();
+    badge.backgroundColor = LCUpdaterNeutralFillColor();
     badge.layer.cornerRadius = 10.0;
     badge.clipsToBounds = YES;
 }
@@ -5770,7 +5826,7 @@ void LCApplyIconBorder(UIImageView *view) {
     if (view.layer.borderWidth != 0.5) {
         view.layer.borderWidth = 0.5;
     }
-    CGColorRef border = [UIColor separatorColor].CGColor;
+    CGColorRef border = LCUpdaterSeparatorColor().CGColor;
     if (!CGColorEqualToColor(view.layer.borderColor, border)) {
         view.layer.borderColor = border;
     }
@@ -5783,7 +5839,7 @@ UIImageView *LCMakeAppIconView(void) {
     view.layer.cornerCurve = kCACornerCurveContinuous;
     view.clipsToBounds = YES;
     view.contentMode = UIViewContentModeScaleAspectFill;
-    view.backgroundColor = [UIColor tertiarySystemFillColor];
+    view.backgroundColor = LCUpdaterNeutralFillColor();
     LCApplyIconBorder(view);
     return view;
 }
@@ -5796,7 +5852,7 @@ void LCApplyIcon(UIImageView *view, UIImage *icon) {
     if (view.image != image) {
         view.image = image;
     }
-    UIColor *tint = icon ? nil : [UIColor tertiaryLabelColor];
+    UIColor *tint = icon ? nil : LCUpdaterSecondaryTextColor();
     if (view.tintColor != tint &&
         ![view.tintColor isEqual:tint]) {
         view.tintColor = tint;
@@ -5807,7 +5863,7 @@ void LCApplyIcon(UIImageView *view, UIImage *icon) {
     if (view.contentMode != mode) {
         view.contentMode = mode;
     }
-    UIColor *background = [UIColor tertiarySystemFillColor];
+    UIColor *background = LCUpdaterNeutralFillColor();
     if (![view.backgroundColor isEqual:background]) {
         view.backgroundColor = background;
     }
@@ -6711,7 +6767,7 @@ void LCDismissAndInstall(UIViewController *from, NSURL *url,
     UILabel *title = [[UILabel alloc] init];
     title.translatesAutoresizingMaskIntoConstraints = NO;
     title.font = LCScaledFont(19, UIFontWeightBold);
-    title.textColor = [UIColor labelColor];
+    title.textColor = LCUpdaterInkColor();
     title.textAlignment = NSTextAlignmentCenter;
     title.numberOfLines = 2;
     title.adjustsFontForContentSizeCategory = YES;
@@ -6719,7 +6775,7 @@ void LCDismissAndInstall(UIViewController *from, NSURL *url,
     UILabel *message = [[UILabel alloc] init];
     message.translatesAutoresizingMaskIntoConstraints = NO;
     message.font = LCScaledFont(12, UIFontWeightRegular);
-    message.textColor = [UIColor secondaryLabelColor];
+    message.textColor = LCUpdaterSecondaryTextColor();
     message.textAlignment = NSTextAlignmentCenter;
     message.numberOfLines = 3;
     message.adjustsFontForContentSizeCategory = YES;
@@ -7225,7 +7281,7 @@ void LCUpdaterConfirmEnableDespiteConflicts(
     _percentLabel = [[UILabel alloc] init];
     _percentLabel.translatesAutoresizingMaskIntoConstraints = NO;
     _percentLabel.font = LCScaledFont(15, UIFontWeightSemibold);
-    _percentLabel.textColor = [UIColor labelColor];
+    _percentLabel.textColor = LCUpdaterInkColor();
     _percentLabel.textAlignment = NSTextAlignmentCenter;
     _percentLabel.numberOfLines = 1;
     _percentLabel.lineBreakMode = NSLineBreakByClipping;
@@ -7242,7 +7298,7 @@ void LCUpdaterConfirmEnableDespiteConflicts(
     _titleLabel = [[UILabel alloc] init];
     _titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
     _titleLabel.font = LCScaledFont(16, UIFontWeightSemibold);
-    _titleLabel.textColor = [UIColor labelColor];
+    _titleLabel.textColor = LCUpdaterInkColor();
     _titleLabel.numberOfLines = 1;
     _titleLabel.textAlignment = NSTextAlignmentNatural;
     _titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
@@ -7253,7 +7309,7 @@ void LCUpdaterConfirmEnableDespiteConflicts(
     _versionLabel = [[UILabel alloc] init];
     _versionLabel.translatesAutoresizingMaskIntoConstraints = NO;
     _versionLabel.font = LCScaledMono(12, UIFontWeightRegular);
-    _versionLabel.textColor = [UIColor secondaryLabelColor];
+    _versionLabel.textColor = LCUpdaterSecondaryTextColor();
     _versionLabel.numberOfLines = 1;
     _versionLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
     _versionLabel.adjustsFontForContentSizeCategory = YES;
@@ -7277,7 +7333,7 @@ void LCUpdaterConfirmEnableDespiteConflicts(
     _detailLabel = [[UILabel alloc] init];
     _detailLabel.translatesAutoresizingMaskIntoConstraints = NO;
     _detailLabel.font = LCScaledFont(13, UIFontWeightRegular);
-    _detailLabel.textColor = [UIColor secondaryLabelColor];
+    _detailLabel.textColor = LCUpdaterSecondaryTextColor();
     _detailLabel.numberOfLines = 1;
     _detailLabel.textAlignment = NSTextAlignmentNatural;
     _detailLabel.lineBreakMode = NSLineBreakByTruncatingTail;
@@ -7323,7 +7379,7 @@ void LCUpdaterConfirmEnableDespiteConflicts(
     cancelConfig.background.cornerRadius = 14;
     cancelConfig.title = LCLocalized(self.cancelDismissesCardOnly ? @"Close" : @"Cancel");
     if (!self.cancelDismissesCardOnly) {
-        cancelConfig.baseForegroundColor = [UIColor systemRedColor];
+        cancelConfig.baseForegroundColor = LCUpdaterDangerColor();
     }
     cancel.configuration = cancelConfig;
     cancel.titleLabel.font = LCScaledFont(16, UIFontWeightSemibold);
@@ -7352,11 +7408,11 @@ void LCUpdaterConfirmEnableDespiteConflicts(
         [UIButtonConfiguration filledButtonConfiguration];
     backgroundConfig.cornerStyle = UIButtonConfigurationCornerStyleFixed;
     backgroundConfig.background.cornerRadius = 14;
-    backgroundConfig.baseBackgroundColor = LCUpdaterAccentColor();
-    backgroundConfig.baseForegroundColor = [UIColor whiteColor];
+    backgroundConfig.baseBackgroundColor = LCUpdaterAccentFillColor();
+    backgroundConfig.baseForegroundColor = LCUpdaterAccentColor();
     backgroundConfig.title = LCLocalized(@"Background");
     backgroundConfig.image =
-        [UIImage systemImageNamed:@"arrow.down.circle"];
+        [UIImage systemImageNamed:@"arrow.down"];
     backgroundConfig.imagePadding = 6;
     background.configuration = backgroundConfig;
     background.titleLabel.font = LCScaledFont(16, UIFontWeightSemibold);
@@ -11162,7 +11218,7 @@ static void LCUpdaterApplyMarkdownText(UITextView *textView,
     BOOL pending = NO;
     NSAttributedString *parsed =
         LCMarkdownAttributedStringPending(
-            plain, 0, [UIColor labelColor], YES, &pending);
+            plain, 0, LCUpdaterInkColor(), YES, &pending);
     if (parsed) {
         textView.attributedText = parsed;
     } else {
@@ -11172,7 +11228,7 @@ static void LCUpdaterApplyMarkdownText(UITextView *textView,
         return;
     }
     NSString *key = LCMarkdownRenderKey(
-        plain, 0, [UIColor labelColor], YES);
+        plain, 0, LCUpdaterInkColor(), YES);
     NSString *placeholder =
         [LCUpdaterMarkdownNormalizeNewlines(plain)
         stringByTrimmingCharactersInSet:
@@ -11204,7 +11260,7 @@ static void LCUpdaterApplyMarkdownText(UITextView *textView,
         }
         NSAttributedString *rendered =
             LCMarkdownAttributedString(
-                plain, 0, [UIColor labelColor], YES);
+                plain, 0, LCUpdaterInkColor(), YES);
         if (rendered) {
             view.attributedText = rendered;
         }
@@ -11239,7 +11295,7 @@ void LCUpdaterPresentFullNotes(UIViewController *host, NSString *title, NSString
     textView.editable = NO;
     textView.selectable = YES;
     textView.font = LCScaledFont(15, UIFontWeightRegular);
-    textView.textColor = [UIColor labelColor];
+    textView.textColor = LCUpdaterInkColor();
     textView.backgroundColor = LCUpdaterPaperColor();
     textView.textContainerInset = UIEdgeInsetsMake(16, 16, 16, 16);
     // Cap source-controlled notes before the text view,
@@ -14526,11 +14582,11 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
         [LCUpdaterToastButton buttonWithType:UIButtonTypeSystem];
     toast.translatesAutoresizingMaskIntoConstraints = NO;
     UIColor *tint = style == LCUpdaterToastStyleSuccess
-        ? [UIColor systemGreenColor]
+        ? LCUpdaterSuccessTextColor()
         : style == LCUpdaterToastStyleInfo ||
               style == LCUpdaterToastStyleProgress
             ? LCUpdaterAccentColor()
-            : [UIColor systemOrangeColor];
+            : LCUpdaterTileOrangeColor();
     UIButtonConfiguration *config =
         [UIButtonConfiguration plainButtonConfiguration];
     config.image = [UIImage systemImageNamed:
@@ -14561,7 +14617,7 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
     // icon tint only. The old translucent tinted
     // wash let underlying text bleed through (Hui
     // 2026-12-25 screenshot) and read as near-invisible.
-    config.baseForegroundColor = [UIColor whiteColor];
+    config.baseForegroundColor = LCUpdaterInkColor();
     config.imageColorTransformer =
         ^UIColor *(__unused UIColor *color) { return tint; };
     // Font through the configuration: titleLabel.font is
@@ -14597,12 +14653,10 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
             ? CGRectGetWidth(hostView.bounds) - 32 : 300.0);
     toast.titleLabel.preferredMaxLayoutWidth =
         toastMaxWidth - 24 - 15 - 6 - actionWidth;
-    toast.backgroundColor = [UIColor colorWithDynamicProvider:
-        ^UIColor *(UITraitCollection *traits) {
-            return traits.userInterfaceStyle == UIUserInterfaceStyleDark
-                ? [UIColor colorWithWhite:0.22 alpha:1]
-                : [UIColor colorWithWhite:0.12 alpha:1];
-        }];
+    // White frosted in light mode, deep surface in
+    // dark (Hui 2026-12-31: no ink toast fill).
+    toast.backgroundColor = [LCUpdaterSurfaceColor()
+        colorWithAlphaComponent:0.96];
     toast.layer.cornerRadius = 16;
     toast.layer.cornerCurve = kCACornerCurveContinuous;
     // No colored border: the icon carries the style color.
@@ -14610,7 +14664,7 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
     // dark content underneath.
     toast.layer.borderWidth = 0.5;
     toast.layer.borderColor =
-        [UIColor colorWithWhite:1 alpha:0.12].CGColor;
+        LCUpdaterSeparatorColor().CGColor;
     toast.layer.shadowColor = [UIColor blackColor].CGColor;
     toast.layer.shadowOpacity = 0.22;
     toast.layer.shadowRadius = 10;
@@ -14789,7 +14843,7 @@ UIView *LCMakeTabHeader(CGFloat width,
         UILabel *hint = [[UILabel alloc] init];
         hint.translatesAutoresizingMaskIntoConstraints = NO;
         hint.font = LCScaledFont(12, UIFontWeightRegular);
-        hint.textColor = [UIColor secondaryLabelColor];
+        hint.textColor = LCUpdaterSecondaryTextColor();
         hint.numberOfLines = 0;
         hint.textAlignment = NSTextAlignmentCenter;
         hint.adjustsFontForContentSizeCategory = YES;
@@ -15405,7 +15459,7 @@ UIView *LCMakeAppSummaryHeader(CGFloat width,
     UILabel *title = [[UILabel alloc] init];
     title.translatesAutoresizingMaskIntoConstraints = NO;
     title.font = [UIFont systemFontOfSize:28 weight:UIFontWeightHeavy];
-    title.textColor = [UIColor labelColor];
+    title.textColor = LCUpdaterInkColor();
     title.numberOfLines = 1;
     title.lineBreakMode = NSLineBreakByTruncatingTail;
     [title setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisVertical];
@@ -15414,7 +15468,7 @@ UIView *LCMakeAppSummaryHeader(CGFloat width,
     UILabel *tagline = [[UILabel alloc] init];
     tagline.translatesAutoresizingMaskIntoConstraints = NO;
     tagline.font = LCScaledFont(12, UIFontWeightRegular);
-    tagline.textColor = [UIColor secondaryLabelColor];
+    tagline.textColor = LCUpdaterSecondaryTextColor();
     tagline.numberOfLines = 3;
     tagline.adjustsFontForContentSizeCategory = YES;
     tagline.lineBreakMode = NSLineBreakByTruncatingTail;
@@ -15470,7 +15524,7 @@ UIView *LCMakeAppSummaryHeader(CGFloat width,
     UILabel *metaLine = [[UILabel alloc] init];
     metaLine.translatesAutoresizingMaskIntoConstraints = NO;
     metaLine.font = LCScaledFont(12, UIFontWeightRegular);
-    metaLine.textColor = [UIColor secondaryLabelColor];
+    metaLine.textColor = LCUpdaterSecondaryTextColor();
     metaLine.numberOfLines = 1;
     metaLine.lineBreakMode = NSLineBreakByTruncatingTail;
     metaLine.adjustsFontForContentSizeCategory = YES;
@@ -15528,18 +15582,18 @@ UIView *LCMakeAppSummaryHeader(CGFloat width,
             LCUpdaterResolutionActionStyle(actionResolution);
         BOOL unlockAction = !primaryResolution;
         NSString *primarySymbol = unlockAction
-            ? @"lock.open.fill"
-            : (primaryStyle == LCPillStyleReinstall
-                ? @"arrow.clockwise"
-                : @"arrow.down.to.line");
+            ? @"lock.open.fill" : @"arrow.down";
         UIButtonConfiguration *primaryConfig =
             [UIButtonConfiguration filledButtonConfiguration];
         primaryConfig.background.backgroundColor =
             primaryStyle == LCPillStyleReinstall
-                ? [UIColor systemOrangeColor]
-                : LCUpdaterAccentColor();
+                ? LCUpdaterWarningBadgeFillColor()
+                : LCUpdaterAccentFillColor();
         primaryConfig.background.cornerRadius = 16;
-        primaryConfig.baseForegroundColor = [UIColor whiteColor];
+        primaryConfig.baseForegroundColor =
+            primaryStyle == LCPillStyleReinstall
+                ? LCUpdaterWarningBadgeTextColor()
+                : LCUpdaterAccentColor();
         primaryConfig.contentInsets = NSDirectionalEdgeInsetsZero;
         primaryConfig.image = [UIImage systemImageNamed:primarySymbol
             withConfiguration:[UIImageSymbolConfiguration

@@ -258,12 +258,12 @@ static void LCSetButtonTitleIfChanged(UIButton *button,
         _titleLabel = [[UILabel alloc] init];
         _titleLabel.font = LCScaledFont(16, UIFontWeightSemibold);
         _titleLabel.numberOfLines = 0;
-        _titleLabel.textColor = [UIColor labelColor];
+        _titleLabel.textColor = LCUpdaterInkColor();
         _titleLabel.adjustsFontForContentSizeCategory = YES;
         _titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
         _statusLabel = [[UILabel alloc] init];
         _statusLabel.font = LCScaledFont(13, UIFontWeightRegular);
-        _statusLabel.textColor = [UIColor secondaryLabelColor];
+        _statusLabel.textColor = LCUpdaterSecondaryTextColor();
         _statusLabel.numberOfLines = 0;
         _statusLabel.adjustsFontForContentSizeCategory = YES;
         _statusLabel.translatesAutoresizingMaskIntoConstraints = NO;
@@ -275,7 +275,7 @@ static void LCSetButtonTitleIfChanged(UIButton *button,
         [_primaryButton addTarget:self action:@selector(handlePrimary) forControlEvents:UIControlEventTouchUpInside];
         _secondaryButton = [LCUpdaterExpandedHitButton buttonWithType:UIButtonTypeSystem];
         _secondaryButton.titleLabel.font = LCScaledFont(14, UIFontWeightRegular);
-        [_secondaryButton setTitleColor:[UIColor systemRedColor] forState:UIControlStateNormal];
+        [_secondaryButton setTitleColor:LCUpdaterDangerColor() forState:UIControlStateNormal];
         _secondaryButton.translatesAutoresizingMaskIntoConstraints = NO;
         [_secondaryButton addTarget:self action:@selector(handleSecondary) forControlEvents:UIControlEventTouchUpInside];
         [_primaryButton.heightAnchor constraintGreaterThanOrEqualToConstant:32].active = YES;
@@ -1963,6 +1963,7 @@ static NSString *LCDownloadsDisplaySignature(
                     isKindOfClass:[UISwitch class]]
                     ? (UISwitch *)cell.accessoryView
                     : [[UISwitch alloc] init];
+            LCUpdaterStyleSwitch(toggle);
             toggle.on = LCUpdaterMultiThreadDownloadEnabled();
             toggle.accessibilityLabel =
                 LCLocalized(@"Multi-Thread Download");
@@ -2174,10 +2175,10 @@ static NSString *LCDownloadsDisplaySignature(
         cell.backgroundColor = LCUpdaterPaperColor();
     }
     LCUpdaterStyleSettingsCell(cell);
-    LCUpdaterSetCellIconTile(cell, @"trash", [UIColor systemRedColor]);
+    LCUpdaterSetCellIconTile(cell, @"trash", LCUpdaterDangerColor());
     cell.textLabel.text = LCLocalized(@"Clear All Downloads");
     cell.textLabel.textColor = _clearingAll
-        ? [UIColor tertiaryLabelColor] : [UIColor systemRedColor];
+        ? LCUpdaterSecondaryTextColor() : LCUpdaterDangerColor();
     cell.selectionStyle = _clearingAll
         ? UITableViewCellSelectionStyleNone
         : UITableViewCellSelectionStyleDefault;

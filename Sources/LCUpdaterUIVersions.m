@@ -70,7 +70,7 @@ static BOOL LCDescriptionExceedsCollapsedLines(
         self.backgroundColor = LCUpdaterPaperColor();
         _versionLabel = [[UILabel alloc] init];
         _versionLabel.font = LCScaledFont(16, UIFontWeightSemibold);
-        _versionLabel.textColor = [UIColor labelColor];
+        _versionLabel.textColor = LCUpdaterInkColor();
         _versionLabel.adjustsFontForContentSizeCategory = YES;
         _versionLabel.lineBreakMode = NSLineBreakByTruncatingTail;
         _versionLabel.translatesAutoresizingMaskIntoConstraints = NO;
@@ -84,9 +84,9 @@ static BOOL LCDescriptionExceedsCollapsedLines(
         _betaBadgeLabel = [[UILabel alloc] init];
         _betaBadgeLabel.text = @"Beta";
         _betaBadgeLabel.font = LCScaledFont(11, UIFontWeightSemibold);
-        _betaBadgeLabel.textColor = [UIColor systemOrangeColor];
+        _betaBadgeLabel.textColor = LCUpdaterTileOrangeColor();
         _betaBadgeLabel.backgroundColor =
-            [[UIColor systemOrangeColor] colorWithAlphaComponent:0.14];
+            [LCUpdaterTileOrangeColor() colorWithAlphaComponent:0.14];
         _betaBadgeLabel.textAlignment = NSTextAlignmentCenter;
         _betaBadgeLabel.layer.cornerRadius = 8;
         _betaBadgeLabel.layer.cornerCurve = kCACornerCurveContinuous;
@@ -105,13 +105,13 @@ static BOOL LCDescriptionExceedsCollapsedLines(
         [_betaBadgeLabel.heightAnchor constraintGreaterThanOrEqualToConstant:16].active = YES;
         _metaLabel = [[UILabel alloc] init];
         _metaLabel.font = LCScaledFont(12, UIFontWeightRegular);
-        _metaLabel.textColor = [UIColor secondaryLabelColor];
+        _metaLabel.textColor = LCUpdaterSecondaryTextColor();
         _metaLabel.numberOfLines = 2;
         _metaLabel.adjustsFontForContentSizeCategory = YES;
         _metaLabel.translatesAutoresizingMaskIntoConstraints = NO;
         _notesLabel = [[UILabel alloc] init];
         _notesLabel.font = LCScaledFont(13, UIFontWeightRegular);
-        _notesLabel.textColor = [UIColor secondaryLabelColor];
+        _notesLabel.textColor = LCUpdaterSecondaryTextColor();
         _notesLabel.numberOfLines = 3;
         _notesLabel.adjustsFontForContentSizeCategory = YES;
         _notesLabel.translatesAutoresizingMaskIntoConstraints = NO;
@@ -4025,7 +4025,7 @@ typedef struct {
             : (app.sourceName.length ? app.sourceName : LCLocalized(@"Source")));
         cell.detailTextLabel.font = LCScaledFont(13, UIFontWeightRegular);
         cell.detailTextLabel.adjustsFontForContentSizeCategory = YES;
-        cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+        cell.detailTextLabel.textColor = LCUpdaterSecondaryTextColor();
         LCSourceVersion *latest = app.latestVersion ?: app.versions.firstObject;
         NSString *detail = latest
             ? LCLocalizedFormat(@"Latest %@", latest.displayVersion ?: @"?")
@@ -4148,7 +4148,7 @@ typedef struct {
         cell.textLabel.lineBreakMode =
             NSLineBreakByTruncatingTail;
         cell.textLabel.font = LCScaledFont(14, UIFontWeightRegular);
-        cell.textLabel.textColor = [UIColor labelColor];
+        cell.textLabel.textColor = LCUpdaterInkColor();
         cell.textLabel.adjustsFontForContentSizeCategory = YES;
         NSString *displayDescription = _descriptionTranslator.displayDescription;
         NSAttributedString *notes =

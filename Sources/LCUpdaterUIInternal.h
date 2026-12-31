@@ -73,7 +73,48 @@ typedef NS_ENUM(NSInteger, LCPillStyle) {
 UIColor *LCUpdaterPaperColor(void);
 UIColor *LCUpdaterSurfaceColor(void);
 UIColor *LCUpdaterInkColor(void);
-UIColor *LCUpdaterAccentColor(void);
+/// Color tokens (SPEC-v3 2026-12-31, Hui: same element,
+/// same color). One definition in LCUpdaterUI.m, every
+/// page references these; no page-level hard-coded colors.
+/// Light / dark pairs per SPEC dark-token table.
+UIColor *LCUpdaterAccentColor(void);       // #5E5CE6 / #B8ADFF text+icon
+UIColor *LCUpdaterAccentSolidColor(void);  // #5E5CE6 both (on white/hero)
+UIColor *LCUpdaterAccentFillColor(void);   // #E9E5FF / #3A3454 selected+primary fill
+UIColor *LCUpdaterNeutralFillColor(void);  // #EFEDE8 / #2C2C2E search/chip/secondary fill
+UIColor *LCUpdaterSecondaryTextColor(void);// #8A8A94 / #98989F
+UIColor *LCUpdaterSuccessTextColor(void);  // #1D9E57 / #30D158
+UIColor *LCUpdaterSuccessFillColor(void);  // #E5F6EC / #123524
+UIColor *LCUpdaterDangerColor(void);       // #FF453A both, badge red too
+UIColor *LCUpdaterWarningBadgeFillColor(void); // #FFF1DE / #3A2A12
+UIColor *LCUpdaterWarningBadgeTextColor(void); // #C93400 / #FFB340
+UIColor *LCUpdaterSwitchOnColor(void);     // #30D158
+UIColor *LCUpdaterSwitchOffColor(void);    // #DDD9D2 / #39393D
+/// Function icon-tile colors (same function, same color;
+/// app brand icons excluded). Tile purple is the only
+/// #7C5CFF use besides the hero gradient.
+UIColor *LCUpdaterTilePurpleColor(void);   // download/update/check/add
+UIColor *LCUpdaterTileOrangeColor(void);   // key/password/ignore
+UIColor *LCUpdaterTileBlueColor(void);     // cloud/link/copy/file
+UIColor *LCUpdaterTileYellowColor(void);   // follow
+UIColor *LCUpdaterTilePinkColor(void);
+UIColor *LCUpdaterTileCyanColor(void);
+UIColor *LCUpdaterHeroGradientEndColor(void); // #BF5AF2
+void LCUpdaterStyleSwitch(UISwitch *toggle);
+/// Density tiers (SPEC-v3 2026-12-31): large =
+/// Updates/Discover/Tweaks, small = Settings + secondary.
+extern const CGFloat kLCDensityLargeIcon;    // 44
+extern const CGFloat kLCDensityLargeName;    // 16
+extern const CGFloat kLCDensityLargeRound;   // 36
+extern const CGFloat kLCDensityLargeTitle;   // 28
+extern const CGFloat kLCDensityLargeRow;     // 60
+extern const CGFloat kLCDensitySmallIcon;    // 28
+extern const CGFloat kLCDensitySmallName;    // 14
+extern const CGFloat kLCDensitySmallSub;     // 12
+extern const CGFloat kLCDensitySmallRound;   // 32
+extern const CGFloat kLCDensitySmallTitle;   // 24
+extern const CGFloat kLCDensitySmallRow;     // 40
+extern const CGFloat kLCDensitySmallSearch;  // 36
+extern const CGFloat kLCPageMargin;          // 16 left/right line
 /// v3 unified section header: 15/700 ink at page margin,
 /// group gap handled by delegate height (36 titled).
 UIView * _Nullable LCUpdaterSectionHeaderView(NSString * _Nullable title);

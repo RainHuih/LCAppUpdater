@@ -889,7 +889,7 @@ static NSUInteger LCUpdaterBrowseKeysHash(
 
     _errorLabel = [[UILabel alloc] init];
     _errorLabel.font = LCScaledFont(12, UIFontWeightRegular);
-    _errorLabel.textColor = [UIColor systemOrangeColor];
+    _errorLabel.textColor = LCUpdaterTileOrangeColor();
     _errorLabel.numberOfLines = 0;
     _errorLabel.lineBreakMode = NSLineBreakByWordWrapping;
     _errorLabel.adjustsFontForContentSizeCategory = YES;
@@ -1479,7 +1479,7 @@ static NSUInteger LCUpdaterBrowseKeysHash(
         [UIAction actionWithTitle:
                       LCLocalized(@"Download IPA from URL")
                             image:[UIImage systemImageNamed:
-                                       @"arrow.down.circle"]
+                                       @"arrow.down"]
                        identifier:nil
                           handler:^(__unused UIAction *action) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
@@ -2681,7 +2681,7 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
         : [UIColor clearColor];
     config.background.cornerRadius = 12;
     config.baseForegroundColor = filtering
-        ? LCUpdaterAccentColor() : [UIColor labelColor];
+        ? LCUpdaterAccentColor() : LCUpdaterInkColor();
     config.image = [UIImage systemImageNamed:
         @"line.3.horizontal.decrease"
         withConfiguration:[UIImageSymbolConfiguration
@@ -3967,7 +3967,7 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     [cell configureName:app.name
                    meta:vm.gridMeta
               metaColor:vm.gridMetaColorKind == 1
-                  ? [UIColor systemOrangeColor]
+                  ? LCUpdaterTileOrangeColor()
                   : (vm.gridMetaColorKind == 2
                       ? LCUpdaterAccentColor() : nil)
             updateBadge:vm.gridUpdate
@@ -4334,13 +4334,13 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
         cell.textLabel.text = _repo.bundleIdentifier.length ? _repo.bundleIdentifier : LCLocalized(@"Not Linked");
         cell.detailTextLabel.text = LCLocalized(@"Tap to unlink");
         cell.accessoryType = UITableViewCellAccessoryNone;
-        cell.textLabel.textColor = _repo.bundleIdentifier.length ? [UIColor labelColor] : [UIColor secondaryLabelColor];
+        cell.textLabel.textColor = _repo.bundleIdentifier.length ? LCUpdaterInkColor() : LCUpdaterSecondaryTextColor();
         return cell;
     }
     LCInstalledApp *app = _installed[indexPath.row];
     cell.textLabel.text = app.displayName;
     cell.detailTextLabel.text = app.secondaryLabel;
-    cell.textLabel.textColor = [UIColor labelColor];
+    cell.textLabel.textColor = LCUpdaterInkColor();
     BOOL selected = _repo.bundleIdentifier.length && [app.bundleIdentifier caseInsensitiveCompare:_repo.bundleIdentifier] == NSOrderedSame;
     cell.accessoryType = selected ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
     return cell;
@@ -4484,7 +4484,7 @@ LCUpdaterDetectSourcesInText(NSString *text) {
     self.navigationItem.rightBarButtonItem = _addItem;
     _addItem.tintColor = LCUpdaterAccentColor();
     self.navigationItem.leftBarButtonItem.tintColor =
-        [UIColor labelColor];
+        LCUpdaterInkColor();
 
 
     _segmented = [[UISegmentedControl alloc] initWithItems:@[
@@ -4509,7 +4509,7 @@ LCUpdaterDetectSourcesInText(NSString *text) {
     _placeholder = [[UILabel alloc] init];
     _placeholder.text = LCLocalized(@"One source per line: https://example.com/apps.json or owner/repo");
     _placeholder.font = _textView.font;
-    _placeholder.textColor = [UIColor placeholderTextColor];
+    _placeholder.textColor = LCUpdaterSecondaryTextColor();
     _placeholder.numberOfLines = 0;
     _placeholder.translatesAutoresizingMaskIntoConstraints = NO;
     [_textView addSubview:_placeholder];
@@ -4522,7 +4522,7 @@ LCUpdaterDetectSourcesInText(NSString *text) {
     _previewView = [[UITextView alloc] init];
     LCUpdaterHideScrollEdgeEffects(_previewView);
     _previewView.font = LCScaledFont(13, UIFontWeightRegular);
-    _previewView.textColor = [UIColor secondaryLabelColor];
+    _previewView.textColor = LCUpdaterSecondaryTextColor();
     _previewView.adjustsFontForContentSizeCategory = YES;
     _previewView.editable = NO;
     _previewView.backgroundColor = [UIColor clearColor];
@@ -4530,7 +4530,7 @@ LCUpdaterDetectSourcesInText(NSString *text) {
     _previewView.textContainer.lineFragmentPadding = 0;
     _errorLabel = [[UILabel alloc] init];
     _errorLabel.font = LCScaledFont(13, UIFontWeightRegular);
-    _errorLabel.textColor = [UIColor systemRedColor];
+    _errorLabel.textColor = LCUpdaterDangerColor();
     _errorLabel.numberOfLines = 0;
     _errorLabel.adjustsFontForContentSizeCategory = YES;
     _errorLabel.hidden = YES;

@@ -91,6 +91,7 @@ static UISwitch *LCSettingsSwitchInCell(UITableViewCell *cell,
         ?: ([cell.accessoryView isKindOfClass:[UISwitch class]]
                 ? (UISwitch *)cell.accessoryView
                 : [[UISwitch alloc] init]);
+    LCUpdaterStyleSwitch(toggle);
     [toggle removeTarget:nil action:NULL
         forControlEvents:UIControlEventValueChanged];
     [toggle addTarget:target action:action
@@ -515,7 +516,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
             break;
         case 1:
             LCUpdaterSetCellIconTile(cell, @"gauge",
-                                     [UIColor systemOrangeColor]);
+                                     LCUpdaterTileOrangeColor());
             cell.textLabel.text = LCLocalized(@"Rate Limit");
             cell.detailTextLabel.text =
                 LCLocalized(@"Without a token, the GitHub API is "
@@ -523,7 +524,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
             break;
         case 2:
             LCUpdaterSetCellIconTile(cell, @"lock.shield",
-                                     [UIColor systemPurpleColor]);
+                                     LCUpdaterTilePurpleColor());
             cell.textLabel.text = LCLocalized(@"Private Repos");
             cell.detailTextLabel.text =
                 LCLocalized(@"Private repos return 404 without a "
@@ -533,7 +534,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
             break;
         case 3:
             LCUpdaterSetCellIconTile(cell, @"key.fill",
-                                     [UIColor systemGreenColor]);
+                                     LCUpdaterSuccessTextColor());
             cell.textLabel.text = LCLocalized(@"Stored in Keychain");
             cell.detailTextLabel.text =
                 LCLocalized(@"The token is stored in the Keychain.");
@@ -541,7 +542,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         default:
             LCUpdaterSetCellIconTile(cell,
                                      @"exclamationmark.triangle",
-                                     [UIColor systemRedColor]);
+                                     LCUpdaterDangerColor());
             cell.textLabel.text = LCLocalized(@"Plaintext Fallback");
             cell.detailTextLabel.text =
                 LCLocalized(@"If the Keychain is unavailable, saving "
@@ -767,7 +768,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         [cell.accessoryView isKindOfClass:[UISwitch class]]
             ? (UISwitch *)cell.accessoryView : nil;
     cell.accessoryView = nil;
-    cell.textLabel.textColor = [UIColor labelColor];
+    cell.textLabel.textColor = LCUpdaterInkColor();
     cell.selectionStyle = UITableViewCellSelectionStyleDefault;
     if (indexPath.section == 0 && indexPath.row == 0) {
         // Master switch, default off: while off there is no
@@ -785,9 +786,9 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
             LCLocalized(@"Enable Translation"));
     } else if (indexPath.section == 1) {
         LCUpdaterSetCellIconTile(cell, @"trash",
-                                 [UIColor systemRedColor]);
+                                 LCUpdaterDangerColor());
         cell.textLabel.text = LCLocalized(@"Clear Translation Cache");
-        cell.textLabel.textColor = [UIColor systemRedColor];
+        cell.textLabel.textColor = LCUpdaterDangerColor();
         cell.detailTextLabel.text = nil;
         cell.accessoryType = UITableViewCellAccessoryNone;
     } else if (indexPath.row == 1) {
@@ -798,7 +799,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
             [self providerDisplayName:LCUpdaterTranslationProvider()];
     } else if (indexPath.row == 2) {
         LCUpdaterSetCellIconTile(cell, @"key.fill",
-                                 [UIColor systemOrangeColor]);
+                                 LCUpdaterTileOrangeColor());
         cell.textLabel.text = @"API Key";
         // A stored-but-unusable key (bound to another origin,
         // or plaintext) must be visible, not "Not configured":
@@ -810,7 +811,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         // non-warning state (style reset alone is an
         // implicit dependency).
         cell.detailTextLabel.textColor =
-            [UIColor secondaryLabelColor];
+            LCUpdaterSecondaryTextColor();
         if (!_cachedAPIKeyStoredState) {
             // Placeholder until the off-main probe lands;
             // it reloads this row on arrival.
@@ -824,19 +825,19 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
                 cell.detailTextLabel.text =
                     LCLocalized(@"Saved (not in Keychain)");
                 cell.detailTextLabel.textColor =
-                    [UIColor systemOrangeColor];
+                    LCUpdaterTileOrangeColor();
                 break;
             case LCUpdaterTranslationStoredKeyStateOtherOrigin:
                 cell.detailTextLabel.text = LCLocalized(
                     @"Saved for a different API address");
                 cell.detailTextLabel.textColor =
-                    [UIColor systemOrangeColor];
+                    LCUpdaterTileOrangeColor();
                 break;
             case LCUpdaterTranslationStoredKeyStateOtherOriginPlaintext:
                 cell.detailTextLabel.text = LCLocalized(
                     @"Saved for a different API address (not in Keychain)");
                 cell.detailTextLabel.textColor =
-                    [UIColor systemOrangeColor];
+                    LCUpdaterTileOrangeColor();
                 break;
             case LCUpdaterTranslationStoredKeyStateNone:
                 cell.detailTextLabel.text =
@@ -851,7 +852,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
             ?: LCLocalized(@"Not configured");
     } else {
         LCUpdaterSetCellIconTile(cell, @"cpu",
-                                 [UIColor systemPurpleColor]);
+                                 LCUpdaterTilePurpleColor());
         cell.textLabel.text = LCLocalized(@"Model");
         cell.detailTextLabel.text = _fetchingModels
             ? LCLocalized(@"Loading Models…")
@@ -863,9 +864,9 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     }
     if (indexPath.section == 0 && indexPath.row > 0 &&
         !LCUpdaterTranslationEnabled()) {
-        cell.textLabel.textColor = [UIColor secondaryLabelColor];
+        cell.textLabel.textColor = LCUpdaterSecondaryTextColor();
         cell.detailTextLabel.textColor =
-            [UIColor tertiaryLabelColor];
+            LCUpdaterSecondaryTextColor();
         cell.accessoryType = UITableViewCellAccessoryNone;
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
     }
@@ -2259,7 +2260,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         [self styleSettingsCell:cell];
         [self setSettingsRowIcon:cell
                           symbol:followed ? @"star.fill" : @"person"
-                            tint:followed ? [UIColor systemYellowColor]
+                            tint:followed ? LCUpdaterTileYellowColor()
                                           : LCUpdaterAccentColor()];
         if (followed) {
             cell.textLabel.text = LCLocalized(@"Followed & Ignored");
@@ -2359,7 +2360,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
                 cell.backgroundColor = LCUpdaterPaperColor();
             }
             [self styleSettingsCell:cell];
-            [self setSettingsRowIcon:cell symbol:@"testtube.2" tint:[UIColor systemOrangeColor]];
+            [self setSettingsRowIcon:cell symbol:@"testtube.2" tint:LCUpdaterTileOrangeColor()];
             cell.textLabel.text = LCLocalized(@"Beta");
             LCSettingsSwitchInCell(cell, nil, self,
                 @selector(betaChannelToggled:), LCUpdaterBetaChannelEnabled(),
@@ -2374,7 +2375,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
                 cell.backgroundColor = LCUpdaterPaperColor();
             }
             [self styleSettingsCell:cell];
-            [self setSettingsRowIcon:cell symbol:@"hammer.fill" tint:[UIColor systemPurpleColor]];
+            [self setSettingsRowIcon:cell symbol:@"hammer.fill" tint:LCUpdaterTilePurpleColor()];
             cell.textLabel.text = LCLocalized(@"Dev");
             LCSettingsSwitchInCell(cell, nil, self,
                 @selector(devChannelToggled:), LCUpdaterDevChannelEnabled(),
@@ -2441,7 +2442,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
                     ? _cachedGitHubTokenSummary : nil;
             cell.detailTextLabel.textColor =
                 _cachedGitHubTokenFallback
-                ? [UIColor systemOrangeColor] : [UIColor secondaryLabelColor];
+                ? LCUpdaterTileOrangeColor() : LCUpdaterSecondaryTextColor();
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
             return cell;
         }
@@ -2498,9 +2499,9 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
                 cell.backgroundColor = LCUpdaterPaperColor();
             }
             [self styleSettingsCell:cell];
-            [self setSettingsRowIcon:cell symbol:@"trash" tint:[UIColor systemRedColor]];
+            [self setSettingsRowIcon:cell symbol:@"trash" tint:LCUpdaterDangerColor()];
             cell.textLabel.text = LCLocalized(@"Clear");
-            cell.textLabel.textColor = [UIColor systemRedColor];
+            cell.textLabel.textColor = LCUpdaterDangerColor();
             cell.textLabel.textAlignment = NSTextAlignmentNatural;
             return cell;
         }
@@ -2529,7 +2530,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
                 cell.backgroundColor = LCUpdaterPaperColor();
             }
             [self styleSettingsCell:cell];
-            [self setSettingsRowIcon:cell symbol:@"arrow.down.circle" tint:LCUpdaterAccentColor()];
+            [self setSettingsRowIcon:cell symbol:@"arrow.down" tint:LCUpdaterAccentColor()];
             cell.textLabel.text = LCLocalized(@"Download Manager");
             cell.detailTextLabel.text = LCUpdaterDownloadsCompactSummary();
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
@@ -2577,7 +2578,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
             cell.backgroundColor = LCUpdaterPaperColor();
         }
         [self styleSettingsCell:cell];
-        [self setSettingsRowIcon:cell symbol:@"arrow.down.circle.fill" tint:LCUpdaterAccentColor()];
+        [self setSettingsRowIcon:cell symbol:@"arrow.down" tint:LCUpdaterAccentColor()];
         cell.textLabel.text = LCLocalized(@"Entry Mode");
         NSString *entryLabel =
             LCUpdaterEntryModeLabel(LCUpdaterEntryModeGet());
@@ -2585,12 +2586,12 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
             entryLabel = [NSString stringWithFormat:@"%@ (%@)",
                 entryLabel, LCLocalized(@"Fallback")];
             cell.detailTextLabel.textColor =
-                [UIColor systemOrangeColor];
+                LCUpdaterTileOrangeColor();
         } else {
             // Explicit reset: reused cell must not keep
             // the fallback orange after it clears.
             cell.detailTextLabel.textColor =
-                [UIColor secondaryLabelColor];
+                LCUpdaterSecondaryTextColor();
         }
         cell.detailTextLabel.text = entryLabel;
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
@@ -2656,7 +2657,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         [self styleSettingsCell:cell];
         LCUpdaterGistSync *sync = [LCUpdaterGistSync sharedSync];
         BOOL syncFailed = sync.enabled && sync.lastErrorText.length > 0;
-        [self setSettingsRowIcon:cell symbol:@"icloud" tint:syncFailed ? [UIColor systemRedColor] : LCUpdaterAccentColor()];
+        [self setSettingsRowIcon:cell symbol:@"icloud" tint:syncFailed ? LCUpdaterDangerColor() : LCUpdaterAccentColor()];
         // Main entry named for its subpage scope
         // (Cloud Sync + Back Up + Restore).
         cell.textLabel.text = LCLocalized(
@@ -2669,8 +2670,8 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         // Explicit both ways: reused cell must not keep
         // the failure red after sync recovers.
         cell.detailTextLabel.textColor = syncFailed
-            ? [UIColor systemRedColor]
-            : [UIColor secondaryLabelColor];
+            ? LCUpdaterDangerColor()
+            : LCUpdaterSecondaryTextColor();
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         return cell;
     }
@@ -2699,7 +2700,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
             cell.backgroundColor = LCUpdaterPaperColor();
         }
         [self styleSettingsCell:cell];
-        [self setSettingsRowIcon:cell symbol:@"bell.badge" tint:[UIColor systemOrangeColor]];
+        [self setSettingsRowIcon:cell symbol:@"bell.badge" tint:LCUpdaterTileOrangeColor()];
         cell.textLabel.text = LCLocalized(@"Update Alerts");
         BOOL notifyEnabled = LCUpdaterNotifyUpdatesEnabled();
         BOOL notifyUnauthorized = notifyEnabled &&
@@ -2726,7 +2727,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
             cell.backgroundColor = LCUpdaterPaperColor();
         }
         [self styleSettingsCell:cell];
-        [self setSettingsRowIcon:cell symbol:@"star.fill" tint:[UIColor systemYellowColor]];
+        [self setSettingsRowIcon:cell symbol:@"star.fill" tint:LCUpdaterTileYellowColor()];
         cell.textLabel.text = LCLocalized(@"Followed Apps");
         [self refreshCountsIfStale];
         cell.detailTextLabel.text = _cachedCountsKnown
@@ -2744,7 +2745,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
             cell.backgroundColor = LCUpdaterPaperColor();
         }
         [self styleSettingsCell:cell];
-        [self setSettingsRowIcon:cell symbol:@"bell.slash" tint:[UIColor systemOrangeColor]];
+        [self setSettingsRowIcon:cell symbol:@"bell.slash" tint:LCUpdaterTileOrangeColor()];
         cell.textLabel.text = LCLocalized(@"Ignored Apps");
         [self refreshCountsIfStale];
         cell.detailTextLabel.text = _cachedCountsKnown
@@ -2807,7 +2808,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
                 : (isStorage ? @"Storage"
                              : @"Export Diagnostics")));
         cell.textLabel.textColor = entryRow
-            ? [UIColor labelColor] : LCUpdaterAccentColor();
+            ? LCUpdaterInkColor() : LCUpdaterAccentColor();
         cell.accessoryType = (isLog || isStorage)
             ? UITableViewCellAccessoryDisclosureIndicator
             : UITableViewCellAccessoryNone;

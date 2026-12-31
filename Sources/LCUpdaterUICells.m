@@ -34,28 +34,28 @@
         _iconView.layer.cornerRadius = 12; // 44pt icon, v3
         _titleLabel = [[UILabel alloc] init];
         _titleLabel.font = LCScaledFont(16, UIFontWeightSemibold);
-        _titleLabel.textColor = [UIColor labelColor];
+        _titleLabel.textColor = LCUpdaterInkColor();
         _titleLabel.numberOfLines = 1;
         _titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
         _titleLabel.adjustsFontForContentSizeCategory = NO;
         _titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
         _versionLabel = [[UILabel alloc] init];
         _versionLabel.font = LCScaledFont(12, UIFontWeightRegular);
-        _versionLabel.textColor = [UIColor secondaryLabelColor];
+        _versionLabel.textColor = LCUpdaterSecondaryTextColor();
         _versionLabel.numberOfLines = 1;
         _versionLabel.lineBreakMode = NSLineBreakByTruncatingTail;
         _versionLabel.adjustsFontForContentSizeCategory = NO;
         _versionLabel.translatesAutoresizingMaskIntoConstraints = NO;
         _subtitleLabel = [[UILabel alloc] init];
         _subtitleLabel.font = LCScaledFont(12, UIFontWeightRegular);
-        _subtitleLabel.textColor = [UIColor secondaryLabelColor];
+        _subtitleLabel.textColor = LCUpdaterSecondaryTextColor();
         _subtitleLabel.numberOfLines = 1;
         _subtitleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
         _subtitleLabel.adjustsFontForContentSizeCategory = NO;
         _subtitleLabel.translatesAutoresizingMaskIntoConstraints = NO;
         _sourceLabel = [[UILabel alloc] init];
         _sourceLabel.font = LCScaledFont(12, UIFontWeightRegular);
-        _sourceLabel.textColor = [UIColor secondaryLabelColor];
+        _sourceLabel.textColor = LCUpdaterSecondaryTextColor();
         _sourceLabel.numberOfLines = 1;
         _sourceLabel.lineBreakMode = NSLineBreakByTruncatingTail;
         _sourceLabel.adjustsFontForContentSizeCategory = NO;
@@ -67,7 +67,7 @@
         _actionButton.accessibilityHint = LCLocalized(@"Downloads first, then confirms before handing off to LiveContainer");
         _metaLabel = [[UILabel alloc] init];
         _metaLabel.font = LCScaledFont(12, UIFontWeightRegular);
-        _metaLabel.textColor = [UIColor secondaryLabelColor];
+        _metaLabel.textColor = LCUpdaterSecondaryTextColor();
         _metaLabel.numberOfLines = 1;
         _metaLabel.lineBreakMode = NSLineBreakByTruncatingTail;
         _metaLabel.adjustsFontForContentSizeCategory = NO;
@@ -76,9 +76,9 @@
         _betaBadgeLabel = [[UILabel alloc] init];
         _betaBadgeLabel.text = @"Beta";
         _betaBadgeLabel.font = LCScaledFont(11, UIFontWeightSemibold);
-        _betaBadgeLabel.textColor = [UIColor systemOrangeColor];
+        _betaBadgeLabel.textColor = LCUpdaterTileOrangeColor();
         _betaBadgeLabel.backgroundColor =
-            [[UIColor systemOrangeColor] colorWithAlphaComponent:0.14];
+            [LCUpdaterTileOrangeColor() colorWithAlphaComponent:0.14];
         _betaBadgeLabel.textAlignment = NSTextAlignmentCenter;
         _betaBadgeLabel.layer.cornerRadius = 8;
         _betaBadgeLabel.layer.cornerCurve = kCACornerCurveContinuous;
@@ -258,7 +258,7 @@ static NSAttributedString *LCUpdaterAppCellMetaAttributedImpl(
                                         weight:UIFontWeightRegular]
                     : LCScaledFont(12, UIFontWeightRegular),
                 NSForegroundColorAttributeName:
-                    [UIColor secondaryLabelColor]
+                    LCUpdaterSecondaryTextColor()
             };
         }
         NSString *joined = meta.length
@@ -501,10 +501,10 @@ static UIColor *LCSourceLetterTileColor(NSString *name) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         palette = @[
-            LCUpdaterAccentColor(), [UIColor systemIndigoColor],
-            [UIColor systemPurpleColor], [UIColor systemPinkColor],
-            [UIColor systemRedColor], [UIColor systemOrangeColor],
-            [UIColor systemGreenColor], [UIColor systemTealColor],
+            LCUpdaterAccentColor(), LCUpdaterAccentColor(),
+            LCUpdaterTilePurpleColor(), LCUpdaterTilePinkColor(),
+            LCUpdaterDangerColor(), LCUpdaterTileOrangeColor(),
+            LCUpdaterSuccessTextColor(), LCUpdaterTileCyanColor(),
         ];
     });
     NSUInteger hash = 5381;
@@ -544,7 +544,7 @@ static UIColor *LCSourceLetterTileColor(NSString *name) {
             LCUpdaterSurfaceColor().CGColor;
         _titleLabel = [[UILabel alloc] init];
         _titleLabel.font = LCScaledFont(16, UIFontWeightSemibold);
-        _titleLabel.textColor = [UIColor labelColor];
+        _titleLabel.textColor = LCUpdaterInkColor();
         _titleLabel.numberOfLines = 1;
         _titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
         _titleLabel.adjustsFontForContentSizeCategory = YES;
@@ -555,7 +555,7 @@ static UIColor *LCSourceLetterTileColor(NSString *name) {
         _badgeLabel.hidden = YES;
         _detailLabel = [[UILabel alloc] init];
         _detailLabel.font = LCScaledFont(12, UIFontWeightRegular);
-        _detailLabel.textColor = [UIColor secondaryLabelColor];
+        _detailLabel.textColor = LCUpdaterSecondaryTextColor();
         _detailLabel.numberOfLines = 1;
         _detailLabel.lineBreakMode = NSLineBreakByTruncatingTail;
         _detailLabel.adjustsFontForContentSizeCategory = YES;
@@ -674,11 +674,11 @@ static UIColor *LCSourceLetterTileColor(NSString *name) {
     (void)github; // badge removed; section header carries the type
 }
 - (void)setHealth:(LCUpdaterSourceHealth)health {
-    UIColor *color = [UIColor systemGreenColor];
+    UIColor *color = LCUpdaterSuccessTextColor();
     if (health == LCUpdaterSourceHealthCached) {
-        color = [UIColor systemOrangeColor];
+        color = LCUpdaterTileOrangeColor();
     } else if (health == LCUpdaterSourceHealthFailed) {
-        color = [UIColor systemRedColor];
+        color = LCUpdaterDangerColor();
     }
     if (![self.statusDot.backgroundColor isEqual:color]) {
         self.statusDot.backgroundColor = color;
@@ -713,7 +713,7 @@ static UIColor *LCSourceLetterTileColor(NSString *name) {
         UILabel *header = [[UILabel alloc] init];
         header.text = LCLocalized(@"Recommended Sources");
         header.font = LCScaledFont(14, UIFontWeightSemibold);
-        header.textColor = [UIColor labelColor];
+        header.textColor = LCUpdaterInkColor();
         header.adjustsFontForContentSizeCategory = YES;
         header.accessibilityTraits = UIAccessibilityTraitHeader;
         [header setContentCompressionResistancePriority:UILayoutPriorityDefaultLow
@@ -733,7 +733,7 @@ static UIColor *LCSourceLetterTileColor(NSString *name) {
         // counting only the successes.
         _errorLabel = [[UILabel alloc] init];
         _errorLabel.font = LCScaledFont(12, UIFontWeightRegular);
-        _errorLabel.textColor = [UIColor systemRedColor];
+        _errorLabel.textColor = LCUpdaterDangerColor();
         _errorLabel.numberOfLines = 0;
         _errorLabel.adjustsFontForContentSizeCategory = YES;
         _errorLabel.hidden = YES;
@@ -743,13 +743,13 @@ static UIColor *LCSourceLetterTileColor(NSString *name) {
             UILabel *name = [[UILabel alloc] init];
             name.text = source[LCUpdaterRecommendedSourceNameKey];
             name.font = LCScaledFont(14, UIFontWeightSemibold);
-            name.textColor = [UIColor labelColor];
+            name.textColor = LCUpdaterInkColor();
             name.adjustsFontForContentSizeCategory = YES;
             name.lineBreakMode = NSLineBreakByTruncatingTail;
             UILabel *url = [[UILabel alloc] init];
             url.text = source[LCUpdaterRecommendedSourceURLKey];
             url.font = LCScaledFont(11, UIFontWeightRegular);
-            url.textColor = [UIColor secondaryLabelColor];
+            url.textColor = LCUpdaterSecondaryTextColor();
             url.adjustsFontForContentSizeCategory = YES;
             url.lineBreakMode = NSLineBreakByTruncatingMiddle;
             for (UILabel *label in @[name, url]) {
@@ -776,7 +776,7 @@ static UIColor *LCSourceLetterTileColor(NSString *name) {
             row.spacing = 8;
             row.layoutMargins = UIEdgeInsetsMake(6, 12, 6, 12);
             row.layoutMarginsRelativeArrangement = YES;
-            row.backgroundColor = [UIColor tertiarySystemFillColor];
+            row.backgroundColor = LCUpdaterNeutralFillColor();
             row.layer.cornerRadius = 16;
             row.layer.cornerCurve = kCACornerCurveContinuous;
             row.tag = (NSInteger)i;
@@ -983,13 +983,9 @@ static UIColor *LCSourceLetterTileColor(NSString *name) {
     _card.layer.masksToBounds = YES;
     _gradient = [CAGradientLayer layer];
     _gradient.colors = @[
-        (id)[UIColor colorWithRed:0x5E / 255.0
-                            green:0x5C / 255.0
-                             blue:0xE6 / 255.0 alpha:1].CGColor,
-        (id)LCUpdaterAccentColor().CGColor,
-        (id)[UIColor colorWithRed:0xBF / 255.0
-                            green:0x5A / 255.0
-                             blue:0xF2 / 255.0 alpha:1].CGColor];
+        (id)LCUpdaterAccentSolidColor().CGColor,
+        (id)LCUpdaterTilePurpleColor().CGColor,
+        (id)LCUpdaterHeroGradientEndColor().CGColor];
     _gradient.locations = @[@0, @0.55, @1];
     _gradient.startPoint = CGPointMake(0, 0);
     _gradient.endPoint = CGPointMake(1, 1);
@@ -1023,8 +1019,15 @@ static UIColor *LCSourceLetterTileColor(NSString *name) {
         [UIColor whiteColor];
     updateConfig.background.cornerRadius = 18;
     updateConfig.baseForegroundColor =
-        [UIColor colorWithRed:0x5E / 255.0 green:0x5C / 255.0
-                         blue:0xE6 / 255.0 alpha:1];
+        LCUpdaterAccentSolidColor();
+    // Hero Update/Install: arrow.down + title
+    // (icon unity, Hui 2026-12-31).
+    updateConfig.image = [UIImage
+        systemImageNamed:@"arrow.down"
+        withConfiguration:[UIImageSymbolConfiguration
+            configurationWithPointSize:14
+                                weight:UIImageSymbolWeightBold]];
+    updateConfig.imagePadding = 6;
     updateConfig.contentInsets =
         NSDirectionalEdgeInsetsMake(0, 20, 0, 20);
     updateConfig.titleTextAttributesTransformer =
@@ -1179,18 +1182,18 @@ static UIColor *LCSourceLetterTileColor(NSString *name) {
         self.backgroundColor = LCUpdaterPaperColor();
         _iconView = [[UIImageView alloc] init];
         _iconView.translatesAutoresizingMaskIntoConstraints = NO;
-        _iconView.tintColor = [UIColor tertiaryLabelColor];
+        _iconView.tintColor = LCUpdaterSecondaryTextColor();
         _iconView.contentMode = UIViewContentModeScaleAspectFit;
         _titleLabel = [[UILabel alloc] init];
         _titleLabel.font = LCScaledFont(16, UIFontWeightSemibold);
-        _titleLabel.textColor = [UIColor labelColor];
+        _titleLabel.textColor = LCUpdaterInkColor();
         _titleLabel.textAlignment = NSTextAlignmentCenter;
         _titleLabel.numberOfLines = 0;
         _titleLabel.adjustsFontForContentSizeCategory = YES;
         _titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
         _detailLabel = [[UILabel alloc] init];
         _detailLabel.font = LCScaledFont(12, UIFontWeightRegular);
-        _detailLabel.textColor = [UIColor secondaryLabelColor];
+        _detailLabel.textColor = LCUpdaterSecondaryTextColor();
         _detailLabel.textAlignment = NSTextAlignmentCenter;
         _detailLabel.numberOfLines = 0;
         _detailLabel.adjustsFontForContentSizeCategory = YES;
@@ -1250,7 +1253,7 @@ static UIColor *LCSourceLetterTileColor(NSString *name) {
 - (void)configureSymbol:(NSString *)symbol title:(NSString *)title detail:(NSString *)detail actionTitle:(NSString *)actionTitle {
     UIImageSymbolConfiguration *config = [UIImageSymbolConfiguration configurationWithPointSize:40 weight:UIImageSymbolWeightRegular];
     self.iconView.image = symbol.length ? [UIImage systemImageNamed:symbol withConfiguration:config] : nil;
-    self.iconView.tintColor = [UIColor tertiaryLabelColor];
+    self.iconView.tintColor = LCUpdaterSecondaryTextColor();
     self.titleLabel.text = title;
     self.detailLabel.text = detail;
     // Empty detail must not hold stack spacing open.
@@ -1421,7 +1424,7 @@ CGFloat LCUpdaterGridCellHeightLocked(CGFloat cellWidth) {
         _updateDot.translatesAutoresizingMaskIntoConstraints = NO;
         _nameLabel = [[UILabel alloc] init];
         _nameLabel.font = LCScaledFont(12, UIFontWeightSemibold);
-        _nameLabel.textColor = [UIColor labelColor];
+        _nameLabel.textColor = LCUpdaterInkColor();
         _nameLabel.textAlignment = NSTextAlignmentCenter;
         _nameLabel.numberOfLines = 1;
         _nameLabel.lineBreakMode = NSLineBreakByTruncatingTail;
@@ -1429,7 +1432,7 @@ CGFloat LCUpdaterGridCellHeightLocked(CGFloat cellWidth) {
         _nameLabel.translatesAutoresizingMaskIntoConstraints = NO;
         _metaLabel = [[UILabel alloc] init];
         _metaLabel.font = LCScaledFont(11, UIFontWeightRegular);
-        _metaLabel.textColor = [UIColor secondaryLabelColor];
+        _metaLabel.textColor = LCUpdaterSecondaryTextColor();
         _metaLabel.textAlignment = NSTextAlignmentCenter;
         _metaLabel.numberOfLines = 1;
         _metaLabel.lineBreakMode = NSLineBreakByTruncatingTail;
@@ -1498,10 +1501,10 @@ CGFloat LCUpdaterGridCellHeightLocked(CGFloat cellWidth) {
                 [[NSMutableAttributedString alloc] initWithString:
                     [NSString stringWithFormat:@"\u25CF %@", meta]];
             [text addAttribute:NSForegroundColorAttributeName
-                         value:[UIColor systemGreenColor]
+                         value:LCUpdaterSuccessTextColor()
                          range:NSMakeRange(0, 1)];
             [text addAttribute:NSForegroundColorAttributeName
-                         value:[UIColor secondaryLabelColor]
+                         value:LCUpdaterSecondaryTextColor()
                          range:NSMakeRange(1, text.length - 1)];
             _badgeMetaAttributed = text;
         }
@@ -1523,7 +1526,7 @@ CGFloat LCUpdaterGridCellHeightLocked(CGFloat cellWidth) {
         // Only resolve the default color when no explicit
         // meta color was supplied.
         UIColor *color = metaColor
-            ?: [UIColor secondaryLabelColor];
+            ?: LCUpdaterSecondaryTextColor();
         if (![_metaLabel.textColor isEqual:color]) {
             _metaLabel.textColor = color;
         }

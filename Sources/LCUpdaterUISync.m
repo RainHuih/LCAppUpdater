@@ -12,7 +12,7 @@
 /// selection state, which callers opt back into per row.
 static void LCSyncStyleCell(UITableViewCell *cell) {
     LCUpdaterStyleSettingsCell(cell);
-    cell.textLabel.textColor = [UIColor labelColor];
+    cell.textLabel.textColor = LCUpdaterInkColor();
     cell.textLabel.textAlignment = NSTextAlignmentNatural;
     cell.accessoryView = nil;
     cell.accessoryType = UITableViewCellAccessoryNone;
@@ -170,14 +170,14 @@ static NSString *LCSyncTokenMessage(void) {
     _titleLabel = [[UILabel alloc] init];
     _titleLabel.font = LCScaledFont(14, UIFontWeightMedium);
     _titleLabel.adjustsFontForContentSizeCategory = YES;
-    _titleLabel.textColor = [UIColor labelColor];
+    _titleLabel.textColor = LCUpdaterInkColor();
     _bar = [[UIProgressView alloc]
         initWithProgressViewStyle:UIProgressViewStyleDefault];
     [_bar.heightAnchor constraintEqualToConstant:6].active = YES;
     _hintLabel = [[UILabel alloc] init];
     _hintLabel.font = LCScaledFont(13, UIFontWeightRegular);
     _hintLabel.adjustsFontForContentSizeCategory = YES;
-    _hintLabel.textColor = [UIColor secondaryLabelColor];
+    _hintLabel.textColor = LCUpdaterSecondaryTextColor();
     _hintLabel.numberOfLines = 0;
     UIStackView *stack = [[UIStackView alloc]
         initWithArrangedSubviews:@[_titleLabel, _bar, _hintLabel]];
@@ -208,9 +208,9 @@ static NSString *LCSyncTokenMessage(void) {
     _bar.progress = password.length
         ? MAX(0.02f, (float)assessment.score / 100.0f) : 0;
     _bar.progressTintColor = assessment.score < 50
-        ? [UIColor systemRedColor]
-        : (assessment.score < 70 ? [UIColor systemOrangeColor]
-                                 : [UIColor systemGreenColor]);
+        ? LCUpdaterDangerColor()
+        : (assessment.score < 70 ? LCUpdaterTileOrangeColor()
+                                 : LCUpdaterSuccessTextColor());
     NSMutableArray<NSString *> *hints = [NSMutableArray array];
     for (NSString *code in assessment.issueCodes) {
         NSString *hint = LCSyncIssueHint(code);
@@ -256,7 +256,7 @@ static UITextField *LCSyncFieldInCell(UITableViewCell *cell) {
         field.clearButtonMode = UITextFieldViewModeWhileEditing;
         field.font = LCScaledFont(16, UIFontWeightRegular);
         field.adjustsFontForContentSizeCategory = YES;
-        field.textColor = [UIColor labelColor];
+        field.textColor = LCUpdaterInkColor();
         [cell.contentView addSubview:field];
         [NSLayoutConstraint activateConstraints:@[
             [field.leadingAnchor
@@ -322,14 +322,14 @@ static void LCSyncConfigureWarningCell(UITableViewCell *cell,
             configurationWithPointSize:17 weight:UIImageSymbolWeightMedium];
         icon.image = [UIImage systemImageNamed:@"exclamationmark.triangle.fill"
                              withConfiguration:config];
-        icon.tintColor = [UIColor systemOrangeColor];
+        icon.tintColor = LCUpdaterTileOrangeColor();
         icon.contentMode = UIViewContentModeCenter;
         label = [[UILabel alloc] init];
         label.tag = 1;
         label.translatesAutoresizingMaskIntoConstraints = NO;
         label.font = LCScaledFont(13, UIFontWeightRegular);
         label.adjustsFontForContentSizeCategory = YES;
-        label.textColor = [UIColor labelColor];
+        label.textColor = LCUpdaterInkColor();
         label.numberOfLines = 0;
         [wrap addSubview:icon];
         [wrap addSubview:label];
@@ -432,12 +432,12 @@ static void LCSyncConfigureActionButton(UIButton *button,
     config.titleLineBreakMode = NSLineBreakByTruncatingTail;
     config.title = title;
     if (active) {
-        config.baseBackgroundColor = LCUpdaterAccentColor();
-        config.baseForegroundColor = [UIColor whiteColor];
+        config.baseBackgroundColor = LCUpdaterAccentFillColor();
+        config.baseForegroundColor = LCUpdaterAccentColor();
     } else {
         config.baseBackgroundColor =
-            [UIColor tertiarySystemFillColor];
-        config.baseForegroundColor = [UIColor secondaryLabelColor];
+            LCUpdaterNeutralFillColor();
+        config.baseForegroundColor = LCUpdaterSecondaryTextColor();
     }
     config.showsActivityIndicator = busy;
     button.configuration = config;
@@ -1154,11 +1154,11 @@ LC_UPDATER_UNTITLED_SECTION_DELEGATE
         if (!LCSyncHasToken() && indexPath.row == 0) {
             UITableViewCell *cell = [self dequeueCell:@"synctoken"
                                                 style:UITableViewCellStyleSubtitle];
-            LCSyncSetIcon(cell, @"key.fill", [UIColor systemOrangeColor]);
+            LCSyncSetIcon(cell, @"key.fill", LCUpdaterTileOrangeColor());
             cell.textLabel.text = LCLocalized(@"GitHub Token");
             cell.detailTextLabel.text = LCSyncTokenMessage();
             cell.detailTextLabel.numberOfLines = 0;
-            cell.detailTextLabel.textColor = [UIColor systemOrangeColor];
+            cell.detailTextLabel.textColor = LCUpdaterTileOrangeColor();
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
             return cell;
         }
@@ -1311,6 +1311,7 @@ LC_UPDATER_UNTITLED_SECTION_DELEGATE
         : (_includeUIPrefsSwitch
                ?: (_includeUIPrefsSwitch =
                        [[UISwitch alloc] init]));
+    LCUpdaterStyleSwitch(toggle);
     toggle.on = isTranslation ? sync.includeTranslation
                               : sync.includeUIPrefs;
     toggle.enabled = !_busy;
@@ -1338,7 +1339,7 @@ LC_UPDATER_UNTITLED_SECTION_DELEGATE
             UITableViewCell *cell = [self dequeueCell:@"syncstatus"
                                                 style:UITableViewCellStyleValue1];
             LCSyncSetIcon(cell, @"icloud.fill",
-                          hasError ? [UIColor systemRedColor]
+                          hasError ? LCUpdaterDangerColor()
                                    : LCUpdaterAccentColor());
             cell.textLabel.text = LCLocalized(@"Status");
             cell.detailTextLabel.text = hasError
@@ -1346,8 +1347,8 @@ LC_UPDATER_UNTITLED_SECTION_DELEGATE
             // Explicit both ways: reused cell must not
             // keep the failure red after sync recovers.
             cell.detailTextLabel.textColor = hasError
-                ? [UIColor systemRedColor]
-                : [UIColor secondaryLabelColor];
+                ? LCUpdaterDangerColor()
+                : LCUpdaterSecondaryTextColor();
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
             return cell;
         }
@@ -1372,12 +1373,12 @@ LC_UPDATER_UNTITLED_SECTION_DELEGATE
             UITableViewCell *cell = [self dequeueCell:@"syncerror"
                                                 style:UITableViewCellStyleSubtitle];
             LCSyncSetIcon(cell, @"exclamationmark.triangle.fill",
-                          [UIColor systemRedColor]);
+                          LCUpdaterDangerColor());
             cell.textLabel.text = LCLocalized(@"Last Failure");
             cell.detailTextLabel.text =
                 LCSyncMessageText(sync.lastErrorText, nil);
             cell.detailTextLabel.numberOfLines = 0;
-            cell.detailTextLabel.textColor = [UIColor systemRedColor];
+            cell.detailTextLabel.textColor = LCUpdaterDangerColor();
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
             return cell;
         }
@@ -1385,11 +1386,11 @@ LC_UPDATER_UNTITLED_SECTION_DELEGATE
         if (!hasToken && indexPath.row == tokenRow) {
             UITableViewCell *cell = [self dequeueCell:@"synctoken"
                                                 style:UITableViewCellStyleSubtitle];
-            LCSyncSetIcon(cell, @"key.fill", [UIColor systemOrangeColor]);
+            LCSyncSetIcon(cell, @"key.fill", LCUpdaterTileOrangeColor());
             cell.textLabel.text = LCLocalized(@"GitHub Token");
             cell.detailTextLabel.text = LCSyncTokenMessage();
             cell.detailTextLabel.numberOfLines = 0;
-            cell.detailTextLabel.textColor = [UIColor systemOrangeColor];
+            cell.detailTextLabel.textColor = LCUpdaterTileOrangeColor();
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
             return cell;
         }
@@ -1402,7 +1403,7 @@ LC_UPDATER_UNTITLED_SECTION_DELEGATE
         LCSyncSetIcon(cell, @"icloud.fill", LCUpdaterAccentColor());
         cell.textLabel.text = LCLocalized(@"Status");
         cell.detailTextLabel.text = LCLocalized(@"On");
-        cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+        cell.detailTextLabel.textColor = LCUpdaterSecondaryTextColor();
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
         return cell;
     }
@@ -1414,7 +1415,7 @@ LC_UPDATER_UNTITLED_SECTION_DELEGATE
         cell.textLabel.text = _busy ? LCLocalized(@"Syncing…")
                                     : LCLocalized(@"Sync Now");
         cell.textLabel.textColor = _busy
-            ? [UIColor tertiaryLabelColor] : LCUpdaterAccentColor();
+            ? LCUpdaterSecondaryTextColor() : LCUpdaterAccentColor();
         cell.selectionStyle = _busy
             ? UITableViewCellSelectionStyleNone
             : UITableViewCellSelectionStyleDefault;
@@ -1459,10 +1460,10 @@ LC_UPDATER_UNTITLED_SECTION_DELEGATE
     }
     UITableViewCell *cell = [self dequeueCell:@"syncdisable"
                                         style:UITableViewCellStyleDefault];
-    LCSyncSetIcon(cell, @"icloud.slash", [UIColor systemRedColor]);
+    LCSyncSetIcon(cell, @"icloud.slash", LCUpdaterDangerColor());
     cell.textLabel.text = LCLocalized(@"Disable Cloud Sync");
-    cell.textLabel.textColor = _busy ? [UIColor tertiaryLabelColor]
-                                     : [UIColor systemRedColor];
+    cell.textLabel.textColor = _busy ? LCUpdaterSecondaryTextColor()
+                                     : LCUpdaterDangerColor();
     cell.selectionStyle = _busy ? UITableViewCellSelectionStyleNone
                                 : UITableViewCellSelectionStyleDefault;
     return cell;

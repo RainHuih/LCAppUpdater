@@ -51,7 +51,7 @@
     field.text = text;
     field.font = LCScaledFont(15, UIFontWeightRegular);
     field.adjustsFontForContentSizeCategory = YES;
-    field.textColor = [UIColor labelColor];
+    field.textColor = LCUpdaterInkColor();
     field.backgroundColor = LCUpdaterSurfaceColor();
     field.layer.cornerRadius = 12;
     field.layer.cornerCurve = kCACornerCurveContinuous;
@@ -109,7 +109,7 @@
     UILabel *title = [[UILabel alloc] init];
     title.translatesAutoresizingMaskIntoConstraints = NO;
     title.font = LCScaledFont(17, UIFontWeightSemibold);
-    title.textColor = [UIColor labelColor];
+    title.textColor = LCUpdaterInkColor();
     title.textAlignment = NSTextAlignmentCenter;
     title.numberOfLines = 2;
     title.adjustsFontForContentSizeCategory = YES;
@@ -118,7 +118,7 @@
     UILabel *appLabel = [[UILabel alloc] init];
     appLabel.translatesAutoresizingMaskIntoConstraints = NO;
     appLabel.font = LCScaledFont(15, UIFontWeightRegular);
-    appLabel.textColor = [UIColor labelColor];
+    appLabel.textColor = LCUpdaterInkColor();
     appLabel.textAlignment = NSTextAlignmentCenter;
     appLabel.numberOfLines = 2;
     appLabel.adjustsFontForContentSizeCategory = YES;
@@ -127,7 +127,7 @@
     UILabel *message = [[UILabel alloc] init];
     message.translatesAutoresizingMaskIntoConstraints = NO;
     message.font = LCScaledFont(13, UIFontWeightRegular);
-    message.textColor = [UIColor secondaryLabelColor];
+    message.textColor = LCUpdaterSecondaryTextColor();
     message.textAlignment = NSTextAlignmentCenter;
     message.numberOfLines = 0;
     message.adjustsFontForContentSizeCategory = YES;
@@ -216,8 +216,8 @@
         [UIButtonConfiguration filledButtonConfiguration];
     unlockConfig.cornerStyle = UIButtonConfigurationCornerStyleFixed;
     unlockConfig.background.cornerRadius = 14;
-    unlockConfig.baseBackgroundColor = LCUpdaterAccentColor();
-    unlockConfig.baseForegroundColor = [UIColor whiteColor];
+    unlockConfig.baseBackgroundColor = LCUpdaterAccentFillColor();
+    unlockConfig.baseForegroundColor = LCUpdaterAccentColor();
     unlockConfig.title = self.showsFields ? LCLocalized(@"Unlock")
                                            : LCLocalized(@"OK");
     _unlockButton.configuration = unlockConfig;

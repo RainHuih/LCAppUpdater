@@ -392,13 +392,7 @@ void LCUpdaterTabCapsuleScrollViewDidScroll(
 /// Hairline for the pre-iOS 26 material fallback only;
 /// Liquid Glass draws its own edge highlight.
 static UIColor *LCUpdaterTabCapsuleBorderColor(void) {
-    return [UIColor colorWithDynamicProvider:
-        ^UIColor *(UITraitCollection *traits) {
-            return traits.userInterfaceStyle ==
-                    UIUserInterfaceStyleDark
-                ? [UIColor colorWithWhite:1 alpha:0.18]
-                : [UIColor colorWithWhite:0 alpha:0.10];
-        }];
+    return LCUpdaterSeparatorColor();
 }
 /// Selected pill over glass / chrome material, matching
 /// the host tab bar: light gray-blue translucent, slightly
@@ -409,15 +403,11 @@ static UIColor *LCUpdaterTabCapsuleSelectedPillColor(void) {
     return [UIColor colorWithDynamicProvider:
         ^UIColor *(UITraitCollection *traits) {
             (void)traits;
-            // v3 correction (Hui): selected pill is ink
-            // with a white icon on the white frosted
-            // capsule; dark mode inverts (white pill,
-            // ink icon) on deep gray glass.
-            return traits.userInterfaceStyle ==
-                    UIUserInterfaceStyleDark
-                ? [UIColor colorWithWhite:1 alpha:0.95]
-                : [UIColor colorWithRed:0.078 green:0.078
-                                   blue:0.102 alpha:1];
+            // Light mode all-light (Hui 2026-12-31):
+            // selected pill accent shallow fill, dark
+            // deep accent fill. No ink/black fill.
+            (void)traits;
+            return LCUpdaterAccentFillColor();
         }];
 }
 /// Segmented-control track removal. backgroundColor clear
@@ -497,7 +487,9 @@ static NSString *LCUpdaterTabCapsuleSymbolName(NSUInteger index,
     static NSArray<NSString *> *names;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        names = @[ @"apps.iphone", @"tray.full",
+        // Updates tab = arrow.down (icon unity,
+        // Hui 2026-12-31); others unchanged this batch.
+        names = @[ @"arrow.down", @"tray.full",
                    @"puzzlepiece", @"gearshape" ];
     });
     if (index >= names.count) {
@@ -540,12 +532,9 @@ static UIImage *LCUpdaterTabCapsuleIconImage(
     // Unselected icons carry full label color: secondary
     // washed out over colorful content under the glass.
     UIColor *tint = selected
-        ? (traits.userInterfaceStyle ==
-                   UIUserInterfaceStyleDark
-               ? [UIColor colorWithRed:0.078 green:0.078
-                                  blue:0.102 alpha:1]
-               : [UIColor whiteColor])
-        : [[UIColor labelColor]
+        ? [LCUpdaterAccentColor()
+              resolvedColorWithTraitCollection:traits]
+        : [LCUpdaterSecondaryTextColor()
               resolvedColorWithTraitCollection:traits];
     return [image imageWithTintColor:tint
                        renderingMode:
@@ -3987,7 +3976,7 @@ static void *LCUpdaterPluginTabsKVOContext =
     container.restorationIdentifier = @"LCUpdaterNativeTab";
     container.tabBarItem = [[UITabBarItem alloc]
         initWithTitle:LCLocalized(@"Update")
-                image:[UIImage systemImageNamed:@"arrow.down.circle.fill"]
+                image:[UIImage systemImageNamed:@"arrow.down"]
                   tag:LCUpdaterNativeTabItemTag];
     __weak typeof(self) weakSelf = self;
     container.onFirstAppear =
@@ -4060,7 +4049,7 @@ static void *LCUpdaterPluginTabsKVOContext =
             [UIFont systemFontOfSize:13
                               weight:UIFontWeightMedium],
         NSForegroundColorAttributeName :
-            [UIColor labelColor],
+            LCUpdaterInkColor(),
     } forState:UIControlStateNormal];
     [switcher setTitleTextAttributes:@{
         NSFontAttributeName :
@@ -4122,16 +4111,8 @@ static void *LCUpdaterPluginTabsKVOContext =
             // knocking the bleed down.
             if ([effect respondsToSelector:
                             @selector(setTintColor:)]) {
-                UIColor *tint = [UIColor
-                    colorWithDynamicProvider:
-                        ^UIColor *(UITraitCollection *traits) {
-                            return traits.userInterfaceStyle ==
-                                    UIUserInterfaceStyleDark
-                                ? [UIColor colorWithWhite:0.16
-                                                    alpha:0.72]
-                                : [UIColor colorWithWhite:1.0
-                                                    alpha:0.72];
-                        }];
+                UIColor *tint = [LCUpdaterSurfaceColor()
+                    colorWithAlphaComponent:0.72];
                 ((void (*)(id, SEL, id))objc_msgSend)(
                     effect, @selector(setTintColor:), tint);
             }
@@ -4152,14 +4133,8 @@ static void *LCUpdaterPluginTabsKVOContext =
     material.translatesAutoresizingMaskIntoConstraints = NO;
     // White frosted base (deep gray in dark) under the
     // blur/glass so the capsule reads white, not clear.
-    material.backgroundColor = [UIColor
-        colorWithDynamicProvider:
-            ^UIColor *(UITraitCollection *traits) {
-                return traits.userInterfaceStyle ==
-                        UIUserInterfaceStyleDark
-                    ? [UIColor colorWithWhite:0.16 alpha:0.55]
-                    : [UIColor colorWithWhite:1.0 alpha:0.55];
-            }];
+    material.backgroundColor = [LCUpdaterSurfaceColor()
+        colorWithAlphaComponent:0.55];
     material.layer.cornerRadius = 24;
     material.layer.cornerCurve = kCACornerCurveContinuous;
     material.clipsToBounds = YES;
@@ -4184,7 +4159,7 @@ static void *LCUpdaterPluginTabsKVOContext =
         [NSMutableArray array];
     for (NSUInteger i = 0; i < titles.count; i++) {
         UILabel *badge = [[UILabel alloc] init];
-        badge.backgroundColor = [UIColor systemRedColor];
+        badge.backgroundColor = LCUpdaterDangerColor();
         badge.textColor = [UIColor whiteColor];
         badge.font = [UIFont systemFontOfSize:10
                                        weight:UIFontWeightBold];
@@ -5652,7 +5627,7 @@ static void *LCUpdaterPluginTabsKVOContext =
     }
     if (!_hostTabBadge) {
         UILabel *badge = [[UILabel alloc] init];
-        badge.backgroundColor = [UIColor systemRedColor];
+        badge.backgroundColor = LCUpdaterDangerColor();
         badge.textColor = [UIColor whiteColor];
         badge.font = [UIFont systemFontOfSize:11
                                        weight:UIFontWeightSemibold];
@@ -6616,8 +6591,8 @@ static void *LCUpdaterPluginTabsKVOContext =
             if ([effect respondsToSelector:@selector(setTintColor:)]) {
                 ((void (*)(id, SEL, id))objc_msgSend)(
                     effect, @selector(setTintColor:),
-                    [LCUpdaterAccentColor()
-                        colorWithAlphaComponent:0.55]);
+                    [LCUpdaterAccentFillColor()
+                        colorWithAlphaComponent:0.72]);
             }
             // Non-interactive, like the capsule: no backdrop
             // re-sample on touch; the button highlight is
@@ -6643,7 +6618,7 @@ static void *LCUpdaterPluginTabsKVOContext =
     }
     if (!glassApplied) {
         dock.backgroundColor =
-            [LCUpdaterAccentColor() colorWithAlphaComponent:0.94];
+            [LCUpdaterAccentFillColor() colorWithAlphaComponent:0.94];
         dock.layer.borderWidth = 1.0 / UIScreen.mainScreen.scale;
         dock.layer.borderColor =
             [[UIColor whiteColor] colorWithAlphaComponent:0.18].CGColor;
@@ -6652,9 +6627,9 @@ static void *LCUpdaterPluginTabsKVOContext =
         [UIImageSymbolConfiguration configurationWithPointSize:17
                                                         weight:UIImageSymbolWeightSemibold];
     UIImageView *icon = [[UIImageView alloc] initWithImage:
-        [UIImage systemImageNamed:@"arrow.down.circle.fill"
+        [UIImage systemImageNamed:@"arrow.down"
                 withConfiguration:symbolConfig]];
-    icon.tintColor = UIColor.whiteColor;
+    icon.tintColor = LCUpdaterAccentColor();
     icon.contentMode = UIViewContentModeScaleAspectFit;
     icon.translatesAutoresizingMaskIntoConstraints = NO;
     [dock addSubview:icon];
@@ -6662,14 +6637,14 @@ static void *LCUpdaterPluginTabsKVOContext =
     label.text = LCLocalized(@"Update");
     label.font = [UIFont systemFontOfSize:15
                                    weight:UIFontWeightSemibold];
-    label.textColor = UIColor.whiteColor;
+    label.textColor = LCUpdaterAccentColor();
     label.translatesAutoresizingMaskIntoConstraints = NO;
     [dock addSubview:label];
     UILabel *badge = [[UILabel alloc] init];
     badge.font = [UIFont monospacedDigitSystemFontOfSize:9
                                                   weight:UIFontWeightBold];
     badge.textColor = UIColor.whiteColor;
-    badge.backgroundColor = [UIColor systemRedColor];
+    badge.backgroundColor = LCUpdaterDangerColor();
     badge.textAlignment = NSTextAlignmentCenter;
     badge.layer.cornerRadius = 9;
     badge.layer.borderWidth = 1.0 / UIScreen.mainScreen.scale;
@@ -7694,7 +7669,7 @@ static void *LCUpdaterPluginTabsKVOContext =
     LCUpdaterBrowseViewController *browse = [[LCUpdaterBrowseViewController alloc] init];
     LCUpdaterTweaksViewController *tweaks = [[LCUpdaterTweaksViewController alloc] initWithFolder:nil];
     LCUpdaterTokenViewController *settings = [[LCUpdaterTokenViewController alloc] initWithStyle:UITableViewStylePlain];
-    UIImage *img1 = [UIImage systemImageNamed:@"apps.iphone"];
+    UIImage *img1 = [UIImage systemImageNamed:@"arrow.down"];
     UIImage *img2 = [UIImage systemImageNamed:@"tray.full"];
     UIImage *img3 = [UIImage systemImageNamed:@"puzzlepiece"];
     UIImage *img4 = [UIImage systemImageNamed:@"gearshape"];
