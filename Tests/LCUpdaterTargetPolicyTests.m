@@ -631,6 +631,42 @@ int main(void) {
         @"listing identity requires same bundle when present");
     // LRU order behind per-snapshot match indexes: alternating
     // two snapshots keeps both, no rebuild thrash.
+    // Same tag, plain + variant assets: the plain release
+    // asset is the update target, never a lexical-first
+    // diagnostic/variant asset.
+    {
+        NSString *plain =
+            @"https://github.com/owner/repo/releases/download/beta-9/App-2.0.11-beta9.ipa";
+        NSString *diag =
+            @"https://github.com/owner/repo/releases/download/beta-9/App-2.0.11-beta9-A13-layout-diag-unsigned.ipa";
+        NSString *redirect =
+            @"https://github.com/owner/repo/releases/download/beta-9/App-2.0.11-beta9-A13-h12-redirect-unsigned.ipa";
+        for (NSArray<NSString *> *assets in
+             @[@[plain, diag, redirect],
+               @[redirect, diag, plain]]) {
+            NSMutableArray *candidates =
+                [NSMutableArray array];
+            for (NSString *asset in assets) {
+                [candidates addObject:
+                    LCCandidate(@"beta-9", nil, LCDate(9),
+                                asset, NO)];
+            }
+            LCUpdaterTargetSource *multi =
+                LCSource(@"gh:owner/repo",
+                         @"https://github.com/owner/repo",
+                         candidates);
+            multi.isGitHub = YES;
+            multi.gitHubFullName = @"owner/repo";
+            LCUpdaterTargetResolution *res =
+                LCUpdaterResolveSourceTarget(multi,
+                                             @"beta-7", nil);
+            failures += LCCheck(
+                res.state == LCUpdaterTargetStateUpdate &&
+                [res.targetCandidate.downloadURL
+                    .absoluteString isEqualToString:plain],
+                @"same-tag multi-asset target is plain asset");
+        }
+    }
     NSArray<NSNumber *> *order = LCUpdaterLRUTouchedOrder(nil, @1, 4);
     order = LCUpdaterLRUTouchedOrder(order, @2, 4);
     order = LCUpdaterLRUTouchedOrder(order, @1, 4);

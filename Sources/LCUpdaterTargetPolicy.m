@@ -216,6 +216,20 @@ static NSComparisonResult LCUpdaterCompareTargetCandidates(
     }
     NSString *ad = LCUpdaterCanonicalArchiveURLString(a.downloadURL) ?: @"";
     NSString *bd = LCUpdaterCanonicalArchiveURLString(b.downloadURL) ?: @"";
+    // Same version/date/source, several asset variants:
+    // lexical URL order picks "-A13-h12-redirect" over the
+    // plain release asset ("-" sorts before ".ipa"), so a
+    // diagnostic/variant build silently became the update
+    // target while Latest sat on the plain row. Prefer the
+    // shortest asset name (the plain release asset), then
+    // lexical for determinism. An alias-current installed
+    // variant still overrides this tie-break below.
+    NSString *an = ad.lastPathComponent ?: @"";
+    NSString *bn = bd.lastPathComponent ?: @"";
+    if (an.length != bn.length) {
+        return an.length < bn.length ? NSOrderedAscending
+                                     : NSOrderedDescending;
+    }
     return [ad compare:bd];
 }
 
