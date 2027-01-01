@@ -2433,12 +2433,12 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         BOOL followed = indexPath.section == 20;
         UITableViewCell *cell = [tableView
             dequeueReusableCellWithIdentifier:
-                followed ? @"followedentry" : @"githubentry"];
+                followed ? @"followedentry2" : @"githubentry2"];
         if (!cell) {
             cell = [[UITableViewCell alloc]
-                initWithStyle:UITableViewCellStyleValue1
-              reuseIdentifier:followed ? @"followedentry"
-                                       : @"githubentry"];
+                initWithStyle:UITableViewCellStyleSubtitle
+              reuseIdentifier:followed ? @"followedentry2"
+                                       : @"githubentry2"];
         }
         [self styleSettingsCell:cell];
         [self setSettingsRowIcon:cell
