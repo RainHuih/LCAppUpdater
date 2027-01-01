@@ -1373,6 +1373,7 @@ static NSString *LCDownloadsDisplaySignature(
     _archives = sDownloadsCachedArchives ?: @[];
     _archivesTotalBytes = sDownloadsCachedArchivesTotalBytes;
     self.title = LCLocalized(@"Download Manager");
+    self.navigationItem.title = @"";
     self.view.backgroundColor = LCUpdaterPaperColor();
     [self.tableView registerClass:[LCUpdaterDownloadCell class] forCellReuseIdentifier:@"download"];
     [self.tableView registerClass:[LCUpdaterAppCell class] forCellReuseIdentifier:@"app"];

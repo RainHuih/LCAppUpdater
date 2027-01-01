@@ -339,6 +339,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     self = [super initWithStyle:UITableViewStyleGrouped];
     if (self) {
         self.title = title;
+    self.navigationItem.title = @"";
         _footer = [footer copy];
         _options = [options copy];
         _selectedIndex = selectedIndex;
@@ -515,6 +516,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
             ((UITableViewController *)self).tableView);
     }
     self.title = LCLocalized(@"About Tokens");
+    self.navigationItem.title = @"";
     self.tableView.backgroundColor = LCUpdaterPaperColor();
     self.navigationItem.largeTitleDisplayMode =
         UINavigationItemLargeTitleDisplayModeNever;
@@ -634,6 +636,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
             ((UITableViewController *)self).tableView);
     }
     self.title = LCLocalized(@"Translation");
+    self.navigationItem.title = @"";
     self.tableView.backgroundColor = LCUpdaterPaperColor();
     self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
     self.tableView.rowHeight = kLCDensityLargeRow;
@@ -1459,8 +1462,10 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
             LCLocalized(@"Interface"), LCLocalized(@"Cloud Sync"),
             @"GitHub", LCLocalized(@"Diagnostics")];
         self.title = titles[MIN((NSUInteger)_settingsPage, 5)];
+    self.navigationItem.title = @"";
     } else {
         self.title = LCUpdaterIsNativeEmbedded(self)
+    self.navigationItem.title = @"";
             ? nil : LCLocalized(@"Settings");
     }
     self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
@@ -2197,8 +2202,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         return [NSIndexPath indexPathForRow:0 inSection:section];
     }
     if (_settingsPage == 3) {
-        if (row == 0) return [NSIndexPath indexPathForRow:0 inSection:14];
-        return [NSIndexPath indexPathForRow:row - 1 inSection:5];
+        return [NSIndexPath indexPathForRow:row inSection:5];
     }
     if (_settingsPage == 4) {
         return [NSIndexPath indexPathForRow:row inSection:2];
@@ -2269,8 +2273,8 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         return 2 + ((info.isNewer && info.notes.length) ? 1 : 0);
     }
     if (_settingsPage == 2)
-        return LCUpdaterHostTabRegistered() ? 1 : 2;
-    if (_settingsPage == 3) return 3;
+        return 2;
+    if (_settingsPage == 3) return 2;
     if (_settingsPage == 4) return 6;
     if (_settingsPage == 5) return 3;
     switch (section) {

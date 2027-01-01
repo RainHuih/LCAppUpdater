@@ -185,6 +185,7 @@ static CGFloat LCUpdaterFixedAppRowHeight(void) {
             ((UITableViewController *)self).tableView);
     }
     self.title = LCLocalized(@"Manage");
+    self.navigationItem.title = @"";
     self.view.backgroundColor = LCUpdaterPaperColor();
     self.navigationItem.rightBarButtonItem = LCSymbolBarItem(@"plus", LCLocalized(@"Add"), self, @selector(addSource));
     LCApplyCardSectionInset(self.tableView);
@@ -1491,6 +1492,7 @@ static NSUInteger LCUpdaterDisplayedAppsHash(
             ((UITableViewController *)self).tableView);
     }
     self.title = LCLocalized(@"Source Details");
+    self.navigationItem.title = @"";
     self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
     self.view.backgroundColor = LCUpdaterPaperColor();
     self.tableView.rowHeight = kLCDensityLargeRow;
@@ -1874,6 +1876,7 @@ static NSUInteger LCUpdaterDisplayedAppsHash(
     LCUpdaterSourceDisplayIdentity *identity =
         LCUpdaterDisplayIdentityForStatus(_status, _displayMap);
     self.title = identity.wideDisplayName.length
+    self.navigationItem.title = @"";
         ? identity.wideDisplayName : LCLocalized(@"Source Details");
     [self refreshRepo];
     _pendingDetailSignature = [self detailSectionSignature];
