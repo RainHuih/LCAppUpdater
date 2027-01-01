@@ -1876,8 +1876,8 @@ static NSUInteger LCUpdaterDisplayedAppsHash(
     LCUpdaterSourceDisplayIdentity *identity =
         LCUpdaterDisplayIdentityForStatus(_status, _displayMap);
     self.title = identity.wideDisplayName.length
-    self.navigationItem.title = @"";
         ? identity.wideDisplayName : LCLocalized(@"Source Details");
+    self.navigationItem.title = @"";
     [self refreshRepo];
     _pendingDetailSignature = [self detailSectionSignature];
     [self rebuildDisplayedApps];

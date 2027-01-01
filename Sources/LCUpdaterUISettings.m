@@ -1465,7 +1465,6 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     self.navigationItem.title = @"";
     } else {
         self.title = LCUpdaterIsNativeEmbedded(self)
-    self.navigationItem.title = @"";
             ? nil : LCLocalized(@"Settings");
     }
     self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
