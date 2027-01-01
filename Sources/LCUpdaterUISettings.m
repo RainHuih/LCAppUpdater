@@ -112,6 +112,31 @@ static UISwitch *LCSettingsSwitchInCell(UITableViewCell *cell,
     return toggle;
 }
 
+/// Disclosure -> 36 round soft chevron at trailing
+/// (frame layout, accessoryView system positioned).
+static void LCSettingsRoundChevron(UITableViewCell *cell) {
+    if (cell.accessoryType !=
+            UITableViewCellAccessoryDisclosureIndicator ||
+        cell.accessoryView) {
+        return;
+    }
+    UIButton *chevron =
+        LCUpdaterMakeRoundActionButtonWithSize(36);
+    LCUpdaterStyleRoundActionButton(chevron,
+        @"Manage", LCPillStyleNeutral);
+    [chevron setImage:[UIImage
+        systemImageNamed:@"chevron.right"
+        withConfiguration:[UIImageSymbolConfiguration
+            configurationWithPointSize:13
+                                weight:
+                                    UIImageSymbolWeightSemibold]]
+            forState:UIControlStateNormal];
+    chevron.userInteractionEnabled = NO;
+    chevron.translatesAutoresizingMaskIntoConstraints = YES;
+    chevron.frame = CGRectMake(0, 0, 36, 36);
+    cell.accessoryView = chevron;
+    cell.accessoryType = UITableViewCellAccessoryNone;
+}
 #pragma mark - Settings
 
 @interface LCUpdaterChoiceViewController : UITableViewController
@@ -383,7 +408,16 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
 // and clipped. The delegate pair forces per-row self-sizing.
 - (CGFloat)tableView:(UITableView *)tableView heightForRowAtIndexPath:(NSIndexPath *)indexPath {
     (void)tableView; (void)indexPath;
-    return UITableViewAutomaticDimension;
+    return UIContentSizeCategoryIsAccessibilityCategory(
+            self.traitCollection.preferredContentSizeCategory)
+        ? UITableViewAutomaticDimension
+        : kLCDensityLargeRow;
+}
+- (void)tableView:(UITableView *)tableView
+    willDisplayCell:(UITableViewCell *)cell
+    forRowAtIndexPath:(NSIndexPath *)indexPath {
+    (void)tableView; (void)indexPath;
+    LCSettingsRoundChevron(cell);
 }
 - (CGFloat)tableView:(UITableView *)tableView estimatedHeightForRowAtIndexPath:(NSIndexPath *)indexPath {
     (void)tableView; (void)indexPath;
@@ -2273,29 +2307,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     willDisplayCell:(UITableViewCell *)cell
     forRowAtIndexPath:(NSIndexPath *)indexPath {
     (void)tableView; (void)indexPath;
-    if (cell.accessoryType ==
-            UITableViewCellAccessoryDisclosureIndicator &&
-        !cell.accessoryView) {
-        UIButton *chevron =
-            LCUpdaterMakeRoundActionButtonWithSize(36);
-        LCUpdaterStyleRoundActionButton(chevron,
-            @"Manage", LCPillStyleNeutral);
-        [chevron setImage:[UIImage
-            systemImageNamed:@"chevron.right"
-            withConfiguration:[UIImageSymbolConfiguration
-                configurationWithPointSize:13
-                                    weight:
-                                        UIImageSymbolWeightSemibold]]
-                forState:UIControlStateNormal];
-        chevron.userInteractionEnabled = NO;
-        // accessoryView is frame-positioned by the
-        // system at trailing-16; autoresizing-mask
-        // translation must be on or it stays left.
-        chevron.translatesAutoresizingMaskIntoConstraints = YES;
-        chevron.frame = CGRectMake(0, 0, 36, 36);
-        cell.accessoryView = chevron;
-        cell.accessoryType = UITableViewCellAccessoryNone;
-    }
+    LCSettingsRoundChevron(cell);
 }
 - (CGFloat)tableView:(UITableView *)tableView
     heightForRowAtIndexPath:(NSIndexPath *)indexPath {
