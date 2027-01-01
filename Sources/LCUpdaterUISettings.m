@@ -2201,7 +2201,8 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         return [NSIndexPath indexPathForRow:0 inSection:section];
     }
     if (_settingsPage == 3) {
-        return [NSIndexPath indexPathForRow:row inSection:5];
+        if (row == 0) return [NSIndexPath indexPathForRow:0 inSection:14];
+        return [NSIndexPath indexPathForRow:row - 1 inSection:5];
     }
     if (_settingsPage == 4) {
         return [NSIndexPath indexPathForRow:row inSection:2];
@@ -2273,7 +2274,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     }
     if (_settingsPage == 2)
         return 2;
-    if (_settingsPage == 3) return 2;
+    if (_settingsPage == 3) return 3;
     if (_settingsPage == 4) return 6;
     if (_settingsPage == 5) return 3;
     switch (section) {
@@ -2856,7 +2857,8 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         [self setSettingsRowIcon:cell symbol:@"icloud" tint:syncFailed ? LCUpdaterDangerColor() : LCUpdaterTileBlueColor()];
         // Main entry named for its subpage scope
         // (Cloud Sync + Back Up + Restore).
-        cell.textLabel.text = LCLocalized(@"Cloud Sync");
+        cell.textLabel.text = LCLocalized(
+            _settingsPage == 3 ? @"Sync Now" : @"Cloud Sync");
         cell.detailTextLabel.text = !sync.enabled
             ? LCLocalized(@"Off")
             : (syncFailed ? LCLocalized(@"Failed")
