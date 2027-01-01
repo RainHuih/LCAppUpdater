@@ -2297,6 +2297,7 @@ NSArray<NSString *> *LCUpdaterDiagnosticsExactSecrets(void) {
             ((UITableViewController *)self).tableView);
     }
     self.title = LCLocalized(@"Log");
+    self.navigationItem.title = @"";
     self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
     self.view.backgroundColor = LCUpdaterPaperColor();
     _textView = [[UITextView alloc] init];
