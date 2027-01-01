@@ -362,7 +362,6 @@ CGFloat LCUpdaterStackNaturalHeight(UIViewController *controller,
     // full safe height and the ceiling drops with it.
     // (Not done on iOS 26: there the safe-top anchor would
     // chase the origin up and eat the height gain.)
-    *remeasuring = YES;
     CGRect savedFrame = controller.view.frame;
     CGFloat tallHeight = CGRectGetHeight(savedFrame) + 4000;
     CGFloat tallOriginY = CGRectGetMinY(savedFrame);
@@ -371,17 +370,23 @@ CGFloat LCUpdaterStackNaturalHeight(UIViewController *controller,
         tallOriginY -= 4000;
     }
     CGFloat naturalHeight = ceil(frameHeight);
+    *remeasuring = YES;
     @try {
-        controller.view.frame = CGRectMake(
-            CGRectGetMinX(savedFrame), tallOriginY,
-            CGRectGetWidth(savedFrame), tallHeight);
+        @try {
+            controller.view.frame = CGRectMake(
+                CGRectGetMinX(savedFrame), tallOriginY,
+                CGRectGetWidth(savedFrame), tallHeight);
+            [controller.view layoutIfNeeded];
+            naturalHeight = ceil(CGRectGetHeight(stack.bounds));
+        } @finally {
+            controller.view.frame = savedFrame;
+        }
+        // Restoring a constrained card can re-enter viewDidLayoutSubviews
+        // synchronously, before the caller has cached the measured height.
         [controller.view layoutIfNeeded];
-        naturalHeight = ceil(CGRectGetHeight(stack.bounds));
     } @finally {
-        controller.view.frame = savedFrame;
         *remeasuring = NO;
     }
-    [controller.view layoutIfNeeded];
     return MAX(naturalHeight, ceil(frameHeight));
 }
 
