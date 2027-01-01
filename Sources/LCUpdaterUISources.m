@@ -1647,6 +1647,31 @@ static NSUInteger LCUpdaterDisplayedAppsHash(
         ? [self fixedRowHeight]
         : UITableViewAutomaticDimension;
 }
+- (void)tableView:(UITableView *)tableView
+    willDisplayCell:(UITableViewCell *)cell
+    forRowAtIndexPath:(NSIndexPath *)indexPath {
+    (void)tableView; (void)indexPath;
+    if (cell.accessoryType ==
+            UITableViewCellAccessoryDisclosureIndicator &&
+        !cell.accessoryView) {
+        UIButton *chevron =
+            LCUpdaterMakeRoundActionButtonWithSize(36);
+        LCUpdaterStyleRoundActionButton(chevron,
+            @"Manage", LCPillStyleNeutral);
+        [chevron setImage:[UIImage
+            systemImageNamed:@"chevron.right"
+            withConfiguration:[UIImageSymbolConfiguration
+                configurationWithPointSize:13
+                                    weight:
+                                        UIImageSymbolWeightSemibold]]
+                forState:UIControlStateNormal];
+        chevron.userInteractionEnabled = NO;
+        chevron.translatesAutoresizingMaskIntoConstraints = YES;
+        chevron.frame = CGRectMake(0, 0, 36, 36);
+        cell.accessoryView = chevron;
+        cell.accessoryType = UITableViewCellAccessoryNone;
+    }
+}
 - (void)dealloc {
     [[NSNotificationCenter defaultCenter] removeObserver:self];
 }

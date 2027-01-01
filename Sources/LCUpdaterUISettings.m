@@ -1456,7 +1456,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         // Subpage title matches its entry row name/scope.
         NSArray<NSString *> *titles = @[@"",
             LCLocalized(@"Followed & Ignored"),
-            LCLocalized(@"Interface"), LCLocalized(@"Sync & Backup"),
+            LCLocalized(@"Interface"), LCLocalized(@"Cloud Sync"),
             @"GitHub", LCLocalized(@"Diagnostics")];
         self.title = titles[MIN((NSUInteger)_settingsPage, 5)];
     } else {
@@ -1594,6 +1594,9 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     // bar with title + back button (Hui 2026-12-26:
     // Sync & Backup page had no way back).
     LCUpdaterSyncRootNavigationBar(self, _settingsPage == 0, animated);
+    if (_settingsPage != 0) {
+        self.navigationItem.title = @"";
+    }
     BOOL firstAppear = !_settingsHasAppeared;
     _settingsHasAppeared = YES;
     if (firstAppear ||
@@ -2710,10 +2713,10 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         // archived IPAs to keep per app (0-3 since 1.5.18, default 2). Both rows are
         // functional, not display-only.
         if (indexPath.row == 0) {
-            UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"downloads"];
+            UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"downloads2"];
             cell.backgroundColor = LCUpdaterPaperColor();
             if (!cell) {
-                cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"downloads"];
+                cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"downloads2"];
                 cell.backgroundColor = LCUpdaterPaperColor();
             }
             [self styleSettingsCell:cell];
@@ -2741,27 +2744,28 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
                 LCLocalized(@"Multi-Thread Download"));
             return cell;
         }
-        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"archivekeep"];
+        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"archivekeep2"];
         cell.backgroundColor = LCUpdaterPaperColor();
         if (!cell) {
-            cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"archivekeep"];
+            cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"archivekeep2"];
             cell.backgroundColor = LCUpdaterPaperColor();
         }
         [self styleSettingsCell:cell];
         [self setSettingsRowIcon:cell symbol:@"tray.and.arrow.down" tint:LCUpdaterTileOrangeColor()];
         cell.textLabel.text = LCLocalized(@"Keep IPAs");
-        NSUInteger keep = LCUpdaterAppArchiveKeepCount();
-        cell.detailTextLabel.text = keep == 0
-            ? LCLocalized(@"Delete All")
-            : [NSString stringWithFormat:@"%lu", (unsigned long)keep];
-        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        cell.detailTextLabel.text =
+            LCLocalized(@"Keep downloaded packages");
+        LCSettingsSwitchInCell(cell, nil, self,
+            @selector(keepIPAsToggled:),
+            LCUpdaterAppArchiveKeepCount() > 0,
+            LCLocalized(@"Keep IPAs"));
         return cell;
     }
     if (indexPath.section == 13) {
-        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"entrymode"];
+        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"entrymode2"];
         cell.backgroundColor = LCUpdaterPaperColor();
         if (!cell) {
-            cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"entrymode"];
+            cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"entrymode2"];
             cell.backgroundColor = LCUpdaterPaperColor();
         }
         [self styleSettingsCell:cell];
@@ -2785,10 +2789,10 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         return cell;
     }
     if (indexPath.section == 10) {
-        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"translation"];
+        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"translation2"];
         cell.backgroundColor = LCUpdaterPaperColor();
         if (!cell) {
-            cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"translation"];
+            cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"translation2"];
             cell.backgroundColor = LCUpdaterPaperColor();
         }
         [self styleSettingsCell:cell];
@@ -3513,6 +3517,13 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     LCUpdaterLightHaptic();
     LCUpdaterShowToastOnController(self, LCLocalized(@"Saved"),
                                    LCUpdaterToastStyleSuccess);
+}
+- (void)keepIPAsToggled:(UISwitch *)toggle {
+    [[NSUserDefaults standardUserDefaults]
+        setObject:@(toggle.on ? 2 : 0)
+           forKey:LCUpdaterAppArchiveKeepCountDefaultsKey];
+    [[LCUpdaterAppDownloadManager sharedManager]
+        pruneArchivesNow];
 }
 - (void)multiThreadDownloadToggled:(UISwitch *)toggle {
     LCUpdaterSetMultiThreadDownloadEnabled(toggle.on);
