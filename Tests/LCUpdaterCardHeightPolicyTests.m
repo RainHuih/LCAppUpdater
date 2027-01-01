@@ -100,6 +100,20 @@ int main(void) {
               [slice rangeOfString:@"LCUpdaterSanitizedCardHeight("].location !=
                   NSNotFound,
               "spacing sentinel branch selects stack.spacing in slice");
+
+        // The restored frame can synchronously trigger another
+        // viewDidLayoutSubviews before the caller caches the height.
+        NSRange helper = [ui rangeOfString:@"CGFloat LCUpdaterStackNaturalHeight("];
+        NSString *body = helper.location == NSNotFound ? @"" :
+            [[[ui substringFromIndex:helper.location]
+                componentsSeparatedByString:@"\n}"] firstObject];
+        NSUInteger guard = [body rangeOfString:@"*remeasuring = YES"].location;
+        NSUInteger restore = [body rangeOfString:@"controller.view.frame = savedFrame"].location;
+        NSUInteger layout = [body rangeOfString:@"[controller.view layoutIfNeeded]"
+                                       options:NSBackwardsSearch].location;
+        NSUInteger clear = [body rangeOfString:@"*remeasuring = NO"].location;
+        CHECK(guard < restore && restore < layout && layout < clear && clear != NSNotFound,
+              "guard covers layout after restoring the card frame (#41)");
     }
     return failures ? 1 : 0;
 }
