@@ -2225,9 +2225,6 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
                 return [NSIndexPath indexPathForRow:0 inSection:7];
             return [NSIndexPath indexPathForRow:0 inSection:22];
         }
-        case 1:
-            // Sources: Manage / Refresh / Copy / Import.
-            return [NSIndexPath indexPathForRow:row inSection:0];
         default: {
             // Data: Sync & Backup / Downloads & Storage /
             // Followed & Ignored / Keep IPAs / Translation
@@ -2263,7 +2260,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     }
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
-    return _settingsPage == 0 ? 3 : 1;
+    return _settingsPage == 0 ? 2 : 1;
 }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     if (_settingsPage == 1) {
@@ -2278,7 +2275,6 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     if (_settingsPage == 5) return 3;
     switch (section) {
         case 0: return 6 + ([self devChannelRowVisible] ? 1 : 0);
-        case 1: return 4;
         default: return 6;
     }
 }
@@ -2286,7 +2282,6 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     if (_settingsPage != 0) return nil;
     switch (section) {
         case 0: return LCLocalized(@"Updates");
-        case 1: return LCLocalized(@"Sources");
         default: return LCLocalized(@"Data");
     }
 }
