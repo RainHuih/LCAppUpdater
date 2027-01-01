@@ -357,7 +357,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     self.tableView.backgroundColor = LCUpdaterPaperColor();
     // Self-sizing rows: GitHub search candidates carry a second
     // score/reason line that a fixed 44pt row would clip.
-    self.tableView.rowHeight = UITableViewAutomaticDimension;
+    self.tableView.rowHeight = kLCDensityLargeRow;
     // Two-line candidates run past 44; estimating 44 made
     // the scroll position jump as real heights landed.
     self.tableView.estimatedRowHeight = kLCDensityLargeRow;
@@ -518,7 +518,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     self.tableView.backgroundColor = LCUpdaterPaperColor();
     self.navigationItem.largeTitleDisplayMode =
         UINavigationItemLargeTitleDisplayModeNever;
-    self.tableView.rowHeight = UITableViewAutomaticDimension;
+    self.tableView.rowHeight = kLCDensityLargeRow;
     self.tableView.estimatedRowHeight = kLCDensityLargeRow;
     LCApplyCardSectionInset(self.tableView);
 }
@@ -636,7 +636,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     self.title = LCLocalized(@"Translation");
     self.tableView.backgroundColor = LCUpdaterPaperColor();
     self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
-    self.tableView.rowHeight = UITableViewAutomaticDimension;
+    self.tableView.rowHeight = kLCDensityLargeRow;
     self.tableView.estimatedRowHeight = kLCDensityLargeRow;
     LCApplyCardSectionInset(self.tableView);
     [self refreshAPIKeyStoredStateAsync];
@@ -1469,7 +1469,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     }
     // 1.3.0: no Save button. Settings save instantly, so closing with X
     // can never silently lose an edit.
-    self.tableView.rowHeight = UITableViewAutomaticDimension;
+    self.tableView.rowHeight = kLCDensityLargeRow;
     // Full-large row 60; subpages automatic height,
     // estimate matches (batch 5 per-page check).
     self.tableView.estimatedRowHeight = kLCDensityLargeRow;

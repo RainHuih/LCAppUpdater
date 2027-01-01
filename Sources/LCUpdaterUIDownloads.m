@@ -1377,7 +1377,7 @@ static NSString *LCDownloadsDisplaySignature(
     [self.tableView registerClass:[LCUpdaterDownloadCell class] forCellReuseIdentifier:@"download"];
     [self.tableView registerClass:[LCUpdaterAppCell class] forCellReuseIdentifier:@"app"];
     [self.tableView registerClass:[LCUpdaterEmptyCell class] forCellReuseIdentifier:@"empty"];
-    self.tableView.rowHeight = UITableViewAutomaticDimension;
+    self.tableView.rowHeight = kLCDensityLargeRow;
     self.tableView.estimatedRowHeight = kLCDensityLargeRow;
     // Last section must scroll clear of the floating tab
     // capsule (40 + 12 gap + breathing room; Storage

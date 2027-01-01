@@ -223,7 +223,7 @@ static CGFloat LCUpdaterFixedAppRowHeight(void) {
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(snapshotArrived:) name:LCUpdaterSnapshotDidRefreshNotification object:nil];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(sourcesChanged) name:LCUpdaterSourcesDidChangeNotification object:nil];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(selfUpdateChanged) name:LCUpdaterSelfUpdateDidChangeNotification object:nil];
-    self.tableView.rowHeight = UITableViewAutomaticDimension;
+    self.tableView.rowHeight = kLCDensityLargeRow;
     self.tableView.estimatedRowHeight = 60;
     [self refreshSelfUpdateBanner];
 }
@@ -1493,7 +1493,7 @@ static NSUInteger LCUpdaterDisplayedAppsHash(
     self.title = LCLocalized(@"Source Details");
     self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
     self.view.backgroundColor = LCUpdaterPaperColor();
-    self.tableView.rowHeight = UITableViewAutomaticDimension;
+    self.tableView.rowHeight = kLCDensityLargeRow;
     // App rows are fixed-height (~64, heightForRow below);
     // info/manage/empty rows keep automatic sizing.
     self.tableView.estimatedRowHeight = 60;
