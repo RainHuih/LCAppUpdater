@@ -281,7 +281,7 @@ static CGFloat LCUpdaterFixedAppRowHeight(void) {
     UIView *header = LCUpdaterPageHeaderView(
         @"‹ Discover", LCLocalized(@"Manage"),
         [NSString stringWithFormat:@"%lu %@",
-            (unsigned long)_snapshot.statuses.count,
+            (unsigned long)(_snapshot.jsonStatuses.count + _snapshot.gitHubStatuses.count),
             LCLocalized(@"sources")]);
     UIStackView *stack = [[UIStackView alloc]
         initWithArrangedSubviews:banner
