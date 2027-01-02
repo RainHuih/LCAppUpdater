@@ -526,7 +526,7 @@ NSString *LCUpdaterFittingCacheKey(
         config.baseForegroundColor = LCUpdaterInkColor();
     }
     config.cornerStyle = UIButtonConfigurationCornerStyleFixed;
-    config.background.cornerRadius = 14;
+    config.background.cornerRadius = 16;
     config.titleLineBreakMode = NSLineBreakByClipping;
     config.title = action.title;
     button.configuration = config;
@@ -7104,7 +7104,7 @@ void LCDismissAndInstall(UIViewController *from, NSURL *url,
     config.baseBackgroundColor = LCUpdaterNeutralFillColor();
     config.baseForegroundColor = LCUpdaterInkColor();
     config.cornerStyle = UIButtonConfigurationCornerStyleFixed;
-    config.background.cornerRadius = 14;
+    config.background.cornerRadius = 16;
     config.titleLineBreakMode = NSLineBreakByClipping;
     config.title = LCLocalized(@"Cancel");
     cancel.configuration = config;
