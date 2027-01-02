@@ -5496,7 +5496,7 @@ static NSString *LCUpdaterBrowseShortAgo(NSDate *date) {
     page.scopedSourceName = name;
     page.initialSearchQuery = query;
     [self.navigationController pushViewController:page
-                                         animated:YES];
+                                         animated:query.length == 0];
 }
 - (void)tableView:(UITableView *)tableView
     didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
