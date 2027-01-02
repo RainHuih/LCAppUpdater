@@ -95,7 +95,7 @@ NSString * const kOnboardingSeenKey = @"LCAppUpdaterOnboardingSeen";
     [_nextButton setTitleColor:LCUpdaterAccentColor() forState:UIControlStateNormal];
     _nextButton.titleLabel.font = LCScaledFont(16, UIFontWeightSemibold);
     _nextButton.titleLabel.adjustsFontForContentSizeCategory = YES;
-    _nextButton.layer.cornerRadius = 14;
+    _nextButton.layer.cornerRadius = 16;
     _nextButton.layer.cornerCurve = kCACornerCurveContinuous;
     [_nextButton addTarget:self action:@selector(nextTapped)
           forControlEvents:UIControlEventTouchUpInside];
@@ -264,7 +264,7 @@ NSAttributedString *LCUpdaterConfirmNotesText(NSString *rawNotes);
     chip.backgroundColor = highlighted
         ? LCUpdaterAccentFillColor()
         : LCUpdaterNeutralFillColor();
-    chip.layer.cornerRadius = 14;
+    chip.layer.cornerRadius = 16;
     chip.layer.cornerCurve = kCACornerCurveContinuous;
     UILabel *label = [[UILabel alloc] init];
     label.translatesAutoresizingMaskIntoConstraints = NO;
@@ -532,7 +532,7 @@ NSAttributedString *LCUpdaterConfirmNotesText(NSString *rawNotes);
     cancelConfig.baseBackgroundColor = LCUpdaterNeutralFillColor();
     cancelConfig.baseForegroundColor = LCUpdaterInkColor();
     cancelConfig.cornerStyle = UIButtonConfigurationCornerStyleFixed;
-    cancelConfig.background.cornerRadius = 14;
+    cancelConfig.background.cornerRadius = 16;
     cancelConfig.title = LCLocalized(@"Cancel");
     cancel.configuration = cancelConfig;
     cancel.titleLabel.font = LCScaledFont(16, UIFontWeightSemibold);
@@ -542,7 +542,7 @@ NSAttributedString *LCUpdaterConfirmNotesText(NSString *rawNotes);
     confirm.translatesAutoresizingMaskIntoConstraints = NO;
     UIButtonConfiguration *confirmConfig = [UIButtonConfiguration filledButtonConfiguration];
     confirmConfig.cornerStyle = UIButtonConfigurationCornerStyleFixed;
-    confirmConfig.background.cornerRadius = 14;
+    confirmConfig.background.cornerRadius = 16;
     confirmConfig.baseBackgroundColor = LCUpdaterAccentFillColor();
     confirmConfig.baseForegroundColor = LCUpdaterAccentColor();
     confirmConfig.title = self.confirmTitle;

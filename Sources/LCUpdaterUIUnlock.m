@@ -204,7 +204,7 @@
     cancelConfig.baseBackgroundColor = LCUpdaterNeutralFillColor();
     cancelConfig.baseForegroundColor = LCUpdaterInkColor();
     cancelConfig.cornerStyle = UIButtonConfigurationCornerStyleFixed;
-    cancelConfig.background.cornerRadius = 14;
+    cancelConfig.background.cornerRadius = 16;
     cancelConfig.title = LCLocalized(@"Cancel");
     cancel.configuration = cancelConfig;
     cancel.titleLabel.font = LCScaledFont(16, UIFontWeightSemibold);
@@ -217,7 +217,7 @@
     UIButtonConfiguration *unlockConfig =
         [UIButtonConfiguration filledButtonConfiguration];
     unlockConfig.cornerStyle = UIButtonConfigurationCornerStyleFixed;
-    unlockConfig.background.cornerRadius = 14;
+    unlockConfig.background.cornerRadius = 16;
     unlockConfig.baseBackgroundColor = LCUpdaterAccentFillColor();
     unlockConfig.baseForegroundColor = LCUpdaterAccentColor();
     unlockConfig.title = self.showsFields ? LCLocalized(@"Unlock")

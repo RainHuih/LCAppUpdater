@@ -7683,7 +7683,7 @@ void LCUpdaterConfirmEnableDespiteConflicts(
     pauseConfig.baseBackgroundColor = LCUpdaterNeutralFillColor();
     pauseConfig.baseForegroundColor = LCUpdaterInkColor();
     pauseConfig.cornerStyle = UIButtonConfigurationCornerStyleFixed;
-    pauseConfig.background.cornerRadius = 14;
+    pauseConfig.background.cornerRadius = 16;
     pauseConfig.title = LCLocalized(@"Pause");
     pauseConfig.image = [UIImage systemImageNamed:@"pause.fill"];
     pauseConfig.imagePadding = 6;
@@ -7698,7 +7698,7 @@ void LCUpdaterConfirmEnableDespiteConflicts(
     cancelConfig.baseBackgroundColor = LCUpdaterNeutralFillColor();
     cancelConfig.baseForegroundColor = LCUpdaterInkColor();
     cancelConfig.cornerStyle = UIButtonConfigurationCornerStyleFixed;
-    cancelConfig.background.cornerRadius = 14;
+    cancelConfig.background.cornerRadius = 16;
     cancelConfig.title = LCLocalized(self.cancelDismissesCardOnly ? @"Close" : @"Cancel");
     if (!self.cancelDismissesCardOnly) {
         cancelConfig.baseForegroundColor = LCUpdaterDangerColor();
@@ -7729,7 +7729,7 @@ void LCUpdaterConfirmEnableDespiteConflicts(
     UIButtonConfiguration *backgroundConfig =
         [UIButtonConfiguration filledButtonConfiguration];
     backgroundConfig.cornerStyle = UIButtonConfigurationCornerStyleFixed;
-    backgroundConfig.background.cornerRadius = 14;
+    backgroundConfig.background.cornerRadius = 16;
     backgroundConfig.baseBackgroundColor = LCUpdaterAccentFillColor();
     backgroundConfig.baseForegroundColor = LCUpdaterAccentColor();
     backgroundConfig.title = LCLocalized(@"Background");

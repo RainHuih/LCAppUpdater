@@ -10046,7 +10046,7 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
         config.baseForegroundColor = LCUpdaterInkColor();
     }
     config.cornerStyle = UIButtonConfigurationCornerStyleFixed;
-    config.background.cornerRadius = 14;
+    config.background.cornerRadius = 16;
     if (primary) {
         config.baseBackgroundColor = LCUpdaterAccentFillColor();
         config.baseForegroundColor = LCUpdaterAccentColor();
