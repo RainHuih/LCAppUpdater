@@ -1245,8 +1245,10 @@ static NSUInteger LCUpdaterBrowseKeysHash(
 
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
+    if (_scoped && !_initialSearchQuery.length) {
+        [_searchBar becomeFirstResponder];
+    }
     if (_initialSearchQuery.length) {
-        // Global-search hand-off: keep typing in place.
         _initialSearchQuery = nil;
         [_searchBar becomeFirstResponder];
     }
