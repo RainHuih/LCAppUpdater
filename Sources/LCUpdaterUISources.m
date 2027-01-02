@@ -275,8 +275,20 @@ static CGFloat LCUpdaterFixedAppRowHeight(void) {
     [self refreshSelfUpdateBanner];
 }
 - (void)refreshSelfUpdateBanner {
-    UIView *banner = LCUpdaterMakeSelfUpdateBanner(self, self.tableView.bounds.size.width ?: self.view.bounds.size.width);
-    LCSizeTableHeader(self.tableView, banner);
+    CGFloat width = self.tableView.bounds.size.width
+        ?: self.view.bounds.size.width;
+    UIView *banner = LCUpdaterMakeSelfUpdateBanner(self, width);
+    UIView *header = LCUpdaterPageHeaderView(
+        @"‹ Discover", LCLocalized(@"Manage"),
+        [NSString stringWithFormat:@"%lu %@",
+            (unsigned long)_snapshot.statuses.count,
+            LCLocalized(@"sources")]);
+    UIStackView *stack = [[UIStackView alloc]
+        initWithArrangedSubviews:banner
+            ? @[header, banner] : @[header]];
+    stack.axis = UILayoutConstraintAxisVertical;
+    stack.spacing = 8;
+    LCSizeTableHeader(self.tableView, stack);
 }
 - (void)dealloc {
     [[NSNotificationCenter defaultCenter] removeObserver:self];
