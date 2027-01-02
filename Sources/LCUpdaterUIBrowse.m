@@ -5578,6 +5578,11 @@ static NSString *LCUpdaterBrowseShortAgo(NSDate *date) {
     }];
 }
 #pragma mark Discover global search
+- (void)searchBarTextDidBeginEditing:(UISearchBar *)searchBar {
+    if (_pushedSearch) { return; }
+    _pushedSearch = YES;
+    [self pushBrowseScopedKey:nil name:nil query:nil];
+}
 - (void)searchBar:(UISearchBar *)searchBar
     textDidChange:(NSString *)searchText {
     NSString *query = [searchText
