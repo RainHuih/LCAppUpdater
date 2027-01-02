@@ -1072,7 +1072,7 @@ static NSUInteger LCUpdaterBrowseKeysHash(
     _tableRefresh = tableRefresh;
     _collectionRefresh = collectionRefresh;
     [self refreshControlMenus];
-    [self applySnapshot:[LCUpdaterService sharedService].latestSnapshot];
+    [self applySnapshot:_initialSnapshot ?: [LCUpdaterService sharedService].latestSnapshot];
     // Overlay header: floats above content, which scrolls under it.
     // Registered after applySnapshot so the header height (and thus
     // the content inset) is known before first layout/display.
@@ -5495,6 +5495,7 @@ static NSString *LCUpdaterBrowseShortAgo(NSDate *date) {
     page.scopedSourceKey = key;
     page.scopedSourceName = name;
     page.initialSearchQuery = query;
+    page.initialSnapshot = _snapshot;
     [self.navigationController pushViewController:page
                                          animated:query.length == 0];
 }

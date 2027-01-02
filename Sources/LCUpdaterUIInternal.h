@@ -960,6 +960,7 @@ LCGitHubRepo * _Nullable LCUpdaterRepoForStatus(LCSourceStatus * _Nullable statu
 /// Global-search hand-off: prefilled query, search
 /// field focused on first appearance.
 @property (nonatomic, copy, nullable) NSString *initialSearchQuery;
+@property (nonatomic, strong, nullable) LCUpdaterSnapshot *initialSnapshot;
 /// Detail page for an app in this page's scope (nil
 /// while the match index is pending on large lists).
 /// Lets Discover push a single-app source straight to
