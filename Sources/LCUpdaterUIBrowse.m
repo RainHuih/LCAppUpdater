@@ -1245,7 +1245,7 @@ static NSUInteger LCUpdaterBrowseKeysHash(
 
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
-    if (_scoped && !_initialSearchQuery.length) {
+    if (_scoped && _initialSearchQuery && !_initialSearchQuery.length) {
         [_searchBar becomeFirstResponder];
     }
     if (_initialSearchQuery.length) {
@@ -5583,7 +5583,7 @@ static NSString *LCUpdaterBrowseShortAgo(NSDate *date) {
 - (void)searchBarTextDidBeginEditing:(UISearchBar *)searchBar {
     if (_pushedSearch) { return; }
     _pushedSearch = YES;
-    [self pushBrowseScopedKey:nil name:nil query:nil];
+    [self pushBrowseScopedKey:nil name:nil query:@""];
 }
 - (void)searchBar:(UISearchBar *)searchBar
     textDidChange:(NSString *)searchText {
