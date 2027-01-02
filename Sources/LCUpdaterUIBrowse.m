@@ -858,6 +858,7 @@ static NSUInteger LCUpdaterBrowseKeysHash(
                    : LCLocalized(@"Source"))
             : LCLocalized(@"All Apps");
         _selectedSourceKey = [_scopedSourceKey copy];
+        self.navigationItem.title = @"";
     }
     self.view.backgroundColor = LCUpdaterPaperColor();
     if (!LCUpdaterIsNativeEmbedded(self) && !_scoped) {
